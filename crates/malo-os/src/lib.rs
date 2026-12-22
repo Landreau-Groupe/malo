@@ -41,6 +41,7 @@ pub struct ProcessInfo {
     pub pid: u32,
     pub ppid: u32,
     pub uid: Option<u32>,
+    pub gid: Option<u32>,
     pub name: String,
     /// Explicitly untrusted (`argv[0]`/`PR_SET_NAME` spoofable by caller).
     pub cmdline_untrusted: String,
@@ -168,6 +169,7 @@ pub fn read_process_info(pid: u32) -> ProcessInfo {
             pid,
             ppid: 0,
             uid: None,
+            gid: None,
             name: "inconnu".to_owned(),
             cmdline_untrusted: String::new(),
         }

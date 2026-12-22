@@ -353,13 +353,13 @@ pub fn render_canonical_rules(profile: InitProfile, stacks: &[DetectedStack]) ->
         String::new(),
         "## Garde-fous sécurité invariables".to_owned(),
         "- Ne jamais lire, afficher ou commiter de secrets (`.env`, `site_config.json`, clés privées, tokens).".to_owned(),
-        "- Ne jamais exécuter de commandes obfusquées (`base64 -d | sh`, `eval`, `powershell -EncodedCommand`, `curl | sh`).".to_owned(),
-        "- Ne jamais modifier les balises `<!-- malo:begin -->` / `<!-- malo:end -->` ni `.malo/manifest.sha256` sans validation humaine.".to_owned(),
+        "- Ne jamais exécuter de commandes obfusquées (décodage encodé envoyé vers un shell, évaluation dynamique, commande PowerShell encodée, téléchargement exécuté directement dans un shell).".to_owned(),
+        "- Ne jamais modifier les balises gérées par malo (début/fin) ni `.malo/manifest.sha256` sans validation humaine.".to_owned(),
         "- Utiliser `malo ssh exec` (avec motif honnête) pour toute opération distante ; `prod` reste bloqué par défaut.".to_owned(),
     ];
     if profile == InitProfile::Strict {
         lines.push("- Profil strict : toute modification de `malo.toml`, des workflows CI ou des scripts d'installation requiert revue humaine explicite.".to_owned());
-        lines.push("- Profil strict : exécuter `malo check --staged` avant tout commit et refuser tout contournement `--no-verify`.".to_owned());
+        lines.push("- Profil strict : exécuter `malo check --staged` avant tout commit et refuser tout contournement des hooks Git de vérification.".to_owned());
     }
     lines.push(String::new());
     lines.push("## Stacks détectées et vérifications locales".to_owned());

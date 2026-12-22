@@ -3,7 +3,7 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use malo_core::config::AccessKind;
 use malo_core::error::{MaloError, Result};
@@ -31,6 +31,15 @@ const IMMUTABLE_SYSTEM_DIRS: &[&str] = &[
     "/usr/lib64",
     "/lib",
     "/lib64",
+    "/etc/malo",
+    "/var/lib/malo",
+    "/run/malo",
+    "/etc/fonts",
+    "/var/cache/fontconfig",
+];
+
+const FORBIDDEN_MARK_EXACT_DIRS: &[&str] = &[
+    "/", "/etc", "/var", "/run", "/usr", "/bin", "/sbin", "/boot", "/home",
 ];
 
 #[must_use]
@@ -116,12 +125,15 @@ pub fn read_process_info(pid: u32) -> ProcessInfo {
         .unwrap_or_default();
     let mut parent_pid = 0_u32;
     let mut uid = None;
+    let mut gid = None;
     let mut name = String::new();
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("PPid:") {
             parent_pid = rest.trim().parse().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("Uid:") {
             uid = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            gid = rest.split_whitespace().next().and_then(|s| s.parse().ok());
         } else if let Some(rest) = line.strip_prefix("Name:") {
             name = strip_unsafe_display_chars(rest.trim());
         }
@@ -143,6 +155,7 @@ pub fn read_process_info(pid: u32) -> ProcessInfo {
         pid,
         ppid: parent_pid,
         uid,
+        gid,
         name: if name.is_empty() {
             "inconnu".to_owned()
         } else {
@@ -150,6 +163,90 @@ pub fn read_process_info(pid: u32) -> ProcessInfo {
         },
         cmdline_untrusted,
     }
+}
+
+/// Extracts strictly validated display env vars (`DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`)
+/// from `/proc/<pid>/environ` opened with `O_NOFOLLOW | O_CLOEXEC`, checking `fstat().uid() == caller_uid`,
+/// and keeping only the first valid occurrence per key.
+#[must_use]
+pub fn extract_safe_display_env(pid: u32, caller_uid: u32) -> Vec<(String, String)> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(format!("/proc/{pid}/environ"))
+    else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if meta.uid() != caller_uid {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
+    if file.take(16_384).read_to_end(&mut raw).is_err() {
+        return Vec::new();
+    }
+    let expected_runtime = format!("/run/user/{caller_uid}");
+    let mut out = Vec::new();
+    let mut seen_display = false;
+    let mut seen_wayland = false;
+    let mut seen_runtime = false;
+    for entry in raw.split(|&b| b == 0) {
+        let Ok(kv) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some((k, v)) = kv.split_once('=') else {
+            continue;
+        };
+        match k {
+            "DISPLAY" if !seen_display && is_valid_x11_display(v) => {
+                seen_display = true;
+                out.push((k.to_owned(), v.to_owned()));
+            }
+            "WAYLAND_DISPLAY" if !seen_wayland && is_valid_wayland_display(v) => {
+                seen_wayland = true;
+                out.push((k.to_owned(), v.to_owned()));
+            }
+            "XDG_RUNTIME_DIR" if !seen_runtime && v == expected_runtime => {
+                seen_runtime = true;
+                out.push((k.to_owned(), v.to_owned()));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_valid_x11_display(val: &str) -> bool {
+    let Some(rest) = val.strip_prefix(':') else {
+        return false;
+    };
+    if rest.is_empty() || val.len() > 16 {
+        return false;
+    }
+    match rest.split_once('.') {
+        Some((num, screen)) => {
+            !num.is_empty()
+                && !screen.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && screen.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => rest.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
+fn is_valid_wayland_display(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 64
+        && val != "."
+        && val != ".."
+        && !val.contains('/')
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Probes kernel `fanotify` availability for `malo doctor` without requiring root.
@@ -301,7 +398,7 @@ pub enum PollOutcome {
 pub struct FanotifyGuard {
     fd: Arc<OwnedFd>,
     self_pid: u32,
-    popup_pids: BTreeSet<u32>,
+    popup_pids: Mutex<BTreeSet<u32>>,
 }
 
 impl FanotifyGuard {
@@ -326,37 +423,72 @@ impl FanotifyGuard {
         Ok(Self {
             fd,
             self_pid: std::process::id(),
-            popup_pids: BTreeSet::new(),
+            popup_pids: Mutex::new(BTreeSet::new()),
         })
     }
 
-    pub fn track_popup_pid(&mut self, pid: u32) {
-        self.popup_pids.insert(pid);
+    pub fn track_popup_pid(&self, pid: u32) {
+        if let Ok(mut set) = self.popup_pids.lock() {
+            set.insert(pid);
+        }
     }
 
-    pub fn untrack_popup_pid(&mut self, pid: u32) {
-        self.popup_pids.remove(&pid);
+    pub fn untrack_popup_pid(&self, pid: u32) {
+        if let Ok(mut set) = self.popup_pids.lock() {
+            set.remove(&pid);
+        }
     }
 
-    /// Adds a `FAN_OPEN_PERM` mark after validating the target is NOT a pseudo-FS (`fstatfs`),
-    /// NOT a symlink (`O_NOFOLLOW` + `FAN_MARK_DONT_FOLLOW`), and NOT an immutable system dir.
+    /// Adds a `FAN_OPEN_PERM` mark (plus `FAN_EVENT_ON_CHILD` on directories) after validating the
+    /// target is NOT a pseudo-FS (`fstatfs`), NOT a symlink (`O_NOFOLLOW` + `FAN_MARK_DONT_FOLLOW`),
+    /// NOT a broad root/system directory, and NOT in `extra_exclusions`.
     ///
     /// # Errors
     /// Returns an error on forbidden filesystems/paths, symlinks, NUL bytes, or `fanotify_mark` failure.
-    pub fn mark_path(&self, path: &Path) -> Result<()> {
-        let canon = std::fs::canonicalize(path).map_err(|err| {
+    pub fn mark_path(&self, path: &Path, extra_exclusions: &[PathBuf]) -> Result<()> {
+        let meta = std::fs::symlink_metadata(path).map_err(|err| {
             MaloError::io(
-                format!("canonicalisation mark {}", strip_unsafe_display_chars(&path.display().to_string())),
+                format!(
+                    "stat mark {}",
+                    strip_unsafe_display_chars(&path.display().to_string())
+                ),
                 err,
             )
         })?;
-        for forbidden in IMMUTABLE_SYSTEM_DIRS {
-            if canon.starts_with(forbidden) {
+        if meta.file_type().is_symlink() {
+            return Err(MaloError::SymlinkRejected(path.to_path_buf()));
+        }
+        let canon = std::fs::canonicalize(path).map_err(|err| {
+            MaloError::io(
+                format!(
+                    "canonicalisation mark {}",
+                    strip_unsafe_display_chars(&path.display().to_string())
+                ),
+                err,
+            )
+        })?;
+        for exact in FORBIDDEN_MARK_EXACT_DIRS {
+            if canon == Path::new(exact) {
                 return Err(MaloError::Policy(format!(
-                    "refus de poser fanotify_mark sur le dossier système immuable {forbidden}"
+                    "refus de poser fanotify_mark sur la racine système large {exact}"
                 )));
             }
         }
+        for forbidden in IMMUTABLE_SYSTEM_DIRS {
+            if canon.starts_with(forbidden) {
+                return Err(MaloError::Policy(format!(
+                    "refus de poser fanotify_mark sur le dossier système/runtime immuable {forbidden}"
+                )));
+            }
+        }
+        for excl in extra_exclusions {
+            if canon == *excl || canon.starts_with(excl) {
+                return Err(MaloError::Policy(
+                    "refus de poser fanotify_mark sur un dossier/binaire runtime Malo".to_owned(),
+                ));
+            }
+        }
+
         let c_path = path_to_cstring(path)?;
         // Open with O_PATH | O_NOFOLLOW | O_CLOEXEC to verify filesystem magic without side effects.
         // SAFETY: `c_path` is a live NUL-terminated string; returned fd is wrapped in `OwnedFd`.
@@ -380,7 +512,11 @@ impl FanotifyGuard {
             ));
         }
 
-        let mask = libc::FAN_OPEN_PERM;
+        let mask = if meta.file_type().is_dir() {
+            libc::FAN_OPEN_PERM | libc::FAN_EVENT_ON_CHILD
+        } else {
+            libc::FAN_OPEN_PERM
+        };
         let flags = libc::FAN_MARK_ADD | libc::FAN_MARK_DONT_FOLLOW;
         // SAFETY: `self.fd` is valid; `c_path` is a live NUL-terminated string.
         let rc = unsafe {
@@ -402,6 +538,105 @@ impl FanotifyGuard {
             ));
         }
         Ok(())
+    }
+
+    /// Marks the mountpoint containing `path` with `FAN_OPEN_PERM | FAN_MARK_MOUNT | FAN_MARK_DONT_FOLLOW`
+    /// after verifying `path` is not a symlink, not a forbidden root/system/runtime path, and not a
+    /// pseudo-filesystem (`fstatfs`). Eliminates the newly-created-subdirectory race condition of
+    /// non-recursive `FAN_EVENT_ON_CHILD` marks and covers scattered `protected_files` on that mount.
+    ///
+    /// # Errors
+    /// Returns an error if `path` is a symlink, forbidden path, pseudo-FS, or `fanotify_mark` fails.
+    pub fn mark_mount(&self, path: &Path, extra_exclusions: &[PathBuf]) -> Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = std::fs::symlink_metadata(path).map_err(|err| {
+            MaloError::io(
+                format!(
+                    "stat mount {}",
+                    strip_unsafe_display_chars(&path.display().to_string())
+                ),
+                err,
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(MaloError::SymlinkRejected(path.to_path_buf()));
+        }
+        let canon = std::fs::canonicalize(path).map_err(|err| {
+            MaloError::io(
+                format!(
+                    "canonicalisation mount {}",
+                    strip_unsafe_display_chars(&path.display().to_string())
+                ),
+                err,
+            )
+        })?;
+        for exact in FORBIDDEN_MARK_EXACT_DIRS {
+            if canon == Path::new(exact) {
+                return Err(MaloError::Policy(format!(
+                    "refus de poser fanotify_mark sur la racine système large {exact}"
+                )));
+            }
+        }
+        for forbidden in IMMUTABLE_SYSTEM_DIRS {
+            if canon.starts_with(forbidden) {
+                return Err(MaloError::Policy(format!(
+                    "refus de poser fanotify_mark sur le dossier système/runtime immuable {forbidden}"
+                )));
+            }
+        }
+        if extra_exclusions
+            .iter()
+            .any(|excl| canon == *excl || canon.starts_with(excl))
+        {
+            return Err(MaloError::Policy(
+                "refus de poser fanotify_mark sur un dossier/binaire runtime Malo".to_owned(),
+            ));
+        }
+
+        let c_path = path_to_cstring(path)?;
+        // SAFETY: `c_path` is a live NUL-terminated string; returned fd is wrapped in `OwnedFd`.
+        let check_raw = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if check_raw < 0 {
+            return Err(MaloError::io(
+                "open O_PATH|O_NOFOLLOW avant fanotify_mark FAN_MARK_MOUNT",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        // SAFETY: `check_raw >= 0` is uniquely owned by `check_fd`.
+        let check_fd = unsafe { OwnedFd::from_raw_fd(check_raw) };
+        if is_forbidden_pseudo_fs(&check_fd) {
+            return Err(MaloError::Policy(
+                "refus de poser FAN_MARK_MOUNT sur pseudo-filesystem noyau (procfs/sysfs/devtmpfs/tmpfs/cgroup)".to_owned(),
+            ));
+        }
+
+        let flags = libc::FAN_MARK_ADD | libc::FAN_MARK_MOUNT | libc::FAN_MARK_DONT_FOLLOW;
+        // SAFETY: `self.fd` is valid; `c_path` is a live NUL-terminated string.
+        let rc = unsafe {
+            libc::fanotify_mark(
+                self.fd.as_raw_fd(),
+                flags,
+                libc::FAN_OPEN_PERM,
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(MaloError::io(
+                format!(
+                    "fanotify_mark FAN_MARK_MOUNT {}",
+                    strip_unsafe_display_chars(&path.display().to_string())
+                ),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(meta.dev())
     }
 
     /// Polls for a single permission event with timeout (ms), strictly validating metadata headers.
@@ -502,7 +737,12 @@ impl FanotifyGuard {
 
     #[must_use]
     pub fn is_self_or_popup(&self, event: &PendingFanotifyEvent) -> bool {
-        event.pid == self.self_pid || self.popup_pids.contains(&event.pid)
+        if event.pid == self.self_pid {
+            return true;
+        }
+        self.popup_pids
+            .lock()
+            .is_ok_and(|set| set.contains(&event.pid))
     }
 }
 

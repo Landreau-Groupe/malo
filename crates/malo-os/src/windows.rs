@@ -51,6 +51,7 @@ pub fn read_process_info(pid: u32) -> ProcessInfo {
         pid,
         ppid: 0,
         uid: None,
+        gid: None,
         name: "processus Windows".to_owned(),
         cmdline_untrusted: String::new(),
     }

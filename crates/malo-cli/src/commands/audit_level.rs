@@ -1,0 +1,398 @@
+use std::path::Path;
+
+use malo_core::audit::{AuditCategory, AuditEntry, export_csv, export_json, tail_entries};
+use malo_core::error::{MaloError, Result};
+use malo_core::levels::{SecurityLevel, preview_transition};
+use malo_core::sanitize::strip_unsafe_display_chars;
+use malo_os::fs_safe::{read_regular_bounded, verify_audit_files, write_atomic_nofollow};
+
+use crate::cli::{
+    AuditArgs, AuditSubcommand, ExportFormat, LevelArgs, LevelSubcommand, ScriptOs,
+};
+use crate::context::{AppContext, EXIT_ALERT, EXIT_OK, safe_disp};
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI déterministe de `malo audit`"
+)]
+pub fn run_audit(ctx: &AppContext, args: &AuditArgs) -> Result<i32> {
+    match &args.subcommand {
+        AuditSubcommand::Tail { lines } => {
+            let (entries, archived_used) = read_tail_audit_entries(ctx, *lines)?;
+            if archived_used > 0 {
+                println!("(incluant {archived_used} segment(s) archivé(s))");
+            }
+            if entries.is_empty() {
+                println!("Journal d'audit vide.");
+                return Ok(EXIT_OK);
+            }
+            for e in entries {
+                println!(
+                    "#{} [{}] {} {} {} -> {} ({})",
+                    e.seq,
+                    strip_unsafe_display_chars(&e.timestamp),
+                    e.category.as_str(),
+                    strip_unsafe_display_chars(&e.action),
+                    e.decision.as_str(),
+                    strip_unsafe_display_chars(&e.target),
+                    strip_unsafe_display_chars(&e.detail)
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        AuditSubcommand::Verify => {
+            let report = verify_audit_files(
+                &ctx.paths.audit_file,
+                &ctx.paths.audit_state_file,
+                &ctx.paths.audit_anchor_file,
+            )?;
+            let archived = list_archived_audit_segments(&ctx.paths.state_dir).len();
+            let note = if archived > 0 {
+                format!(" ({archived} segment(s) archivé(s) non inclus)")
+            } else {
+                String::new()
+            };
+            if report.ok {
+                println!(
+                    "CHAÎNE VÉRIFIÉE (segment actif{note}) : {} entrée(s), tête = {}",
+                    report.entries_checked, report.head_hash
+                );
+                Ok(EXIT_OK)
+            } else {
+                eprintln!(
+                    "ALTÉRATION DÉTECTÉE (segment actif, ligne {:?}) : {}",
+                    report.error_line,
+                    strip_unsafe_display_chars(report.reason.as_deref().unwrap_or("inconnue"))
+                );
+                Ok(EXIT_ALERT)
+            }
+        }
+        AuditSubcommand::Export { format, output } => {
+            let report = verify_audit_files(
+                &ctx.paths.audit_file,
+                &ctx.paths.audit_state_file,
+                &ctx.paths.audit_anchor_file,
+            )?;
+            if !report.ok {
+                eprintln!(
+                    "AVERTISSEMENT : intégrité du segment actif compromise (ligne {:?}) : {}",
+                    report.error_line,
+                    strip_unsafe_display_chars(report.reason.as_deref().unwrap_or("inconnue"))
+                );
+            }
+            let (entries, _) = read_all_audit_entries(ctx)?;
+            let payload = match format {
+                ExportFormat::Json => export_json(&entries)?,
+                ExportFormat::Csv => export_csv(&entries),
+            };
+            if let Some(out_path) = output {
+                let abs = if out_path.is_absolute() {
+                    out_path.clone()
+                } else {
+                    std::env::current_dir()
+                        .map_err(|err| MaloError::io("lecture dossier courant", err))?
+                        .join(out_path)
+                };
+                reject_protected_state_overwrite(ctx, &abs)?;
+                write_atomic_nofollow(&abs, &payload, false)?;
+                println!(
+                    "{} entrée(s) exportée(s) dans {}.",
+                    entries.len(),
+                    safe_disp(&abs)
+                );
+            } else {
+                print!("{payload}");
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+fn reject_protected_state_overwrite(ctx: &AppContext, target: &Path) -> Result<()> {
+    let flavor = ctx.flavor;
+    let norm_target = malo_core::paths::canonicalize_best_effort(target, flavor)?;
+    let lock_path = ctx.paths.state_dir.join(".audit.lock");
+    let mut protected = vec![
+        ctx.paths.config_file.clone(),
+        ctx.paths.audit_file.clone(),
+        ctx.paths.audit_state_file.clone(),
+        ctx.paths.audit_anchor_file.clone(),
+        lock_path,
+    ];
+    for (_, arch_path) in list_archived_audit_segments(&ctx.paths.state_dir) {
+        protected.push(arch_path);
+    }
+    for p in protected {
+        let norm_p = malo_core::paths::canonicalize_best_effort(&p, flavor)?;
+        if norm_target == norm_p {
+            return Err(MaloError::Policy(format!(
+                "refus d'écraser le fichier d'état malo : {}",
+                safe_disp(target)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_audit_archive_name(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("audit.")?.strip_suffix(".jsonl")?;
+    let (ts_str, seq_str) = rest.split_once('.')?;
+    let _ts = ts_str.parse::<u64>().ok()?;
+    seq_str.parse::<u64>().ok()
+}
+
+fn list_archived_audit_segments(state_dir: &Path) -> Vec<(u64, std::path::PathBuf)> {
+    let Ok(rd) = std::fs::read_dir(state_dir) else {
+        return Vec::new();
+    };
+    let mut segments = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(seq) = is_audit_archive_name(name) {
+            segments.push((seq, path));
+        }
+    }
+    segments.sort_by_key(|(seq, _)| *seq);
+    segments
+}
+
+fn read_tail_audit_entries(ctx: &AppContext, limit: usize) -> Result<(Vec<AuditEntry>, usize)> {
+    if limit == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let max_bytes = malo_core::audit::MAX_AUDIT_FILE_BYTES.saturating_mul(2);
+    let mut collected_chunks: Vec<Vec<AuditEntry>> = Vec::new();
+    let mut total = 0_usize;
+
+    match std::fs::symlink_metadata(&ctx.paths.audit_file) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(MaloError::io("stat audit.jsonl", err)),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(MaloError::SymlinkRejected(ctx.paths.audit_file.clone()));
+        }
+        Ok(_) => {
+            let content = read_regular_bounded(&ctx.paths.audit_file, max_bytes)?;
+            let chunk = tail_entries(&content, limit)?;
+            total = total.saturating_add(chunk.len());
+            collected_chunks.push(chunk);
+        }
+    }
+
+    let mut archived_used = 0_usize;
+    if total < limit {
+        let archives = list_archived_audit_segments(&ctx.paths.state_dir);
+        for (_, path) in archives.iter().rev() {
+            if total >= limit {
+                break;
+            }
+            let remaining = limit.saturating_sub(total);
+            let content = read_regular_bounded(path, max_bytes)?;
+            let chunk = tail_entries(&content, remaining)?;
+            if !chunk.is_empty() {
+                archived_used = archived_used.saturating_add(1);
+                total = total.saturating_add(chunk.len());
+                collected_chunks.push(chunk);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(total);
+    for chunk in collected_chunks.into_iter().rev() {
+        out.extend(chunk);
+    }
+    Ok((out, archived_used))
+}
+
+fn read_all_audit_entries(ctx: &AppContext) -> Result<(Vec<AuditEntry>, usize)> {
+    let max_bytes = malo_core::audit::MAX_AUDIT_FILE_BYTES.saturating_mul(2);
+    let archives = list_archived_audit_segments(&ctx.paths.state_dir);
+    let mut all = Vec::new();
+    for (_, path) in &archives {
+        let content = read_regular_bounded(path, max_bytes)?;
+        all.extend(tail_entries(&content, usize::MAX)?);
+    }
+    match std::fs::symlink_metadata(&ctx.paths.audit_file) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(MaloError::io("stat audit.jsonl", err)),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(MaloError::SymlinkRejected(ctx.paths.audit_file.clone()));
+        }
+        Ok(_) => {
+            let content = read_regular_bounded(&ctx.paths.audit_file, max_bytes)?;
+            all.extend(tail_entries(&content, usize::MAX)?);
+        }
+    }
+    Ok((all, archives.len()))
+}
+
+#[allow(clippy::print_stdout, reason = "sortie CLI déterministe de `malo status`")]
+pub fn run_status(ctx: &AppContext) -> Result<i32> {
+    let platform = malo_os::current_platform_info();
+    let audit = verify_audit_files(
+        &ctx.paths.audit_file,
+        &ctx.paths.audit_state_file,
+        &ctx.paths.audit_anchor_file,
+    )?;
+    let daemon_up = malo_ipc::ping_daemon(&ctx.paths.socket_file);
+    println!("malo v{}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "Plateforme : {}{}",
+        platform.os_name,
+        if platform.is_wsl2 { " (WSL2)" } else { "" }
+    );
+    println!(
+        "Mode : {} · config : {}",
+        if ctx.paths.portable {
+            "portable"
+        } else {
+            "installé OS"
+        },
+        safe_disp(&ctx.paths.config_file)
+    );
+    println!(
+        "Niveau actif : {} ({})",
+        ctx.config.security_level.as_u8(),
+        ctx.config.security_level.label_fr()
+    );
+    println!(
+        "Règles : {} dossier(s), {} glob(s), {} hôte(s) SSH",
+        ctx.config.guard.protected_dirs.len(),
+        ctx.config.guard.protected_files.len(),
+        ctx.config.ssh.hosts.len()
+    );
+    println!(
+        "Démon IPC local : {} · audit (segment actif) : {} ({} entrée(s))",
+        if daemon_up { "actif" } else { "arrêté" },
+        if audit.ok {
+            "chaîne vérifiée"
+        } else {
+            "ALTÉRATION DÉTECTÉE"
+        },
+        audit.entries_checked
+    );
+    Ok(if audit.ok { EXIT_OK } else { EXIT_ALERT })
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI déterministe de `malo level`"
+)]
+pub fn run_level(ctx: &mut AppContext, args: &LevelArgs) -> Result<i32> {
+    match &args.subcommand {
+        LevelSubcommand::Show => {
+            println!(
+                "Niveau {} — {} : {}",
+                ctx.config.security_level.as_u8(),
+                ctx.config.security_level.label_fr(),
+                ctx.config.security_level.summary_fr()
+            );
+            Ok(EXIT_OK)
+        }
+        LevelSubcommand::Preview { level } => {
+            let target = SecurityLevel::from_u8(*level)?;
+            let preview = preview_transition(ctx.config.security_level, target);
+            println!(
+                "Transition Niveau {} -> Niveau {} ({})",
+                preview.from.as_u8(),
+                preview.to.as_u8(),
+                preview.to.label_fr()
+            );
+            println!(
+                "Élévation requise : {}",
+                if preview.requires_elevation {
+                    "oui (manuelle)"
+                } else {
+                    "non"
+                }
+            );
+            for item in &preview.automatic_changes {
+                println!("  • {item}");
+            }
+            for step in &preview.manual_steps {
+                println!("  [manuel] {step}");
+            }
+            for warn in &preview.warnings {
+                println!("  ! {warn}");
+            }
+            Ok(EXIT_OK)
+        }
+        LevelSubcommand::Set { level } => run_level_set(ctx, *level),
+        LevelSubcommand::Script { target_os, bin } => {
+            let default_bin = match target_os {
+                ScriptOs::Linux | ScriptOs::Macos => "/usr/local/bin/malo",
+                ScriptOs::Windows => r"C:\Program Files\Malo\malo.exe",
+            };
+            let bin_path = bin.as_deref().unwrap_or(default_bin);
+            let script = match target_os {
+                ScriptOs::Linux => malo_os::level3::linux_systemd_unit(bin_path)?,
+                ScriptOs::Macos => malo_os::level3::macos_launch_daemon_plist(bin_path)?,
+                ScriptOs::Windows => malo_os::level3::windows_scheduled_task_script(bin_path)?,
+            };
+            print!("{script}");
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI déterministe de `malo level set`"
+)]
+fn run_level_set(ctx: &mut AppContext, level: u8) -> Result<i32> {
+    let target = SecurityLevel::from_u8(level)?;
+    let prev = ctx.config.security_level;
+    if target == SecurityLevel::SystemShield {
+        eprintln!(
+            "Niveau 3 refusé automatiquement : exécutez `malo level script --os <linux|macos|windows>`, relisez le script, puis installez-le manuellement (docs/INSTALL_LEVEL3.md)."
+        );
+        return Ok(EXIT_ALERT);
+    }
+    if prev == SecurityLevel::SystemShield {
+        eprintln!(
+            "Rétrogradation depuis le Niveau 3 refusée via CLI utilisateur : suivez la procédure de retour arrière de docs/INSTALL_LEVEL3.md."
+        );
+        return Ok(EXIT_ALERT);
+    }
+    if prev == target {
+        println!(
+            "Déjà au Niveau {} ({}).",
+            target.as_u8(),
+            target.label_fr()
+        );
+        return Ok(EXIT_OK);
+    }
+    ctx.config.security_level = target;
+    let detail = format!("transition niveau {} -> {}", prev.as_u8(), target.as_u8());
+    let enforce = prev != SecurityLevel::Portable || target != SecurityLevel::Portable;
+    match ctx.save_config(AuditCategory::Level, "level_change", &detail, enforce) {
+        Ok(warn) => {
+            println!(
+                "Niveau {} ({}) activé.",
+                target.as_u8(),
+                target.label_fr()
+            );
+            if prev == SecurityLevel::Hardened
+                && target == SecurityLevel::Portable
+                && malo_ipc::ping_daemon(&ctx.paths.socket_file)
+            {
+                eprintln!(
+                    "AVERTISSEMENT : le démon IPC Niveau 2 répond encore ; arrêtez-le manuellement."
+                );
+            }
+            if let Some(w) = warn {
+                eprintln!("ALERTE : {w}");
+            }
+            Ok(EXIT_OK)
+        }
+        Err(err) => {
+            ctx.config.security_level = prev;
+            Err(err)
+        }
+    }
+}

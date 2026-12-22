@@ -63,3 +63,29 @@ Critère bloquant : verdict `DOUBLE-PASS` exigé (0 `BLOQUANT`, 0 `MAJEUR` sur l
   - **Relecteur 2 (`APPROUVÉ`)** : 0 `BLOQUANT`, 0 `MAJEUR` (7 `MINEUR` notés pour suivi : `Drop` sur `ActivePopup`, lecture unique `reload_audit_cache`, compteur export +1, factorisation `ApprovalRequest::validate`, survol `PrimaryButton` AA, `run_check` asynchrone, filtres `Init`/`Niveau`).
 - **Tests & lints** : `cargo clippy -p malo-core -p malo-ui --all-targets -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::pedantic` = 0 warning/erreur ; `cargo test -p malo-core -p malo-ui` = **45/45 OK** (40 core + 5 ui) ; `cargo deny check` = `advisories ok, bans ok, licenses ok, sources ok`.
 - **Verdict final** : `DOUBLE-PASS`.
+
+## Jalon 4 — `crates/malo-cli` (Binaire unique `malo`) + durcissements `malo-os` / `init.rs`
+
+- **Fichiers couverts** : `crates/malo-cli/{Cargo.toml,src/{main,cli,context}.rs,src/commands/{mod,init_check,ssh,guard,audit_level,doctor}.rs,tests/cli_integration.rs}`, `crates/malo-core/src/init.rs` (l.350-370), `crates/malo-os/src/{lib,linux,macos,windows}.rs`.
+- **Bug réel détecté en intégration** : `malo init` émettait littéralement les balises `<!-- malo:begin -->`/`<!-- malo:end -->` et des exemples de commandes interdites (`base64 -d | sh`, `--no-verify`) dans son bloc géré, provoquant ses propres alertes `MALO-GOV`/`MALO-OBF` lors de `malo check`. Reformulé proprement en prose française dans `init.rs` et vérifié par double `malo init` + `malo check` (exit `0`).
+- **Passe 1** :
+  - **Relecteur 1 (`REFUSÉ`)** : 1 `BLOQUANT` (`fanotify` sans `FAN_EVENT_ON_CHILD`/`FAN_MARK_MOUNT` ni échec sur `marked == 0`), 4 `MAJEUR` (contournement `--config`/`--portable` Niveau 3 & `Command::Gui`, audit fail-open SSH/`fanotify`, risque deadlock boucle mono-thread + exclusions runtime incomplètes, GID erroné `caller_uid` au drop de privilèges), 10 `MINEUR`.
+  - **Relecteur 2 (`REFUSÉ`)** : 0 `BLOQUANT`, 4 `MAJEUR` (`ReloadConfig` perdant `--config` et `Ack` prématuré, imports inutilisés hors Linux/Unix, crochets IPv6 sans `:port`, `audit tail`/`export` ignorant les segments rotés), 5 `MINEUR`.
+- **Corrections appliquées** :
+  - `system_level3_is_active()` prioritaire dans `resolve_paths` (couvre `Command::Gui`), `conflicts_with = "portable"` sur `--config`, lecture unique de `malo.toml`, `m.sock` macOS, `"/private/tmp"` refusé.
+  - `ProcessInfo.gid: Option<u32>` (parsé depuis `Gid:` Linux), refus fail-closed si `gid` absent ou `0`, `extract_safe_display_env` dans `malo-os/src/linux.rs` (`O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK`, `meta.uid() == caller_uid`, validation stricte `DISPLAY`/`WAYLAND_DISPLAY`, déduplication).
+  - Audit fail-closed : `ssh.rs` bloque `execute_approved_ssh` si `append_audit` échoue (+ `sha256:<12>` de `remote_batch`), `guard.rs` force `allow = false` si l'audit échoue avant `event.respond`, `save_config` accepte `enforce_audit: bool` et restaure `prev_toml` en rollback.
+  - `ReloadConfig` conserve `config_override`, recharge avant `Ack`, refuse changement de niveau/socket ; `StatusRequest` paresseux (pas `Ping`) ; `normalize_openssh_exec_argv` retire les crochets IPv6 même sans port ; `%SystemRoot%\System32\OpenSSH\ssh.exe` sous Windows ; `git diff --cached` durci (`canonicalize`, `core.fsmonitor=false`, `--no-optional-locks`, `--no-pager`, `--no-ext-diff`, `--no-textconv`, plafond `stdout` 2 Mio) ; imports multi-OS gardés ; `doctor` distingue `is_symlink()` et `0o077` hors Niveau 3.
+  - `cli_integration.rs` étendu (`5/5 OK`, tests non-Unix dégagés de `#[cfg(unix)]`).
+- **Passe 2** :
+  - **Relecteur 2 (`APPROUVÉ`)** : 0 `BLOQUANT`, 0 `MAJEUR`, 3 `MINEUR`.
+  - **Relecteur 1 (`REFUSÉ`)** : 0 `BLOQUANT`, 1 `MAJEUR` (sous-répertoires créés à chaud sous `FAN_EVENT_ON_CHILD` non récursif), 5 `MINEUR`.
+- **Corrections Passe 2 → Passe 3** :
+  - `mark_dir_recursive` remplacé par `mark_mount` (`FAN_MARK_ADD | FAN_MARK_MOUNT | FAN_MARK_DONT_FOLLOW` + `fstatfs` + déduplication `st_dev`), éliminant la course sur sous-répertoires créés à chaud et couvrant `protected_files` sur les montages marqués.
+  - `dispatch_fanotify_event` (`policy.evaluate` en boucle rapide avant consommation de slot `active_popups` / spawn worker), `PopupSlotGuard` (`Drop`), `ttl_cache.record_allow` strictement après `append_audit_entry` réussi.
+  - `read_tail_audit_entries` décroissant, validation numérique `ts`/`seq` dans `is_audit_archive_name`, `reject_protected_state_overwrite` canonisé (+ `.audit.lock` & archives), test positif `ReloadConfig` (`rules_count` `before -> before + 1`).
+- **Passe 3** :
+  - **Relecteur 1 (`APPROUVÉ`)** : 0 `BLOQUANT`, 0 `MAJEUR` (4 `NOTE` non bloquantes).
+  - **Relecteur 2 (`APPROUVÉ`)** : 0 `BLOQUANT`, 0 `MAJEUR` (1 `MINEUR` factorisation `validate_mark_target`, 1 `NOTE` doc `FAN_MARK_MOUNT` mono-partition).
+- **Tests & lints** : `cargo clippy -p malo-os -p malo-cli --all-targets -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::pedantic` = 0 warning/erreur ; `cargo test -p malo-cli` = **5/5 OK** ; `cargo test -p malo-os` = **10/10 OK**.
+- **Verdict final** : `DOUBLE-PASS`.

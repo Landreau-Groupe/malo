@@ -1,0 +1,303 @@
+use std::path::{Path, PathBuf};
+
+use malo_core::audit::{AuditCategory, AuditDecision, AuditEventInput, AuditRisk};
+use malo_core::config::{MAX_CONFIG_FILE_BYTES, MaloConfig};
+use malo_core::error::{MaloError, Result};
+use malo_core::levels::SecurityLevel;
+use malo_core::paths::OsPathFlavor;
+use malo_core::sanitize::strip_unsafe_display_chars;
+use malo_os::fs_safe::{
+    append_audit_entry, read_regular_bounded, validate_secure_dir, validate_secure_regular_file,
+    write_atomic_nofollow,
+};
+use malo_os::{AppPaths, resolve_app_paths, resolve_level3_system_paths};
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_ALERT: i32 = 1;
+pub const EXIT_CONFIG_ERROR: i32 = 2;
+pub const EXIT_HUMAN_DENIED: i32 = 3;
+
+#[derive(Debug)]
+pub struct AppContext {
+    pub paths: AppPaths,
+    pub config: MaloConfig,
+    pub flavor: OsPathFlavor,
+    pub config_override: Option<PathBuf>,
+}
+
+#[must_use]
+pub fn safe_err(err: &MaloError) -> String {
+    strip_unsafe_display_chars(&err.to_string())
+}
+
+#[must_use]
+pub fn safe_disp(path: &Path) -> String {
+    strip_unsafe_display_chars(&path.display().to_string())
+}
+
+/// Checks whether the immutable system Level 3 config declares `SystemShield`.
+/// Any error other than `NotFound` fails closed.
+fn system_level3_is_active() -> Result<Option<(AppPaths, MaloConfig)>> {
+    let sys_paths = resolve_level3_system_paths()?;
+    match std::fs::symlink_metadata(&sys_paths.config_file) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(MaloError::io(
+            format!("stat {}", safe_disp(&sys_paths.config_file)),
+            err,
+        )),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(MaloError::SymlinkRejected(sys_paths.config_file));
+            }
+            if !meta.file_type().is_file() {
+                return Err(MaloError::Config(format!(
+                    "{} doit être un fichier régulier",
+                    safe_disp(&sys_paths.config_file)
+                )));
+            }
+            validate_secure_regular_file(&sys_paths.config_file)?;
+            let raw = read_regular_bounded(&sys_paths.config_file, MAX_CONFIG_FILE_BYTES)?;
+            let cfg = MaloConfig::from_toml_str(&raw)?;
+            if cfg.security_level == SecurityLevel::SystemShield {
+                Ok(Some((sys_paths, cfg)))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Resolves validated `AppPaths` and optional already-parsed `MaloConfig` (single read).
+/// Always checks immutable Level 3 system config first so `--portable` / `--config` can never
+/// downgrade or bypass a host-level `SystemShield` deployment.
+///
+/// # Errors
+/// Returns an error if path validation, symlink checks, Level 3 enforcement, or TOML parsing fails.
+pub fn resolve_paths(
+    portable_flag: bool,
+    config_override: Option<&Path>,
+) -> Result<(AppPaths, Option<MaloConfig>)> {
+    if let Some((sys_paths, sys_cfg)) = system_level3_is_active()? {
+        if portable_flag || config_override.is_some() {
+            return Err(MaloError::Config(
+                "le mode portable et --config sont interdits lorsqu'un déploiement Niveau 3 système est actif"
+                    .to_owned(),
+            ));
+        }
+        return Ok((sys_paths, Some(sys_cfg)));
+    }
+
+    if let Some(cfg_path) = config_override {
+        if portable_flag {
+            return Err(MaloError::Config(
+                "--portable et --config sont mutuellement exclusifs".to_owned(),
+            ));
+        }
+        let abs = if cfg_path.is_absolute() {
+            cfg_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|err| MaloError::io("lecture dossier courant", err))?
+                .join(cfg_path)
+        };
+        let parent = abs
+            .parent()
+            .ok_or_else(|| MaloError::Config("chemin --config sans dossier parent".to_owned()))?
+            .to_path_buf();
+        if matches!(
+            parent.to_str(),
+            Some("/tmp" | "/private/tmp" | "/var/tmp" | "/dev/shm" | "/")
+        ) {
+            return Err(MaloError::Config(
+                "dossier partagé (/tmp, /private/tmp, /var/tmp, /dev/shm, /) interdit comme parent de --config"
+                    .to_owned(),
+            ));
+        }
+        if std::fs::symlink_metadata(&parent).is_ok() {
+            validate_secure_dir(&parent)?;
+        }
+        let loaded_cfg = load_optional_config(&abs)?;
+        if loaded_cfg
+            .as_ref()
+            .is_some_and(|c| c.security_level == SecurityLevel::SystemShield)
+        {
+            return Err(MaloError::Config(
+                "--config est interdit pour une configuration Niveau 3 (Bouclier Système)"
+                    .to_owned(),
+            ));
+        }
+        let runtime_dir = parent.join("runtime");
+        #[cfg(target_os = "macos")]
+        let socket_file = runtime_dir.join("m.sock");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let socket_file = runtime_dir.join("malo.sock");
+        #[cfg(not(unix))]
+        let socket_file = PathBuf::new();
+
+        return Ok((
+            AppPaths {
+                portable: false,
+                audit_file: parent.join("audit.jsonl"),
+                audit_state_file: parent.join("audit.state"),
+                audit_anchor_file: parent.join("audit.head"),
+                config_dir: parent.clone(),
+                state_dir: parent,
+                runtime_dir,
+                config_file: abs,
+                socket_file,
+            },
+            loaded_cfg,
+        ));
+    }
+
+    let initial = resolve_app_paths(portable_flag, SecurityLevel::Portable)?;
+    let loaded_cfg = load_optional_config(&initial.config_file)?;
+    if loaded_cfg
+        .as_ref()
+        .is_some_and(|c| c.security_level == SecurityLevel::SystemShield)
+    {
+        if portable_flag {
+            return Err(MaloError::Config(
+                "le mode portable est interdit au Niveau 3 (Bouclier Système)".to_owned(),
+            ));
+        }
+        return Ok((
+            resolve_app_paths(false, SecurityLevel::SystemShield)?,
+            loaded_cfg,
+        ));
+    }
+    Ok((initial, loaded_cfg))
+}
+
+impl AppContext {
+    /// Loads `AppPaths` and strictly validates `malo.toml` in a single read pass.
+    /// Defaults to `MaloConfig::default()` ONLY when the config file does not exist (`NotFound`).
+    ///
+    /// # Errors
+    /// Returns an error if the config is a symlink, insecure, unreadable, or invalid TOML.
+    pub fn load(portable_flag: bool, config_override: Option<&Path>) -> Result<Self> {
+        let (paths, loaded_cfg) = resolve_paths(portable_flag, config_override)?;
+        let flavor = OsPathFlavor::current();
+        let config = loaded_cfg.unwrap_or_default();
+        Ok(Self {
+            paths,
+            config,
+            flavor,
+            config_override: config_override.map(Path::to_path_buf),
+        })
+    }
+
+    /// Validates, atomically persists `malo.toml` (`0600`, nofollow), and appends an audit entry.
+    /// When `enforce_audit` is true (Levels 2 & 3, including transitions out of Level 2), audit failure
+    /// restores the previous `malo.toml` contents and returns `Err` (fail-closed).
+    ///
+    /// # Errors
+    /// Returns an error if validation, saving, or mandatory audit fails.
+    pub fn save_config(
+        &self,
+        category: AuditCategory,
+        action: &str,
+        detail: &str,
+        enforce_audit: bool,
+    ) -> Result<Option<String>> {
+        self.config.validate(self.flavor)?;
+        let toml_text = self.config.to_toml_string()?;
+        let prev_toml = match std::fs::symlink_metadata(&self.paths.config_file) {
+            Ok(meta) if meta.file_type().is_file() => {
+                Some(read_regular_bounded(&self.paths.config_file, MAX_CONFIG_FILE_BYTES)?)
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(MaloError::SymlinkRejected(self.paths.config_file.clone()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(MaloError::io("lecture config précédente", err)),
+            Ok(_) => {
+                return Err(MaloError::Config(
+                    "fichier de configuration existant invalide".to_owned(),
+                ));
+            }
+        };
+
+        write_atomic_nofollow(&self.paths.config_file, &toml_text, false)?;
+        let audit_res = self.append_audit(
+            category,
+            action,
+            AuditDecision::Info,
+            &safe_disp(&self.paths.config_file),
+            "cli",
+            AuditRisk::Low,
+            detail,
+        );
+        match audit_res {
+            Ok(_) => Ok(None),
+            Err(err) if enforce_audit => {
+                // Roll back malo.toml to its previous state on mandatory audit failure.
+                if let Some(old) = prev_toml {
+                    let _ = write_atomic_nofollow(&self.paths.config_file, &old, false);
+                } else {
+                    let _ = std::fs::remove_file(&self.paths.config_file);
+                }
+                Err(MaloError::Audit(format!(
+                    "écriture audit obligatoire échouée (configuration restaurée) : {}",
+                    safe_err(&err)
+                )))
+            }
+            Err(err) => Ok(Some(format!("échec écriture audit : {}", safe_err(&err)))),
+        }
+    }
+
+    /// Appends a single hash-chained audit entry.
+    ///
+    /// # Errors
+    /// Returns an error if directory/file security checks, anchor check, or I/O fail.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "miroir direct des champs AuditEventInput pour clarté des appels"
+    )]
+    pub fn append_audit(
+        &self,
+        category: AuditCategory,
+        action: &str,
+        decision: AuditDecision,
+        target: &str,
+        actor: &str,
+        risk: AuditRisk,
+        detail: &str,
+    ) -> Result<malo_core::audit::AuditEntry> {
+        append_audit_entry(
+            &self.paths.audit_file,
+            &self.paths.audit_anchor_file,
+            &AuditEventInput {
+                category,
+                action,
+                decision,
+                target,
+                actor,
+                risk,
+                detail,
+            },
+        )
+    }
+}
+
+fn load_optional_config(path: &Path) -> Result<Option<MaloConfig>> {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(MaloError::io(format!("stat {}", safe_disp(path)), err)),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(MaloError::SymlinkRejected(path.to_path_buf()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(MaloError::Config(format!(
+                    "{} doit être un fichier régulier",
+                    safe_disp(path)
+                )));
+            }
+            validate_secure_regular_file(path)?;
+            let raw = read_regular_bounded(path, MAX_CONFIG_FILE_BYTES)?;
+            let cfg = MaloConfig::from_toml_str(&raw)?;
+            Ok(Some(cfg))
+        }
+    }
+}
