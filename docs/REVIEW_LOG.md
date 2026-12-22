@@ -34,3 +34,15 @@ Critère bloquant : verdict `DOUBLE-PASS` exigé (0 `BLOQUANT`, 0 `MAJEUR` sur l
 - **Passe 3** : Relecteur 1 (`APPROUVÉ`, 0 `BLOQUANT`, 0 `MAJEUR`, 0 `MINEUR`).
 - **Tests & lints** : `cargo clippy -p malo-core --all-targets -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::pedantic` = 0 warning/erreur ; `cargo test -p malo-core` = **40/40 OK**.
 - **Verdict final** : `DOUBLE-PASS`.
+
+## Jalon 2 — `crates/malo-os`, `crates/malo-ipc` & `docs/INSTALL_LEVEL3.md`
+
+- **Fichiers couverts** : `crates/malo-os/{Cargo.toml,src/{lib,fs_safe,linux,macos,windows,level3}.rs}`, `crates/malo-ipc/{Cargo.toml,src/lib.rs}`, `docs/INSTALL_LEVEL3.md`, `crates/malo-core/src/paths.rs` (`validate_xdg_abs_path`).
+- **Passe 1** :
+  - **Relecteur 1 (`REFUSÉ`)** : 4 `BLOQUANT` (`F_GETFL` sur `event_fd` `fanotify` reflétant `event_f_flags`, `setgroups` absent/`gid == 0` dans `spawn_popup_stdio`, rupture rotation audit 10 Mio, Niveau 3 lisant encore `HOME`/`XDG_*`), 7 `MAJEUR` (`is_procfs_path` lexical, `Drop` `FAN_DENY` absent, deadlock pipe 65 540 o, TOCTOU `chmod`/FIFO, kill-switch macOS, `windows.rs` `is_elevated`/`icacls`, `level3.rs` PowerShell/systemd).
+  - **Relecteur 2 (`REFUSÉ`)** : 2 `BLOQUANT` (`detect_access_kind`, rotation audit), 6 `MAJEUR` (O(N²) audit, `windows-sys` inutilisé, bugs chemins Windows, deadlock pipe + `popup_pids`, `LaunchAgent` vs `LaunchDaemon`, couverture de tests).
+- **Corrections appliquées** : `FAN_OPEN_PERM` fail-closed `AccessKind::Write`, `PendingFanotifyEvent` `Drop` `FAN_DENY` avec `Arc<OwnedFd>`, `fstatfs` (5 magic numbers dont `TMPFS_MAGIC`), `FAN_MARK_DONT_FOLLOW`, `meta.vers`/`metadata_len`/`event_len`, retry `EINTR`, `drop_privileges_ordered` (`setgroups(0, null)` → `setgid` → `setuid`), pipe I/O concurrent + env display explicite, rotation `audit.state` + détection troncature `audit.head` + lecture O(1) en octets bruts UTF-8-safe (> 16 Kio accentué testé), `O_DIRECTORY | O_NOFOLLOW` + `fchmod`, `O_NONBLOCK`, `file_exists_strict`, Niveau 3 chemins immuables, `validate_unix_killswitch` partagé Linux/macOS, `windows-sys` retiré, `LaunchDaemon`, `ProtectHome=read-only`, `RestrictAddressFamilies=AF_UNIX`, `IPAddressDeny=any`, `$LASTEXITCODE`, `icacls /save`, deadline IPC anti-slowloris + `validate_socket_node` + rejet octets résiduels.
+- **Passe 2** : Relecteur 1 (`REFUSÉ`, 3 `MAJEUR` : `Arc<OwnedFd>`, ordre `pre_exec` vs `cmd.uid()/gid()`, UTF-8 `read_last_audit_line`), Relecteur 2 (`REFUSÉ`, 1 `BLOQUANT` : UTF-8 `read_last_audit_line`). Corrections appliquées.
+- **Passe 3** : Relecteur 1 (`APPROUVÉ`, 0 `BLOQUANT`, 0 `MAJEUR`, 26 blocs `unsafe` mono-opération documentés `// SAFETY:` exclusivement dans `malo-os`), Relecteur 2 (`APPROUVÉ`, 0 `BLOQUANT`, 0 `MAJEUR`).
+- **Tests & lints** : `cargo clippy -p malo-core -p malo-os -p malo-ipc --all-targets -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::pedantic` = 0 warning/erreur ; `cargo test -p malo-core -p malo-os -p malo-ipc` = **53/53 OK** (40 core + 10 os + 3 ipc).
+- **Verdict final** : `DOUBLE-PASS`.

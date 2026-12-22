@@ -474,12 +474,13 @@ pub fn validate_xdg_abs_path(raw: &str, flavor: OsPathFlavor) -> Result<PathBuf>
             reason: "variable XDG relative refusée".to_owned(),
         });
     }
-    let normalized = if flavor == OsPathFlavor::current() {
+    let (canonical_out, normalized) = if flavor == OsPathFlavor::current() {
         let canon = canonicalize_best_effort(Path::new(raw), flavor)?;
         let canon_s = path_to_strict_utf8(&canon, flavor)?;
-        normalize_for_glob(&canon_s, flavor)?
+        let norm = normalize_for_glob(&canon_s, flavor)?;
+        (canon, norm)
     } else {
-        normalize_for_glob(raw, flavor)?
+        (PathBuf::from(raw), normalize_for_glob(raw, flavor)?)
     };
     for forbidden in ["/tmp", "/var/tmp", "/dev/shm"] {
         if normalized == forbidden
@@ -493,7 +494,7 @@ pub fn validate_xdg_abs_path(raw: &str, flavor: OsPathFlavor) -> Result<PathBuf>
             });
         }
     }
-    Ok(PathBuf::from(raw))
+    Ok(canonical_out)
 }
 
 #[cfg(test)]

@@ -346,6 +346,28 @@ pub const fn should_rotate(file_size_bytes: u64) -> bool {
     file_size_bytes >= MAX_AUDIT_FILE_BYTES
 }
 
+/// Serializes a single `AuditEntry` as a compact JSONL line (terminated by `\n`).
+///
+/// # Errors
+/// Returns an error if JSON serialization fails.
+pub fn serialize_entry_jsonl(entry: &AuditEntry) -> Result<String> {
+    let mut line = serde_json::to_string(entry).map_err(|err| MaloError::Serialization {
+        context: "entrée audit JSONL".to_owned(),
+        detail: err.to_string(),
+    })?;
+    line.push('\n');
+    Ok(line)
+}
+
+/// Deserializes a single `AuditEntry` from a JSONL line (strict `deny_unknown_fields`).
+///
+/// # Errors
+/// Returns an error if the line is malformed or contains unknown fields.
+pub fn deserialize_entry_jsonl(line: &str) -> Result<AuditEntry> {
+    serde_json::from_str(line)
+        .map_err(|err| MaloError::Audit(format!("ligne d'audit corrompue : {err}")))
+}
+
 /// Serializes audit entries as formatted JSON.
 ///
 /// # Errors

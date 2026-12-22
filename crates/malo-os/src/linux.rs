@@ -1,0 +1,743 @@
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use malo_core::config::AccessKind;
+use malo_core::error::{MaloError, Result};
+use malo_core::ipc_proto::MAX_IPC_FRAME_BYTES;
+use malo_core::sanitize::strip_unsafe_display_chars;
+
+use crate::{FanotifySupport, KillswitchStatus, PeerCreds, ProcessInfo};
+
+/// Immutable Level 3 emergency kill-switch path on Linux (never configurable via `malo.toml`).
+pub const LEVEL3_KILLSWITCH_PATH: &str = "/run/malo/disable";
+
+// Linux filesystem magic numbers from <linux/magic.h>.
+// Note: `TMPFS_MAGIC` (`0x0102_1994`) matches `devtmpfs` under `/dev` and also rejects `tmpfs` mounts.
+const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+const SYSFS_MAGIC: i64 = 0x6265_6572;
+const TMPFS_MAGIC: i64 = 0x0102_1994;
+const CGROUP_SUPER_MAGIC: i64 = 0x0027_e0eb;
+const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+
+const IMMUTABLE_SYSTEM_DIRS: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/dev",
+    "/usr/lib",
+    "/usr/lib64",
+    "/lib",
+    "/lib64",
+];
+
+#[must_use]
+pub fn detect_wsl2() -> bool {
+    let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let lower = osrelease.to_ascii_lowercase();
+    lower.contains("microsoft") || lower.contains("wsl")
+}
+
+#[must_use]
+pub fn get_euid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, cannot fail, and has no memory safety preconditions.
+    unsafe { libc::geteuid() }
+}
+
+#[must_use]
+pub fn is_root() -> bool {
+    get_euid() == 0
+}
+
+#[must_use]
+pub fn has_gui_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+/// Inspects kernel peer credentials via `SO_PEERCRED` on a connected Linux `AF_UNIX` stream socket.
+///
+/// # Errors
+/// Returns an error if `getsockopt(SO_PEERCRED)` fails or returns incomplete credentials.
+pub fn ipc_peer_creds(stream: &UnixStream) -> Result<PeerCreds> {
+    let fd = stream.as_raw_fd();
+    let expected_size = std::mem::size_of::<libc::ucred>();
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = u32::try_from(expected_size)
+        .map_err(|_| MaloError::Ipc("taille ucred invalide".to_owned()))?;
+    // SAFETY: `fd` is a live UnixStream descriptor; `cred` and `len` are valid initialized out-pointers
+    // matching `libc::ucred` size.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(MaloError::io(
+            "getsockopt SO_PEERCRED",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    if usize::try_from(len).unwrap_or(0) != expected_size || cred.uid == u32::MAX {
+        return Err(MaloError::Ipc("structure ucred incomplète ou invalide".to_owned()));
+    }
+    Ok(PeerCreds {
+        uid: cred.uid,
+        gid: cred.gid,
+        pid: if cred.pid > 0 {
+            u32::try_from(cred.pid).ok()
+        } else {
+            None
+        },
+    })
+}
+
+/// Reads bounded process metadata from `/proc/<pid>`. Command line is explicitly marked untrusted
+/// (`argv[0]`/`PR_SET_NAME` spoofable by caller).
+#[must_use]
+pub fn read_process_info(pid: u32) -> ProcessInfo {
+    let status = std::fs::File::open(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|f| {
+            let mut s = String::new();
+            f.take(8_192).read_to_string(&mut s).ok()?;
+            Some(s)
+        })
+        .unwrap_or_default();
+    let mut parent_pid = 0_u32;
+    let mut uid = None;
+    let mut name = String::new();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            parent_pid = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("Uid:") {
+            uid = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("Name:") {
+            name = strip_unsafe_display_chars(rest.trim());
+        }
+    }
+
+    let mut raw_cmd = Vec::new();
+    if let Ok(file) = std::fs::File::open(format!("/proc/{pid}/cmdline")) {
+        let _ = file.take(512).read_to_end(&mut raw_cmd);
+    }
+    let normalized_cmd: Vec<u8> = raw_cmd
+        .into_iter()
+        .map(|b| if b == 0 { b' ' } else { b })
+        .collect();
+    let cmdline_untrusted = strip_unsafe_display_chars(&String::from_utf8_lossy(&normalized_cmd))
+        .trim()
+        .to_owned();
+
+    ProcessInfo {
+        pid,
+        ppid: parent_pid,
+        uid,
+        name: if name.is_empty() {
+            "inconnu".to_owned()
+        } else {
+            name
+        },
+        cmdline_untrusted,
+    }
+}
+
+/// Probes kernel `fanotify` availability for `malo doctor` without requiring root.
+#[must_use]
+pub fn probe_fanotify_support() -> FanotifySupport {
+    let sysctl_present = Path::new("/proc/sys/fs/fanotify/max_queued_events").is_file();
+    if !sysctl_present {
+        return FanotifySupport {
+            supported: false,
+            access_permissions_enabled: Some(false),
+            detail: "interface /proc/sys/fs/fanotify absente dans ce noyau".to_owned(),
+        };
+    }
+    let root_note = if is_root() {
+        "processus privilégié actif"
+    } else {
+        "CAP_SYS_ADMIN requis pour FAN_OPEN_PERM (Niveau 3)"
+    };
+    FanotifySupport {
+        supported: true,
+        access_permissions_enabled: None,
+        detail: format!("fanotify détecté ({root_note}) ; CONFIG_FANOTIFY_ACCESS_PERMISSIONS vérifié au démarrage Niveau 3"),
+    }
+}
+
+/// Strictly validates the immutable Level 3 kill-switch `/run/malo/disable`.
+#[must_use]
+pub fn check_killswitch_level3() -> KillswitchStatus {
+    crate::fs_safe::validate_unix_killswitch(Path::new(LEVEL3_KILLSWITCH_PATH), 0)
+}
+
+/// Lexical check for paths beneath `/proc` (used together with `fstatfs` `PROC_SUPER_MAGIC` in `mark_path`).
+#[must_use]
+pub fn is_procfs_path(path: &Path) -> bool {
+    path.starts_with("/proc")
+}
+
+/// Checks via `fstatfs` whether an open descriptor resides on a forbidden pseudo-filesystem
+/// (`procfs`, `sysfs`, `devtmpfs`, `cgroup`, `cgroup2`).
+fn is_forbidden_pseudo_fs(fd: &OwnedFd) -> bool {
+    let mut statfs_buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `fd` is a live open descriptor; `statfs_buf` is a writable aligned out-pointer.
+    let rc = unsafe { libc::fstatfs(fd.as_raw_fd(), statfs_buf.as_mut_ptr()) };
+    if rc != 0 {
+        // Fail-closed: refuse to mark filesystems whose magic type cannot be verified.
+        return true;
+    }
+    // SAFETY: `fstatfs` returned 0 and fully initialized `statfs_buf`.
+    let st = unsafe { statfs_buf.assume_init() };
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "f_type est i64 sur x86_64 et u32/i32 sur d'autres architectures Linux"
+    )]
+    let f_type = st.f_type as i64;
+    matches!(
+        f_type,
+        PROC_SUPER_MAGIC | SYSFS_MAGIC | TMPFS_MAGIC | CGROUP_SUPER_MAGIC | CGROUP2_SUPER_MAGIC
+    )
+}
+
+/// RAII wrapper for a single pending `FAN_OPEN_PERM` event.
+/// Holds `Arc<OwnedFd>` so `Drop` can never write to a closed or recycled descriptor even if
+/// `FanotifyGuard` is dropped first. **Automatically sends `FAN_DENY` on `Drop`** (fail-closed).
+#[derive(Debug)]
+pub struct PendingFanotifyEvent {
+    fanotify_fd: Arc<OwnedFd>,
+    event_fd: OwnedFd,
+    responded: bool,
+    pub pid: u32,
+    /// `FAN_OPEN_PERM` on Linux does NOT expose the caller's `O_RDONLY`/`O_WRONLY`/`O_RDWR` flags;
+    /// `event_fd` always reflects `event_f_flags` passed to `fanotify_init`. Fail-closed: `Write`.
+    pub access: AccessKind,
+    pub resolved_path: Option<PathBuf>,
+}
+
+impl PendingFanotifyEvent {
+    /// Sends `FAN_ALLOW` or `FAN_DENY` once and marks the event resolved.
+    ///
+    /// # Errors
+    /// Returns an error if writing the response struct fails.
+    pub fn respond(mut self, allow: bool) -> Result<()> {
+        let res = write_fanotify_response(&self.fanotify_fd, self.event_fd.as_raw_fd(), allow);
+        self.responded = res.is_ok();
+        res
+    }
+}
+
+impl Drop for PendingFanotifyEvent {
+    fn drop(&mut self) {
+        if !self.responded {
+            // Fail-closed: ensure caller never hangs indefinitely on early return/error.
+            let _ = write_fanotify_response(&self.fanotify_fd, self.event_fd.as_raw_fd(), false);
+        }
+    }
+}
+
+fn write_fanotify_response(
+    fanotify_fd: &OwnedFd,
+    event_fd: std::os::fd::RawFd,
+    allow: bool,
+) -> Result<()> {
+    let decision = if allow {
+        libc::FAN_ALLOW
+    } else {
+        libc::FAN_DENY
+    };
+    let resp = libc::fanotify_response {
+        fd: event_fd,
+        response: decision,
+    };
+    let size = std::mem::size_of::<libc::fanotify_response>();
+    loop {
+        // SAFETY: `fanotify_fd` is kept live by `Arc<OwnedFd>`; `resp` is a valid initialized struct.
+        let written = unsafe {
+            libc::write(
+                fanotify_fd.as_raw_fd(),
+                std::ptr::from_ref(&resp).cast::<libc::c_void>(),
+                size,
+            )
+        };
+        if written >= 0 {
+            if usize::try_from(written).unwrap_or(0) != size {
+                return Err(MaloError::Policy(
+                    "écriture partielle fanotify_response".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(MaloError::io("write fanotify_response", err));
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum PollOutcome {
+    Event(PendingFanotifyEvent),
+    QueueOverflow,
+    Timeout,
+}
+
+/// Minimal, RAII-safe Linux `fanotify` (`FAN_OPEN_PERM`) guard for Level 3.
+/// - Refuses `procfs`, `sysfs`, `devtmpfs`, `cgroup*` via `O_PATH | O_NOFOLLOW` + `fstatfs`.
+/// - Refuses immutable system dirs (`/usr/lib`, `/lib`, etc.) and uses `FAN_MARK_DONT_FOLLOW`.
+/// - Treats every `FAN_OPEN_PERM` event fail-closed as `AccessKind::Write` (kernel limitation:
+///   `event_fd` reflects `event_f_flags`, never the caller's open flags).
+/// - Note: kernel fails open if this process dies abruptly (`SIGKILL`/OOM/`panic = "abort"`).
+pub struct FanotifyGuard {
+    fd: Arc<OwnedFd>,
+    self_pid: u32,
+    popup_pids: BTreeSet<u32>,
+}
+
+impl FanotifyGuard {
+    /// Initializes a `FAN_CLASS_CONTENT` `fanotify` group (requires `CAP_SYS_ADMIN` / root).
+    ///
+    /// # Errors
+    /// Returns an error if `fanotify_init` fails.
+    pub fn init() -> Result<Self> {
+        let flags = libc::FAN_CLASS_CONTENT | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK;
+        let event_f_flags = u32::try_from(libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC)
+            .map_err(|_| MaloError::LevelUnavailable("drapeaux fanotify invalides".to_owned()))?;
+        // SAFETY: syscall with constant valid flags; returned fd is immediately checked and wrapped in `OwnedFd`.
+        let raw_fd = unsafe { libc::fanotify_init(flags, event_f_flags) };
+        if raw_fd < 0 {
+            return Err(MaloError::LevelUnavailable(format!(
+                "fanotify_init refusé (CAP_SYS_ADMIN / CONFIG_FANOTIFY_ACCESS_PERMISSIONS requis) : {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: `raw_fd >= 0` is uniquely owned by this struct.
+        let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        Ok(Self {
+            fd,
+            self_pid: std::process::id(),
+            popup_pids: BTreeSet::new(),
+        })
+    }
+
+    pub fn track_popup_pid(&mut self, pid: u32) {
+        self.popup_pids.insert(pid);
+    }
+
+    pub fn untrack_popup_pid(&mut self, pid: u32) {
+        self.popup_pids.remove(&pid);
+    }
+
+    /// Adds a `FAN_OPEN_PERM` mark after validating the target is NOT a pseudo-FS (`fstatfs`),
+    /// NOT a symlink (`O_NOFOLLOW` + `FAN_MARK_DONT_FOLLOW`), and NOT an immutable system dir.
+    ///
+    /// # Errors
+    /// Returns an error on forbidden filesystems/paths, symlinks, NUL bytes, or `fanotify_mark` failure.
+    pub fn mark_path(&self, path: &Path) -> Result<()> {
+        let canon = std::fs::canonicalize(path).map_err(|err| {
+            MaloError::io(
+                format!("canonicalisation mark {}", strip_unsafe_display_chars(&path.display().to_string())),
+                err,
+            )
+        })?;
+        for forbidden in IMMUTABLE_SYSTEM_DIRS {
+            if canon.starts_with(forbidden) {
+                return Err(MaloError::Policy(format!(
+                    "refus de poser fanotify_mark sur le dossier système immuable {forbidden}"
+                )));
+            }
+        }
+        let c_path = path_to_cstring(path)?;
+        // Open with O_PATH | O_NOFOLLOW | O_CLOEXEC to verify filesystem magic without side effects.
+        // SAFETY: `c_path` is a live NUL-terminated string; returned fd is wrapped in `OwnedFd`.
+        let check_raw = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if check_raw < 0 {
+            return Err(MaloError::io(
+                "open O_PATH|O_NOFOLLOW avant fanotify_mark",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        // SAFETY: `check_raw >= 0` is uniquely owned by `check_fd`.
+        let check_fd = unsafe { OwnedFd::from_raw_fd(check_raw) };
+        if is_forbidden_pseudo_fs(&check_fd) {
+            return Err(MaloError::Policy(
+                "refus de poser fanotify_mark sur pseudo-filesystem noyau (procfs/sysfs/devtmpfs/cgroup)".to_owned(),
+            ));
+        }
+
+        let mask = libc::FAN_OPEN_PERM;
+        let flags = libc::FAN_MARK_ADD | libc::FAN_MARK_DONT_FOLLOW;
+        // SAFETY: `self.fd` is valid; `c_path` is a live NUL-terminated string.
+        let rc = unsafe {
+            libc::fanotify_mark(
+                self.fd.as_raw_fd(),
+                flags,
+                mask,
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(MaloError::io(
+                format!(
+                    "fanotify_mark {}",
+                    strip_unsafe_display_chars(&path.display().to_string())
+                ),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Polls for a single permission event with timeout (ms), strictly validating metadata headers.
+    ///
+    /// # Errors
+    /// Returns an error if `poll`, `read`, or metadata header validation fails.
+    pub fn poll_next(&self, timeout_ms: i32) -> Result<PollOutcome> {
+        let mut pfd = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` references a valid single `pollfd` entry for `self.fd`.
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        if ready == 0 {
+            return Ok(PollOutcome::Timeout);
+        }
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(PollOutcome::Timeout);
+            }
+            return Err(MaloError::io("poll fanotify", err));
+        }
+
+        let mut meta = libc::fanotify_event_metadata {
+            event_len: 0,
+            vers: 0,
+            reserved: 0,
+            metadata_len: 0,
+            mask: 0,
+            fd: -1,
+            pid: 0,
+        };
+        let meta_size = std::mem::size_of::<libc::fanotify_event_metadata>();
+        // SAFETY: reads at most `size_of::<fanotify_event_metadata>()` bytes into aligned stack struct.
+        let n = unsafe {
+            libc::read(
+                self.fd.as_raw_fd(),
+                std::ptr::from_mut(&mut meta).cast::<libc::c_void>(),
+                meta_size,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(PollOutcome::Timeout);
+            }
+            return Err(MaloError::io("read fanotify", err));
+        }
+        if usize::try_from(n).unwrap_or(0) < meta_size {
+            return Ok(PollOutcome::Timeout);
+        }
+        if meta.vers != libc::FANOTIFY_METADATA_VERSION
+            || usize::from(meta.metadata_len) < meta_size
+            || usize::try_from(meta.event_len).unwrap_or(0) != meta_size
+        {
+            if meta.fd >= 0 {
+                // SAFETY: `meta.fd >= 0` was returned exclusively by the kernel; close it via RAII.
+                let _leaked = unsafe { OwnedFd::from_raw_fd(meta.fd) };
+            }
+            return Err(MaloError::Policy(
+                "en-tête fanotify_event_metadata invalide ou version incompatible".to_owned(),
+            ));
+        }
+
+        // Always wrap `meta.fd` immediately if non-negative (even on `FAN_Q_OVERFLOW`) so zero fd leaks.
+        let wrapped_fd = if meta.fd >= 0 {
+            // SAFETY: `meta.fd >= 0` was just returned exclusively for this event.
+            Some(unsafe { OwnedFd::from_raw_fd(meta.fd) })
+        } else {
+            None
+        };
+
+        if (meta.mask & libc::FAN_Q_OVERFLOW) != 0 {
+            return Ok(PollOutcome::QueueOverflow);
+        }
+        let Some(event_fd) = wrapped_fd else {
+            return Err(MaloError::Policy(
+                "événement fanotify sans descripteur valide hors FAN_Q_OVERFLOW".to_owned(),
+            ));
+        };
+
+        let pid = u32::try_from(meta.pid).unwrap_or(0);
+        let resolved_path =
+            std::fs::read_link(format!("/proc/self/fd/{}", event_fd.as_raw_fd())).ok();
+
+        Ok(PollOutcome::Event(PendingFanotifyEvent {
+            fanotify_fd: Arc::clone(&self.fd),
+            event_fd,
+            responded: false,
+            pid,
+            // Fail-closed: `FAN_OPEN_PERM` does not expose caller open flags (`O_WRONLY`/`O_RDWR`).
+            access: AccessKind::Write,
+            resolved_path,
+        }))
+    }
+
+    #[must_use]
+    pub fn is_self_or_popup(&self, event: &PendingFanotifyEvent) -> bool {
+        event.pid == self.self_pid || self.popup_pids.contains(&event.pid)
+    }
+}
+
+fn drop_privileges_ordered(uid: u32, gid: u32) -> std::io::Result<()> {
+    // SAFETY: called strictly from `CommandExt::pre_exec` between `fork` and `exec` while still root;
+    // strict POSIX order is `setgroups(0, null)` -> `setgid(gid)` -> `setuid(uid)`.
+    if unsafe { libc::setgroups(0, std::ptr::null()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: still root before dropping UID; sets primary GID permanently.
+    if unsafe { libc::setgid(gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: final step dropping UID permanently; subsequent privileged calls fail.
+    if unsafe { libc::setuid(uid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn path_to_cstring(path: &Path) -> Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| MaloError::InvalidPath {
+        path: strip_unsafe_display_chars(&path.display().to_string()),
+        reason: "octet NUL interdit dans un chemin fanotify".to_owned(),
+    })
+}
+
+/// Validates privilege-drop target and executable safety before spawning `malo popup` as root.
+fn validate_popup_spawn_params(
+    malo_exe: &Path,
+    target_uid_gid: Option<(u32, u32)>,
+) -> Result<Option<(u32, u32)>> {
+    use std::os::unix::fs::MetadataExt;
+    if !is_root() {
+        return Ok(None);
+    }
+    let Some((uid, gid)) = target_uid_gid else {
+        return Err(MaloError::Policy(
+            "refus d'exécuter malo popup en root sans UID/GID cible".to_owned(),
+        ));
+    };
+    if uid == 0 || gid == 0 {
+        return Err(MaloError::Policy(
+            "refus d'exécuter malo popup avec UID 0 ou GID 0".to_owned(),
+        ));
+    }
+    let meta = std::fs::symlink_metadata(malo_exe)
+        .map_err(|err| MaloError::io("stat binaire malo pour popup", err))?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.uid() != 0
+        || meta.nlink() != 1
+        || (meta.mode() & 0o022 != 0)
+    {
+        return Err(MaloError::Policy(
+            "binaire malo non sécurisé pour exécution depuis le démon root".to_owned(),
+        ));
+    }
+    Ok(Some((uid, gid)))
+}
+
+/// Spawns `malo popup --stdio-approval` over anonymous OS pipes (`O_CLOEXEC`), dropping privileges
+/// completely (`uid`, `gid`, **and `groups(&[])`**) if running as root, passing ONLY explicit
+/// caller display environment (never copying root's `HOME`/`DBUS`/`PATH`), writing stdin and
+/// draining stdout concurrently to avoid the 64 KiB pipe deadlock, and requiring `status.success()`.
+///
+/// # Errors
+/// Returns an error if privilege validation, spawn, timeout, or non-zero exit occurs.
+pub fn spawn_popup_stdio<F>(
+    malo_exe: &Path,
+    target_uid_gid: Option<(u32, u32)>,
+    caller_display_env: &[(&str, &str)],
+    request_frame: &[u8],
+    timeout_secs: u64,
+    mut on_pid_change: F,
+) -> Result<Vec<u8>>
+where
+    F: FnMut(u32, bool),
+{
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let drop_ids = validate_popup_spawn_params(malo_exe, target_uid_gid)?;
+    let max_reply_bytes = 4_u64.saturating_add(u64::try_from(MAX_IPC_FRAME_BYTES).unwrap_or(65_536));
+    if u64::try_from(request_frame.len()).unwrap_or(u64::MAX) > max_reply_bytes {
+        return Err(MaloError::Ipc(
+            "trame de demande pop-up trop volumineuse".to_owned(),
+        ));
+    }
+
+    let mut cmd = Command::new(malo_exe);
+    cmd.arg("popup")
+        .arg("--stdio-approval")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/bin:/bin");
+    for &(key, val) in caller_display_env {
+        if matches!(key, "DISPLAY" | "WAYLAND_DISPLAY" | "XDG_RUNTIME_DIR") {
+            cmd.env(key, val);
+        }
+    }
+
+    if let Some((uid, gid)) = drop_ids {
+        // Do NOT call `cmd.uid()/cmd.gid()` here because std applies them BEFORE `pre_exec`,
+        // which would cause `setgroups(0, NULL)` to fail with EPERM!
+        // SAFETY: `pre_exec` executes `setgroups(0, null)` -> `setgid` -> `setuid` before `exec`.
+        unsafe {
+            cmd.pre_exec(move || drop_privileges_ordered(uid, gid));
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| MaloError::io("spawn malo popup", err))?;
+    let child_pid = child.id();
+    on_pid_change(child_pid, true);
+
+    let frame_owned = request_frame.to_vec();
+    let writer_handle = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || stdin.write_all(&frame_owned).and_then(|()| stdin.flush()))
+    });
+
+    let reader_handle = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let mut reply = Vec::new();
+            let _ = stdout.take(max_reply_bytes).read_to_end(&mut reply);
+            reply
+        })
+    });
+
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(timeout_secs.saturating_add(5)));
+
+    let wait_res = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(MaloError::Policy(
+                        "timeout pop-up dépassé (fail-closed)".to_owned(),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(MaloError::io("wait malo popup", err));
+            }
+        }
+    };
+
+    on_pid_change(child_pid, false);
+
+    if let Some(wh) = writer_handle
+        && !matches!(wh.join(), Ok(Ok(())))
+    {
+        let _ = reader_handle.map(std::thread::JoinHandle::join);
+        return Err(MaloError::Policy(
+            "échec d'écriture de la demande vers malo popup (fail-closed)".to_owned(),
+        ));
+    }
+
+    let reply = match reader_handle {
+        Some(rh) => rh
+            .join()
+            .map_err(|_| MaloError::Policy("thread lecture popup paniqué".to_owned()))?,
+        None => Vec::new(),
+    };
+
+    let status = wait_res?;
+    if !status.success() {
+        return Err(MaloError::Policy(format!(
+            "malo popup s'est terminé en erreur ({status}) — refus fail-closed"
+        )));
+    }
+    Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn rejects_procfs_and_reads_own_process_info() {
+        assert!(is_procfs_path(Path::new("/proc")));
+        assert!(is_procfs_path(Path::new("/proc/self/environ")));
+        assert!(!is_procfs_path(Path::new("/tmp/proc_fake")));
+
+        let info = read_process_info(std::process::id());
+        assert_eq!(info.pid, std::process::id());
+        assert_ne!(info.name, "");
+    }
+
+    #[test]
+    fn peer_creds_on_socketpair_matches_current_uid() -> TestResult {
+        let (a, _b) = UnixStream::pair()?;
+        let creds = ipc_peer_creds(&a)?;
+        assert_eq!(creds.uid, get_euid());
+        assert!(creds.pid.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_killswitch_detects_missing_and_symlink() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let missing = tmp.path().join("disable");
+        assert_eq!(
+            crate::fs_safe::validate_unix_killswitch(&missing, get_euid()),
+            KillswitchStatus::Inactive
+        );
+
+        let target = tmp.path().join("real");
+        std::fs::write(&target, "")?;
+        let link = tmp.path().join("disable");
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert!(matches!(
+            crate::fs_safe::validate_unix_killswitch(&link, get_euid()),
+            KillswitchStatus::TamperedOrInvalid { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn probe_fanotify_runs_without_root() {
+        let probe = probe_fanotify_support();
+        assert_ne!(probe.detail, "");
+    }
+}

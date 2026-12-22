@@ -261,10 +261,10 @@ dependencies = [
 name = "malo-os"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "libc",
  "malo-core",
  "tempfile",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
