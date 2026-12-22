@@ -18,7 +18,6 @@ Thumbs.db
 .vault.key.lock
 .malo-portable
 *.glb
-assets-src/
 vault.key
 vault.enc.json
 malo-sbom.json

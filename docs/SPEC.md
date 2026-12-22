@@ -38,7 +38,7 @@ malo (workspace Cargo — édition 2024)
 ├── crates/malo-core   [#![forbid(unsafe_code)]]  Domaine pur, zéro dépendance OS/GUI
 ├── crates/malo-os     [unsafe minimal // SAFETY:] Intégrations Linux (fanotify, SO_PEERCRED), macOS, Windows
 ├── crates/malo-ipc    [#![forbid(unsafe_code)]]  IPC local authentifié, 0 port TCP
-├── crates/malo-ui     [#![deny(unsafe_code)] / #[forbid] manuscrit]  Slint logiciel natif + 11 spritesheets 3D animés embarqués (225 Kio, init paresseuse)
+├── crates/malo-ui     [#![deny(unsafe_code)] / #[forbid] manuscrit]  Slint logiciel natif + icônes SVG vectorielles (init paresseuse)
 └── crates/malo-cli    [#![forbid(unsafe_code)]]  Point d'entrée unique : [[bin]] name = "malo"
 ```
 
@@ -250,13 +250,10 @@ Avant tout affichage de pop-up (fail-closed) :
 
 ---
 
-## 10. Identité visuelle `malo gui` & `malo popup`
+## 10. Interface graphique `malo gui` et `malo popup`
 
-- **Spritesheets 3D studio animés pré-calculés embarqués (`crates/malo-ui/assets/3d/*-anim.png`)** : 11 modèles `.glb` sélectionnés pré-rendus hors ligne en multi-angles (PBR Cook-Torrance/GGX + sphère englobante fixe anti-jitter + éclairage 3 points + 2× SSAA + quantification palette RGBA) en 11 bandes animées (**225 Kio / 230 765 o au total** contre 612 Mio bruts, zéro dépendance 3D/GPU à l'exécution, zéro PNG statique redondant, pilotées par un `Timer` Slint borné basse consommation `140–145 ms` sans débordement `i32` et 0 % CPU au repos) :
-  - Mascotte « Malo » 3D animée 16 frames (`mascot-fox-anim.png`, 360°/lévitation douce) combinée aux badges d'état 3D (`icon-shield-anim.png`, `icon-timer-anim.png`, `icon-alert-anim.png`) pour les 4 états (`calm`, `question`, `shield`, `alert`).
-  - Icônes 3D animées contextuelles (8 à 12 frames) de navigation, en-têtes, niveaux de sécurité et pop-ups : `icon-folder-anim.png`, `icon-ssh-anim.png`, `icon-git-anim.png`, `icon-vault-anim.png`, `icon-key-anim.png`, `icon-timer-anim.png`, `icon-admin-anim.png`, `icon-hazard-anim.png`.
-- Thème clair et sombre adaptatif + bascule manuelle, typographie système native, espacements généreux, contraste WCAG AA, zéro gadget.
-- **7 vues complètes câblées à `malo-core`** : Accueil, Protection Fichiers & Dossiers, Garde SSH, **Coffre Secrets**, Gouvernance Dépôts, Journal d'Audit (avec filtre *Secrets*), Paramètres & Niveaux.
+- **Design system Tailwind / shadcn-ui (`crates/malo-ui/ui/`)** : palette Zinc et sémantiques WCAG AA/AAA en mode clair et mode sombre synchronisés, contrôles 100 % custom (`TwInput`, `TwSegmented*`, `TwSwitch`, `TwCard`, `TwBadge`, `PrimaryButton`, `SecondaryButton`, `DangerButton`) sans `LineEdit`/`ComboBox`/`CheckBox` système, et 13 icônes SVG vectorielles monochromes (`crates/malo-ui/assets/icons/*.svg`, ~4 Kio au total, `0 %` CPU au repos, zéro 3D, zéro timer d'animation).
+- **7 vues câblées à `malo-core`** : Accueil, Protection Fichiers & Dossiers, Garde SSH, Coffre Secrets, Gouvernance Dépôts, Journal d'Audit, Paramètres & Niveaux.
 - **`malo popup`** :
-  - `ApprovalPopupWindow` : compact, centré, toujours au premier plan, focus clavier initial sur **Refuser**, délai de grâce anti-validation réflexe (~500 ms) avant activation de **Autoriser**, barre de compte à rebours fluide, `reason_unverified` assaini et tronqué, motif optionnel de refus, refus automatique si `DISPLAY`/`WAYLAND_DISPLAY` absent (Linux) ou session non interactive sans serveur graphique (macOS/Windows).
-  - `SecretPromptWindow` (`--stdio-secret-prompt` / `--demo-secret`) : champ masqué (`input-type: password`), focus initial sur **Refuser**, délai anti-réflexe 500 ms, compte à rebours, choix `Utiliser une fois` / `Enregistrer & utiliser` / `Refuser`, effacement systématique du champ et des timers à la fermeture (`Drop`).
+  - `ApprovalPopupWindow` : compact, centré, toujours au premier plan, focus clavier initial sur **Refuser**, délai de grâce anti-validation réflexe (`500 ms`) avant activation d'Autoriser, barre de compte à rebours, `reason_unverified` isolé, motif optionnel de refus, refus automatique sans session graphique.
+  - `SecretPromptWindow` (`--stdio-secret-prompt` / `--demo-secret`) : champ masqué (`input-type: password`, fond sombre natif en mode sombre), focus initial sur **Refuser**, délai anti-réflexe `500 ms`, ordre Tab vers les boutons d'action avant le motif de refus, effacement systématique du champ et des timers à la fermeture (`Drop`).

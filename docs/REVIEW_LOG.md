@@ -167,3 +167,15 @@ Critère bloquant : verdict `DOUBLE-PASS` exigé (0 `BLOQUANT`, 0 `MAJEUR` sur l
   - Auditeur UI/3D/Perf/CI : Passe 1 `REFUSÉ` (clé `with:` dupliquée `ci.yml`, `ScrollView` Page 4) → corrigé → Passe 2 **`APPROUVÉ`** (0 issue).
   - Auditeur Docs/Hygiène : Passe 1 `REFUSÉ` (`rustc >= 1.95`, `malo-sbom.json` racine, `#![deny(unsafe_code)]` `malo-ui`) → corrigé → Passe 2 **`APPROUVÉ`** (0 issue).
 - **Verdict final** : `MULTI-AGENT-PASS (43 agents, 0 anomalie bloquante ou majeure)`.
+
+
+## Refonte UI Tailwind / shadcn-ui, Suppression complète de la 3D & Sobriété Docs
+
+- **Suppression totale de la 3D** : suppression de `crates/malo-ui/assets/3d/` (11 spritesheets, `-225 Kio`), suppression des GIFs 3D de `docs/media/` et suppression de `assets-src/glb/` (`-268 Mio` sur disque).
+- **Refonte UI complète sur normes Tailwind CSS v4 / shadcn-ui** :
+  - Palette Zinc + tokens sémantiques WCAG AA/AAA ([`theme.slint`](../crates/malo-ui/ui/theme.slint)).
+  - Remplacement de tous les contrôles natifs `std-widgets` (`LineEdit`, `ComboBox`, `CheckBox`) par des composants 100 % custom cohérents en modes clair et sombre (`TwInput`, `TwSegmented2/3/4`, `TwSwitch`, `TwCard`, `TwBadge`, `PrimaryButton`, `SecondaryButton`, `DangerButton`, `NavItem`, `PageHeader` dans [`components.slint`](../crates/malo-ui/ui/components.slint)).
+  - 13 icônes vectorielles SVG monochromes teintées dynamiquement (`crates/malo-ui/assets/icons/*.svg`, ~4 Kio total, `0 %` CPU au repos, zéro timer d'animation).
+  - Refonte complète des 7 vues de [`app.slint`](../crates/malo-ui/ui/app.slint) (colonnes alignées style DataTable) et des 2 pop-ups de [`popup.slint`](../crates/malo-ui/ui/popup.slint) avec inspection visuelle haute résolution des captures réelles (`malo-dashboard-light.png`, `malo-vault-dark.png`, `malo-popups.png`).
+- **Sobriété documentaire** : réécriture de [`README.md`](../README.md) et mise à jour de [`docs/SPEC.md`](SPEC.md) sans emojis ni formulations promotionnelles.
+- **Compatibilité zéro-installation Linux / WSL2 (`wayland_fallback.rs`)** : ajout d'un fallback Wayland natif `#[forbid(unsafe_code)]` (`winit` Wayland + `softbuffer` + `MinimalSoftwareWindow` + `arboard`, dépendances déjà présentes dans `Cargo.lock`) activé automatiquement lorsque `libxkbcommon-x11.so.0` est absent et que `WAYLAND_DISPLAY` est actif ; validé en exécution réelle sur WSL2 (`malo doctor`, `malo gui`, `malo popup` sans aucun `apt install` utilisateur).

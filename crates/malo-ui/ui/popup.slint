@@ -1,11 +1,18 @@
-import { LineEdit, ScrollView, Palette } from "std-widgets.slint";
+import { ScrollView, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { MaloIcon3D, MaloMascot } from "mascot.slint";
-import { Badge, Card, DangerButton, PrimaryButton, SecondaryButton } from "components.slint";
+import { MaloIcon, MaloStatusIcon } from "mascot.slint";
+import {
+    TwBadge,
+    TwCard,
+    TwInput,
+    DangerButton,
+    PrimaryButton,
+    SecondaryButton,
+} from "components.slint";
 
 export component ApprovalPopupWindow inherits Window {
     in property <string> title-text: "Demande d'approbation";
-    in property <string> kind-icon: "timer";
+    in property <string> kind-icon: "shield";
     in property <string> target-text: "";
     in property <string> action-text: "";
     in property <string> risk-label: "DANGEREUX";
@@ -28,9 +35,9 @@ export component ApprovalPopupWindow inherits Window {
 
     title: "Malo — Approbation requise";
     preferred-width: 560px;
-    preferred-height: 490px;
+    preferred-height: 510px;
     min-width: 510px;
-    min-height: 450px;
+    min-height: 460px;
     always-on-top: true;
     background: Theme.bg;
     forward-focus: deny-btn;
@@ -51,151 +58,178 @@ export component ApprovalPopupWindow inherits Window {
         }
 
         VerticalLayout {
-            padding: 18px;
-            spacing: 12px;
+            padding: 20px;
+            spacing: 14px;
 
-            // Header with contextual 3D icon + risk emblem
+            // Header
             HorizontalLayout {
                 spacing: 12px;
-                alignment: start;
-                MaloIcon3D {
-                    kind: root.kind-icon;
-                    icon-size: 56px;
-                    animated: true;
-                    glow: true;
-                }
+
                 VerticalLayout {
-                    spacing: 4px;
                     alignment: center;
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: Theme.radius-md;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        MaloIcon {
+                            x: 11px;
+                            y: 11px;
+                            name: root.kind-icon;
+                            size: 18px;
+                            tint: Theme.text;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 3px;
                     horizontal-stretch: 1;
                     HorizontalLayout {
                         spacing: 8px;
+                        alignment: start;
                         Text {
                             text: root.title-text;
                             color: Theme.text;
                             font-size: 16px;
                             font-weight: 700;
+                            vertical-alignment: center;
+                            overflow: elide;
                         }
-                        Badge {
-                            text: root.risk-label;
-                            fg: root.risk-label == "LECTURE" ? Theme.success : root.risk-label == "ÉCRITURE" ? Theme.warning : Theme.danger;
-                            bg: root.risk-label == "LECTURE" ? Theme.success-soft : root.risk-label == "ÉCRITURE" ? Theme.warning-soft : Theme.danger-soft;
+                        VerticalLayout {
+                            alignment: center;
+                            TwBadge {
+                                text: root.risk-label;
+                                fg: root.risk-label == "DANGEREUX" ? Theme.danger-fg
+                                    : root.risk-label == "ÉCRITURE" ? Theme.warning-fg
+                                    : Theme.success-fg;
+                                bg: root.risk-label == "DANGEREUX" ? Theme.danger-bg
+                                    : root.risk-label == "ÉCRITURE" ? Theme.warning-bg
+                                    : Theme.success-bg;
+                                stroke: root.risk-label == "DANGEREUX" ? Theme.danger-border
+                                    : root.risk-label == "ÉCRITURE" ? Theme.warning-border
+                                    : Theme.success-border;
+                            }
                         }
                     }
                     Text {
                         text: root.caller-meta;
                         color: Theme.text-muted;
                         font-size: 12px;
+                        overflow: elide;
                     }
                 }
-                if root.risk-label == "DANGEREUX": MaloIcon3D {
-                    kind: "hazard";
-                    icon-size: 42px;
-                    animated: true;
-                    glow: true;
-                }
             }
 
-            // Countdown bar (fail-closed -> Deny at 0)
+            // Countdown bar
             Rectangle {
-                height: 6px;
-                border-radius: 3px;
-                background: Theme.surface-alt;
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.surface-muted;
                 clip: true;
                 Rectangle {
-                    x: 0;
-                    y: 0;
-                    height: 100%;
-                    width: parent.width * Math.clamp(root.remaining-ratio, 0.0, 1.0);
-                    border-radius: 3px;
-                    background: root.remaining-seconds <= 7 ? Theme.danger-bg : Theme.warning;
+                    x: 0px;
+                    y: 0px;
+                    height: 4px;
+                    width: parent.width * max(0.0, min(1.0, root.remaining-ratio));
+                    border-radius: 2px;
+                    background: root.remaining-seconds <= 5 ? Theme.danger-solid : Theme.primary-bg;
                 }
             }
 
-            ScrollView {
+            // Authoritative target & commands
+            TwCard {
                 vertical-stretch: 1;
-                VerticalLayout {
-                    width: parent.visible-width;
-                    spacing: 10px;
+                min-height: 155px;
+                ScrollView {
+                    VerticalLayout {
+                        width: parent.visible-width;
+                        padding: 14px;
+                        spacing: 8px;
 
-                    Card {
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 6px;
-                            Text {
-                                text: "Cible exacte (" + root.action-text + ")";
-                                color: Theme.text-muted;
-                                font-size: 11px;
-                                font-weight: 600;
-                            }
-                            Text {
-                                text: root.target-text;
-                                color: Theme.text;
-                                font-size: 13px;
-                                font-weight: 600;
-                                wrap: word-wrap;
-                            }
-                            if root.caller-cmd != "": Text {
-                                text: "Commande appelante (non fiable) : " + root.caller-cmd;
-                                color: Theme.text-muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-                            if root.commands-text != "": Rectangle {
-                                background: Theme.surface-alt;
-                                border-radius: 8px;
-                                VerticalLayout {
-                                    padding: 8px;
-                                    Text {
-                                        text: root.commands-text;
-                                        color: Theme.text;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
+                        Text {
+                            text: "CIBLE EXACTE (" + root.action-text + ")";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: root.target-text;
+                            color: Theme.text;
+                            font-size: 13.5px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        if root.caller-cmd != "": Text {
+                            text: "Appelant (non fiable) : " + root.caller-cmd;
+                            color: Theme.text-muted;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        if root.commands-text != "": Rectangle {
+                            border-radius: Theme.radius-sm;
+                            background: Theme.surface-muted;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            VerticalLayout {
+                                padding: 10px;
+                                Text {
+                                    text: root.commands-text;
+                                    color: Theme.text;
+                                    font-size: 12.5px;
+                                    wrap: word-wrap;
                                 }
                             }
                         }
                     }
+                }
+            }
 
-                    Card {
-                        background: Theme.warning-soft;
-                        border-color: Theme.warning;
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 4px;
-                            Text {
-                                text: "Déclaration de l'appelant — non vérifiée";
-                                color: Theme.warning;
-                                font-size: 11px;
-                                font-weight: 700;
-                            }
-                            Text {
-                                text: root.reason-unverified == "" ? "(Aucun motif fourni)" : root.reason-unverified;
-                                color: Theme.text;
-                                font-size: 12px;
-                                wrap: word-wrap;
-                            }
-                        }
+            // Unverified caller declaration (visually separated)
+            if root.reason-unverified != "": Rectangle {
+                border-radius: Theme.radius-md;
+                background: Theme.warning-bg;
+                border-width: 1px;
+                border-color: Theme.warning-border;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 4px;
+                    Text {
+                        text: "DÉCLARATION DE L'APPELANT — NON VÉRIFIÉE";
+                        color: Theme.warning-fg;
+                        font-size: 10.5px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.reason-unverified;
+                        color: Theme.text;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
                     }
                 }
             }
 
+            // Optional refusal reason
             VerticalLayout {
-                spacing: 4px;
+                vertical-stretch: 0;
+                spacing: 6px;
                 Text {
-                    text: root.allow-enabled
-                        ? "Motif de refus (optionnel) · refus automatique dans " + root.remaining-seconds + " s"
-                        : "Vérification anti-réflexe en cours… · refus automatique dans " + root.remaining-seconds + " s";
+                    text: "Motif de refus (optionnel) — refus automatique dans " + root.remaining-seconds + " s";
                     color: Theme.text-muted;
-                    font-size: 11px;
+                    font-size: 11.5px;
+                    height: 16px;
                 }
-                LineEdit {
+                TwInput {
                     text <=> root.refusal-reason;
-                    placeholder-text: "Ex. : opération non demandée";
+                    placeholder: "Ex. opération non demandée";
                     accepted => { root.decide-deny(root.refusal-reason); }
                 }
             }
 
+            // Action footer
             HorizontalLayout {
                 spacing: 8px;
                 alignment: end;
@@ -245,9 +279,9 @@ export component SecretPromptWindow inherits Window {
 
     title: "Malo — Saisie sécurisée d'un secret";
     preferred-width: 580px;
-    preferred-height: 560px;
+    preferred-height: 590px;
     min-width: 520px;
-    min-height: 510px;
+    min-height: 530px;
     always-on-top: true;
     background: Theme.bg;
     forward-focus: secret-deny-btn;
@@ -261,6 +295,7 @@ export component SecretPromptWindow inherits Window {
     FocusScope {
         capture-key-pressed(event) => {
             if (event.text == Key.Escape) {
+                root.secret-input = "";
                 root.decide-deny(root.refusal-reason);
                 return accept;
             }
@@ -268,175 +303,200 @@ export component SecretPromptWindow inherits Window {
         }
 
         VerticalLayout {
-            padding: 18px;
+            padding: 20px;
             spacing: 12px;
 
+            // Header
             HorizontalLayout {
                 spacing: 12px;
-                alignment: start;
-                MaloIcon3D {
-                    kind: "key";
-                    icon-size: 56px;
-                    animated: true;
-                    glow: true;
-                }
+
                 VerticalLayout {
-                    spacing: 4px;
                     alignment: center;
+                    MaloStatusIcon { state: "question"; box-size: 40px; }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 3px;
                     horizontal-stretch: 1;
                     HorizontalLayout {
                         spacing: 8px;
+                        alignment: start;
                         Text {
                             text: "Identifiant demandé (absent du coffre)";
                             color: Theme.text;
-                            font-size: 15px;
+                            font-size: 15.5px;
                             font-weight: 700;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            overflow: elide;
                         }
-                        Badge {
-                            text: root.kind-label;
-                            fg: Theme.teal;
-                            bg: Theme.teal-soft;
+                        VerticalLayout {
+                            alignment: center;
+                            TwBadge {
+                                text: root.kind-label;
+                                fg: Theme.accent-fg;
+                                bg: Theme.accent-bg;
+                                stroke: Theme.accent-border;
+                            }
                         }
                     }
                     Text {
                         text: root.caller-meta;
                         color: Theme.text-muted;
                         font-size: 12px;
+                        overflow: elide;
                     }
-                }
-                MaloMascot {
-                    state: "question";
-                    icon-size: 46px;
                 }
             }
 
+            // Countdown bar
             Rectangle {
-                height: 6px;
-                border-radius: 3px;
-                background: Theme.surface-alt;
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.surface-muted;
                 clip: true;
                 Rectangle {
-                    x: 0;
-                    y: 0;
-                    height: 100%;
-                    width: parent.width * Math.clamp(root.remaining-ratio, 0.0, 1.0);
-                    border-radius: 3px;
-                    background: root.remaining-seconds <= 10 ? Theme.danger-bg : Theme.teal;
+                    x: 0px;
+                    y: 0px;
+                    height: 4px;
+                    width: parent.width * max(0.0, min(1.0, root.remaining-ratio));
+                    border-radius: 2px;
+                    background: root.remaining-seconds <= 10 ? Theme.danger-solid : Theme.accent;
                 }
             }
 
-            ScrollView {
+            // Target & blind-injection context
+            TwCard {
                 vertical-stretch: 1;
-                VerticalLayout {
-                    width: parent.visible-width;
-                    spacing: 10px;
+                min-height: 175px;
+                ScrollView {
+                    VerticalLayout {
+                        width: parent.visible-width;
+                        padding: 14px;
+                        spacing: 8px;
 
-                    Card {
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 6px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                Text {
-                                    text: "Secret : " + root.secret-name;
-                                    color: Theme.text;
-                                    font-size: 14px;
-                                    font-weight: 700;
-                                    horizontal-stretch: 1;
-                                }
-                                Badge {
-                                    text: "$" + root.env-var;
-                                    fg: Theme.accent;
-                                    bg: Theme.accent-soft;
-                                }
-                            }
+                        HorizontalLayout {
+                            spacing: 8px;
                             Text {
-                                text: "La valeur collée ci-dessous ne sera JAMAIS lisible par l'IA ni inscrite dans les journaux.";
-                                color: Theme.success;
-                                font-size: 11px;
-                                font-weight: 600;
-                                wrap: word-wrap;
+                                text: "Secret : " + root.secret-name;
+                                color: Theme.text;
+                                font-size: 14px;
+                                font-weight: 700;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                overflow: elide;
                             }
-                            if root.command-preview != "": Rectangle {
-                                background: Theme.surface-alt;
-                                border-radius: 8px;
-                                VerticalLayout {
-                                    padding: 8px;
-                                    spacing: 2px;
-                                    Text {
-                                        text: "Commande destinataire (injection aveugle) :";
-                                        color: Theme.text-muted;
-                                        font-size: 10px;
-                                        font-weight: 600;
-                                    }
-                                    Text {
-                                        text: root.command-preview;
-                                        color: Theme.text;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
-                                }
-                            }
-                            if root.caller-cmd != "": Text {
-                                text: "Appelant (non fiable) : " + root.caller-cmd;
-                                color: Theme.text-muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
+                            TwBadge {
+                                text: "$" + root.env-var;
+                                fg: Theme.accent-fg;
+                                bg: Theme.accent-bg;
+                                stroke: Theme.accent-border;
                             }
                         }
-                    }
 
-                    Card {
-                        background: Theme.warning-soft;
-                        border-color: Theme.warning;
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 4px;
-                            Text {
-                                text: "Déclaration de l'appelant — non vérifiée";
-                                color: Theme.warning;
-                                font-size: 11px;
-                                font-weight: 700;
+                        Text {
+                            text: "La valeur collée ci-dessous ne sera jamais lisible par l'agent ni écrite dans les journaux.";
+                            color: Theme.success-fg;
+                            font-size: 12px;
+                            font-weight: 500;
+                            wrap: word-wrap;
+                        }
+
+                        if root.command-preview != "": Rectangle {
+                            border-radius: Theme.radius-sm;
+                            background: Theme.surface-muted;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 4px;
+                                Text {
+                                    text: "COMMANDE DESTINATAIRE (INJECTION AVEUGLE)";
+                                    color: Theme.text-muted;
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: root.command-preview;
+                                    color: Theme.text;
+                                    font-size: 12.5px;
+                                    wrap: word-wrap;
+                                }
                             }
-                            Text {
-                                text: root.reason-unverified == "" ? "(Aucun motif fourni)" : root.reason-unverified;
-                                color: Theme.text;
-                                font-size: 12px;
-                                wrap: word-wrap;
-                            }
+                        }
+
+                        if root.caller-cmd != "": Text {
+                            text: "Appelant (non fiable) : " + root.caller-cmd;
+                            color: Theme.text-muted;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
                         }
                     }
                 }
             }
 
-            // Masked paste input + primary actions BEFORE optional refusal reason so Tab from
-            // `secret-input` never jumps straight into refusal-reason (accidental deny on Enter).
+            // Unverified caller declaration
+            if root.reason-unverified != "": Rectangle {
+                border-radius: Theme.radius-md;
+                background: Theme.warning-bg;
+                border-width: 1px;
+                border-color: Theme.warning-border;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 4px;
+                    Text {
+                        text: "DÉCLARATION DE L'APPELANT — NON VÉRIFIÉE";
+                        color: Theme.warning-fg;
+                        font-size: 10.5px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.reason-unverified;
+                        color: Theme.text;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Masked secret input
             VerticalLayout {
+                vertical-stretch: 0;
                 spacing: 6px;
                 Text {
-                    text: "Collez la valeur du secret (masquée · Ctrl/Cmd+V) :";
+                    text: "Valeur du secret (masquée · Ctrl/Cmd+V)";
                     color: Theme.text;
-                    font-size: 12px;
+                    font-size: 12.5px;
                     font-weight: 600;
+                    height: 18px;
                 }
-                LineEdit {
+                TwInput {
                     text <=> root.secret-input;
                     input-type: password;
-                    placeholder-text: "Mot de passe, clé API ou token à injecter…";
+                    placeholder: "Collez le mot de passe, la clé API ou le token...";
                     edited => { root.error-text = ""; }
+                    accepted => {
+                        if (root.allow-enabled && root.secret-input != "") {
+                            if (root.allow-save) {
+                                root.decide-save-and-use(root.secret-input);
+                            } else if (root.allow-use-once) {
+                                root.decide-use-once(root.secret-input);
+                            }
+                        }
+                    }
                 }
                 if root.error-text != "": Text {
                     text: root.error-text;
-                    color: Theme.danger;
-                    font-size: 11px;
+                    color: Theme.danger-fg;
+                    font-size: 11.5px;
                     font-weight: 600;
                     wrap: word-wrap;
                 }
             }
 
+            // Primary actions placed immediately after secret-input for clean Tab order
             HorizontalLayout {
+                vertical-stretch: 0;
                 spacing: 8px;
                 alignment: end;
 
@@ -446,30 +506,37 @@ export component SecretPromptWindow inherits Window {
                     clicked => { root.decide-use-once(root.secret-input); }
                 }
                 if root.allow-save: PrimaryButton {
-                    text: root.allow-use-once ? "Enregistrer & utiliser" : "Enregistrer dans le coffre";
+                    text: "Enregistrer et utiliser";
                     enabled: root.allow-enabled && root.secret-input != "";
                     clicked => { root.decide-save-and-use(root.secret-input); }
                 }
                 secret-deny-btn := DangerButton {
                     text: "Refuser (défaut)";
                     emphasized: true;
-                    clicked => { root.decide-deny(root.refusal-reason); }
+                    clicked => {
+                        root.secret-input = "";
+                        root.decide-deny(root.refusal-reason);
+                    }
                 }
             }
 
+            // Optional refusal reason below actions
             VerticalLayout {
-                spacing: 4px;
+                vertical-stretch: 0;
+                spacing: 6px;
                 Text {
-                    text: root.allow-enabled
-                        ? "Motif de refus (optionnel) · refus automatique dans " + root.remaining-seconds + " s"
-                        : "Vérification anti-réflexe en cours… · refus automatique dans " + root.remaining-seconds + " s";
+                    text: "Motif de refus (optionnel) — refus automatique dans " + root.remaining-seconds + " s";
                     color: Theme.text-muted;
-                    font-size: 11px;
+                    font-size: 11.5px;
+                    height: 16px;
                 }
-                LineEdit {
+                TwInput {
                     text <=> root.refusal-reason;
-                    placeholder-text: "Ex. : clé non autorisée pour cet outil";
-                    accepted => { root.decide-deny(root.refusal-reason); }
+                    placeholder: "Ex. clé non autorisée pour cet outil";
+                    accepted => {
+                        root.secret-input = "";
+                        root.decide-deny(root.refusal-reason);
+                    }
                 }
             }
         }

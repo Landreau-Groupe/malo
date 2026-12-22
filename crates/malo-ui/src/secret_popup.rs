@@ -414,6 +414,9 @@ pub fn run_secret_prompt_request(
             "session graphique indisponible : refus automatique (fail-closed)",
         );
     }
+    if let Err(err) = crate::ensure_gui_platform() {
+        return make_deny_response(req, &format!("{err} (fail-closed)"));
+    }
 
     let result_cell: Rc<RefCell<Option<SecretPromptResponse>>> = Rc::new(RefCell::new(None));
     let result_cb = Rc::clone(&result_cell);

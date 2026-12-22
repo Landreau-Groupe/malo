@@ -36,6 +36,20 @@ pub mod controller;
 pub mod popup;
 #[forbid(unsafe_code)]
 pub mod secret_popup;
+#[cfg(target_os = "linux")]
+#[forbid(unsafe_code)]
+mod wayland_fallback;
+
+pub(crate) fn ensure_gui_platform() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        wayland_fallback::ensure_linux_gui_platform()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        malo_os::check_gui_runtime_prereqs()
+    }
+}
 
 use malo_core::error::{MaloError, Result};
 use malo_os::AppPaths;
@@ -54,6 +68,7 @@ pub fn run_gui(paths: &AppPaths) -> Result<()> {
             platform.os_name
         )));
     }
+    ensure_gui_platform()?;
 
     let ui = MaloMainWindow::new()
         .map_err(|err| MaloError::LevelUnavailable(format!("échec init Slint : {err}")))?;

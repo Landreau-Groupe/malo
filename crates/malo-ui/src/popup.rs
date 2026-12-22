@@ -170,6 +170,9 @@ pub fn run_popup_request(req: &ApprovalRequest, has_gui_session: bool) -> Approv
             "session graphique indisponible : refus automatique (fail-closed)",
         );
     }
+    if let Err(err) = crate::ensure_gui_platform() {
+        return make_deny_response(req, &format!("{err} (fail-closed)"));
+    }
 
     let result_cell: Rc<RefCell<Option<ApprovalResponse>>> = Rc::new(RefCell::new(None));
     let result_cb = Rc::clone(&result_cell);

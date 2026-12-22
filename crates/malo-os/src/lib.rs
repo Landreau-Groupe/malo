@@ -215,6 +215,28 @@ pub fn authoritative_user_home() -> Option<PathBuf> {
     }
 }
 
+/// Checks platform-specific runtime prerequisites before initializing Slint (`winit`),
+/// returning an actionable error instead of letting `xkbcommon-dl` abort on missing X11 libraries.
+///
+/// # Errors
+/// Returns `MaloError::LevelUnavailable` if a required GUI session or shared library is missing.
+pub fn check_gui_runtime_prereqs() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::check_gui_runtime_prereqs()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if current_platform_info().has_gui_session {
+            Ok(())
+        } else {
+            Err(MaloError::LevelUnavailable(
+                "aucune session graphique interactive détectée".to_owned(),
+            ))
+        }
+    }
+}
+
 /// Generates `N` cryptographically secure random bytes from the OS CSPRNG.
 ///
 /// # Errors

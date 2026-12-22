@@ -1,169 +1,153 @@
-<div align="center">
+# malo
 
-<img src="docs/media/malo-hero.gif" alt="Malo — Suite SI locale déterministe (Mascotte 3D animée)" width="720" />
+Suite locale de sécurité déterministe pour encadrer les agents de développement IA (fichiers sensibles, accès SSH, secrets/API, gouvernance de dépôts et journal d'audit SHA-256).
 
-# Malo
-
-**Le garde-fou local, 100 % déterministe, qui protège vos fichiers, vos serveurs SSH, vos secrets et vos dépôts face aux agents IA.**
-
-[![Rust 2024](https://img.shields.io/badge/Rust-Edition_2024-orange?logo=rust)](Cargo.toml)
-[![Binaire unique](https://img.shields.io/badge/Binaire-Unique_malo-16a34a)](crates/malo-cli/Cargo.toml)
-[![Zéro IA · Zéro Réseau](https://img.shields.io/badge/Zéro_IA-Zéro_Réseau_Sortant-0284c7)](deny.toml)
-[![UI Native Slint](https://img.shields.io/badge/GUI-Slint_100%25_Rust-6366f1)](crates/malo-ui/Cargo.toml)
-[![Licences](https://img.shields.io/badge/Licence-MIT_OR_Apache--2.0_%2B_Slint-64748b)](LICENSE)
-
-[Pourquoi Malo ?](#-pourquoi-malo-) · [Aperçu visuel](#-interface-native--pop-ups-fail-closed) · [Installation](#-installation-rapide) · [Coffre Secrets](#-coffre-à-secrets-chiffré--injection-aveugle) · [Niveaux 1 / 2 / 3](#-les-3-niveaux-de-sécurité-progressifs) · [Commandes CLI](#-référence-complète-des-commandes)
-
-</div>
+- **Binaire unique** (`malo`, Rust édition 2024) : les commandes CLI s'exécutent en quelques millisecondes sans charger l'interface graphique ; `malo gui` et `malo popup` initialisent Slint à la demande (rendu logiciel pur Rust, sans WebView ni GPU).
+- **100 % déterministe** : aucune IA embarquée, aucun appel réseau sortant, aucune télémétrie (vérifié à la compilation par [`deny.toml`](deny.toml)).
+- **Mode portable par défaut (Niveau 1)** : aucun privilège administrateur, aucune modification du système d'exploitation.
+- **Échec sécurisé (*fail-closed*)** : tout dépassement de délai, chemin suspect, commande obfusquée ou absence de session graphique aboutit automatiquement à un refus.
 
 ---
 
-## 🎯 Pourquoi Malo ?
+## Interface graphique et pop-ups
 
-Les agents IA de développement (Antigravity, Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot) exécutent des commandes, lisent des fichiers et manipulent vos dépôts à grande vitesse. **Malo** pose une frontière de sécurité **locale, transparente et strictement déterministe** entre eux et vos actifs critiques :
+L'interface native (`malo gui` et `malo popup`) repose sur un design system inspiré de Tailwind CSS / shadcn-ui (palette Zinc, modes clair et sombre cohérents sur tous les contrôles, contrastes WCAG AA/AAA, icônes vectorielles SVG monochromes, `0 %` CPU au repos).
 
-- **Zéro IA embarquée, zéro appel réseau sortant, zéro télémétrie** (vérifié à la compilation via [`deny.toml`](deny.toml)).
-- **Un seul exécutable : `malo`** — les commandes CLI répondent en quelques millisecondes (`4–15 ms`) sans charger l'interface graphique ; `malo gui` et `malo popup` initialisent Slint paresseusement (rendu logiciel pur Rust, zéro WebView/Electron/GPU).
-- **Mode portable par défaut (Niveau 1)** — zéro droit administrateur, zéro modification du système d'exploitation.
-- **Échec sécurisé (*fail-closed*)** — tout délai dépassé, anomalie de chemin, commande obfusquée ou absence d'affichage bascule automatiquement en **Refus**.
-- **Conforme aux 7 principes ANSSI v1.0 et au modèle STRIDE ENISA v0.4** (voir [`docs/SPEC.md`](docs/SPEC.md)).
+### Tableau de bord (mode clair)
 
-<div align="center">
-  <img src="docs/media/malo-3d-showcase.gif" alt="Les 6 piliers de sécurité de Malo en 3D animée" width="760" />
-</div>
+![Tableau de bord Malo en mode clair](docs/media/malo-dashboard-light.png)
 
----
+### Coffre à secrets chiffré (mode sombre)
 
-## 🖥️ Interface native & Pop-ups *Fail-Closed*
+![Coffre à secrets Malo en mode sombre](docs/media/malo-vault-dark.png)
 
-`malo gui` embarque **11 spritesheets 3D animés pré-rendus** (total **225 Kio** compressés, 0 % CPU au repos grâce à un `Timer` Slint borné), un mode Clair et un mode Sombre synchronisés jusque dans les pop-ups, et 7 vues complètes câblées en direct sur `malo-core`.
+### Pop-ups d'approbation et saisie masquée
 
-### Tableau de bord temps réel (`malo gui` — Mode Clair)
+Le focus clavier est placé par défaut sur **Refuser**, les boutons d'autorisation sont verrouillés pendant un délai anti-réflexe de `500 ms`, le compte à rebours refuse automatiquement à expiration, et le motif fourni par l'appelant est isolé dans un encart distinct (*« Déclaration de l'appelant — non vérifiée »*).
 
-<div align="center">
-  <img src="docs/media/malo-gui-live.gif" alt="Tableau de bord Malo en direct (animation 3D et journal SHA-256)" width="860" />
-</div>
-
-### Coffre à Secrets chiffré (`malo gui` — Mode Sombre)
-
-<div align="center">
-  <img src="docs/media/malo-gui-vault-dark.png" alt="Coffre à secrets Malo en mode sombre" width="860" />
-</div>
-
-### Fenêtres d'approbation & Saisie masquée à la demande (`malo popup`)
-
-- Focus clavier initial toujours placé sur **Refuser (défaut)** + délai anti-validation réflexe de **500 ms** avant déverrouillage des boutons d'autorisation.
-- Compte à rebours fluide (`30 s` par défaut → **refus automatique**).
-- Motif déclaré par l'agent isolé dans un encart séparé **« Déclaration de l'appelant — non vérifiée »**.
-
-<div align="center">
-  <img src="docs/media/malo-popups.png" alt="Pop-up d'approbation SSH et pop-up de saisie masquée d'un secret" width="900" />
-</div>
+![Pop-up d'approbation SSH et pop-up de saisie masquée d'un secret](docs/media/malo-popups.png)
 
 ---
 
-## 🔐 Coffre à Secrets chiffré & Injection aveugle
+## Fonctionnalités principales
 
-L'agent IA peut utiliser vos mots de passe, clés API et tokens **sans jamais pouvoir les lire**, ni dans la mémoire du coffre, ni dans les sorties `stdout`/`stderr` :
+### 1. Coffre à secrets chiffré et injection aveugle (`malo vault`)
+
+Permet de stocker mots de passe, clés API et jetons chiffrés localement afin qu'un agent IA puisse les utiliser dans une commande autorisée **sans jamais pouvoir lire leur valeur**.
 
 ```mermaid
 sequenceDiagram
-    actor Humain
+    actor Opérateur
     participant Agent as Agent IA
     participant Malo as malo vault exec
-    participant Vault as Coffre (ChaCha20-Poly1305)
-    participant Cmd as Outil cible (ex. curl)
+    participant Coffre as ChaCha20-Poly1305
+    participant Outil as Commande cible
 
     Agent->>Malo: malo vault exec --secret stripe-api-dev -- curl https://api.stripe.com/v1/balance
-    Note over Malo: Filtre anti-exfiltration (zéro shell, zéro env/printenv/bash)
+    Note over Malo: Filtre anti-exfiltration (zéro shell, zéro env/printenv/interpréteur)
     alt Secret absent du coffre
-        Malo->>Humain: Ouvre SecretPromptWindow (champ masqué Ctrl/Cmd+V)
-        Humain-->>Malo: Colle le secret (Utiliser une fois ou Enregistrer & utiliser)
-    else Secret déjà chiffré dans le coffre
-        Malo->>Humain: Ouvre ApprovalPopupWindow (commande canonique exacte)
-        Humain-->>Malo: Autorise une fois (sinon Refus -> exit 3)
+        Malo->>Opérateur: Fenêtre masquée (Ctrl/Cmd+V)
+        Opérateur-->>Malo: Utiliser une fois, Enregistrer et utiliser, ou Refuser
+    else Secret présent dans le coffre
+        Malo->>Opérateur: Fenêtre d'approbation (commande canonique exacte)
+        Opérateur-->>Malo: Autoriser une fois ou Refuser (code 3)
     end
-    Malo->>Vault: Déchiffre en mémoire Zeroizing (uniquement après accord humain)
-    Malo->>Cmd: env_clear() + PATH fixe + $STRIPE_API_DEV (argv direct, setpgid)
-    Cmd-->>Malo: stdout / stderr (borné 16 Mio fail-closed)
-    Note over Malo: Scrubber 1-passe (brut, Base64, URL, JSON, Hex, inversé)
-    Malo-->>Agent: Sortie nettoyée (toute fuite -> [MALO-SECRET-MASQUÉ:stripe-api-dev])
+    Malo->>Coffre: Déchiffrement Zeroizing uniquement après accord
+    Malo->>Outil: env_clear() + PATH fixe + $STRIPE_API_DEV (argv direct, setpgid)
+    Outil-->>Malo: stdout / stderr (plafonné 16 Mio fail-closed)
+    Note over Malo: Nettoyage 1-passe (brut, Base64, URL, JSON, Hex, inversé)
+    Malo-->>Agent: Sortie nettoyée (fuites -> [MALO-SECRET-MASQUÉ:stripe-api-dev])
 ```
 
-- **Chiffrement au repos** : `ChaCha20-Poly1305` (AEAD) avec clé CSPRNG 256 bits (`vault.key` en `0600` sous verrou `.vault.key.lock`), AAD lié au nom/type/variable, unicité stricte des nonces et empreinte salée `keyed:<12 hex>`.
-- **Saisie à la volée** : `malo vault request --name <nom>` ou `malo vault exec --secret <nom>` ouvre automatiquement la fenêtre masquée si un identifiant manque — il suffit de coller (`Ctrl/Cmd+V`).
-- **Zéro fuite en sortie** : un scrubber en une passe non-chevauchante masque automatiquement le secret sous forme brute, Base64 (standard/URL-safe), URL-encodée, JSON (`/` et `\/`), hexadécimale et inversée.
+- **Chiffrement au repos** : `ChaCha20-Poly1305` (AEAD), clé CSPRNG 256 bits (`vault.key`, `0600`, verrou `.vault.key.lock`), AAD lié au nom/type/variable, unicité stricte des nonces et empreinte salée `keyed:<12 hex>`.
+- **Demande à la volée** : `malo vault request --name <nom>` (ou `malo vault exec` sur un secret absent) ouvre directement la fenêtre de saisie masquée.
+- **Nettoyage des sorties** : moteur en une passe non-chevauchante masquant le secret en clair, Base64 (standard/URL-safe), URL-encodé, JSON (`/` et `\/`), hexadécimal et inversé.
+
+### 2. Garde SSH anti-obfuscation (`malo ssh`)
+
+- Analyse lexicale POSIX fail-closed exécutée **avant** tout pop-up : bloque `base64`, `eval`, redirections, substitutions, pipelines vers interpréteurs, assignations `VAR=/path cmd`, builtins (`trap`, `export`, `enable`) et options d'exécution (`find -exec`, `sed -e`, `tar -I`, `rg --pre`, `git -c`, `docker --entrypoint`, etc.).
+- Plafond dur : 5 commandes atomiques, 1 000 caractères au total.
+- Profil `prod` bloqué par défaut (liste blanche lecture seule explicite et optionnelle).
+
+### 3. Protection fichiers et dossiers (`malo guard`)
+
+- Protège à la fois des **dossiers centralisés** (`protected_dirs`) et **17 globs de fichiers sensibles** préconfigurés partout sur le disque (`**/.env`, `**/site_config.json`, `**/.ssh/id_*`, `**/*.pem`, `**/*.key`, `**/vault.key`, `**/vault.enc.json`, etc.).
+- Canonisation stricte des chemins (résolution symlinks, `..`, noms courts 8.3 Windows) avant évaluation.
+
+### 4. Gouvernance multi-agents et contrôle d'intégrité (`malo init` / `malo check`)
+
+- Détecte la stack du projet (`Cargo.toml`, `package.json`, `pyproject.toml`, `hooks.py` Frappe, `go.mod`, Docker, `.github/workflows/`) sans IA.
+- Crée `.malo/rules.md` et synchronise `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/malo.mdc` et `.github/copilot-instructions.md` via des balises gérées (`<!-- malo:begin -->` / `<!-- malo:end -->`) sans écraser vos règles existantes.
+- Scelle les empreintes dans `.malo/manifest.sha256` ; `malo check` détecte toute altération, fuite de secret, obfuscation ou symlink sortant (`--staged`, `--format text|json|sarif`).
+
+### 5. Journal d'audit chaîné SHA-256 (`malo audit`)
+
+- Journal JSONL append-only avec `entry_hash = SHA256(prev_hash || payload)`, verrouillage concurrent, rotation bornée, détection de troncature (`audit.head`) et export JSON/CSV protégé contre l'injection de formules.
 
 ---
 
-## 🛡️ Les 3 niveaux de sécurité progressifs
+## Niveaux de sécurité progressifs
 
-Aucun changement système n'est appliqué sans votre choix explicite :
-
-| Niveau | Nom | Privilèges | Ce qui est actif | Statut par OS |
+| Niveau | Nom | Privilèges | Effet sur le système | Support par OS |
 |---|---|---|---|---|
-| **1** *(défaut)* | **Portable** | Utilisateur | `init`, `check`, `ssh`, `vault`, `guard test-rule/dry-run`, `audit`, `doctor`, `gui` — zéro modif OS | Linux, WSL2, macOS, Windows |
-| **2** | **Renforcé** | Utilisateur *(opt-in)* | Niveau 1 + démon IPC local authentifié (`0` port TCP, `SO_PEERCRED`/`getpeereid`), journal d'audit obligatoire, `chmod 700` dossiers protégés, hook Git `pre-commit` assisté | Linux, WSL2, macOS *(Named Pipe Windows planifié)* |
-| **3** | **Bouclier Système** | Élévation **manuelle** documentée | Niveau 2 + interception réelle `read`/`write` sur dossiers centralisés et fichiers dispersés (`fanotify` `FAN_OPEN_PERM`), règles lecture seule `root`, kill-switch figé `/run/malo/disable` | **Linux / WSL2 actif** · macOS (`LaunchDaemon` modèle, `LevelUnavailable`) · Windows (script ACL généré, broker Win32 planifié) |
+| **1** *(défaut)* | Portable | Utilisateur | Aucune modification système | Linux, WSL2, macOS, Windows |
+| **2** | Renforcé | Utilisateur *(opt-in)* | Socket IPC local authentifié (`0` port TCP), audit obligatoire, permissions `0700`, hook Git `pre-commit` assisté | Linux, WSL2, macOS *(Named Pipe Windows planifié)* |
+| **3** | Bouclier Système | Élévation manuelle documentée | Interception temps réel `fanotify` (`FAN_OPEN_PERM`), règles lecture seule `root`, kill-switch figé `/run/malo/disable` | **Linux / WSL2 actif** ; macOS (`LaunchDaemon` modèle, `LevelUnavailable`) ; Windows (script ACL généré, broker Win32 planifié) |
 
-> [!IMPORTANT]
-> `malo` n'exécute **jamais** `sudo`, UAC, `curl | sh`, `eval` ou `powershell -EncodedCommand`. Les scripts Niveau 3 sont générés pour **relecture humaine** via `malo level script --os linux|macos|windows` (détails dans [`docs/INSTALL_LEVEL3.md`](docs/INSTALL_LEVEL3.md)).
+`malo` n'exécute jamais d'élévation automatique (`sudo`, UAC) ni `curl | sh`, `eval` ou `powershell -EncodedCommand`. Les scripts Niveau 3 sont générés pour relecture humaine via `malo level script --os linux|macos|windows` (voir [`docs/INSTALL_LEVEL3.md`](docs/INSTALL_LEVEL3.md)).
 
 ---
 
-## 🚀 Installation rapide
+## Installation et compilation
 
-### Prérequis de compilation
+### Prérequis
 
-- **Rust** (toolchain stable, édition 2024 — `rustc >= 1.95`)
-- **Linux / WSL2** (bibliothèques système pour le renderer logiciel Slint) :
+- **Rust** stable, édition 2024 (`rustc >= 1.95`)
+- **Linux / WSL2** (dépendances de compilation du renderer logiciel Slint) :
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
-  libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libfontconfig1-dev
+  libxkbcommon-dev libwayland-dev libfontconfig1-dev
 ```
 
-### Compiler le binaire unique `malo`
+À l'exécution, le binaire bascule automatiquement sur Wayland natif sous Linux/WSL2 lorsque `libxkbcommon-x11.so.0` n'est pas installé (aucun paquet X11 supplémentaire requis pour l'utilisateur final sous WSL2/Wayland).
+
+### Compilation du binaire unique
 
 ```bash
-git clone <url-du-depot> malo
-cd malo
 cargo build --release --locked
 ```
 
-Un **unique exécutable** est produit : `./target/release/malo` (~15,8 Mio, zéro second binaire `malo-gui`).
+Le binaire est généré dans `./target/release/malo` (aucun second exécutable `malo-gui`).
 
-### Mode portable en 1 seconde
+### Mode portable
 
-Placez un fichier vide `.malo-portable` (ou un `malo.toml`) à côté de `malo`, ou passez `--portable` : 100 % des configurations, règles, coffre et journaux restent confinés dans ce dossier (zéro écriture dans `~/.config` ou `%APPDATA%`).
+Créez un fichier vide `.malo-portable` (ou un `malo.toml`) à côté du binaire `malo`, ou passez `--portable` : toute la configuration, le coffre et les journaux restent dans ce répertoire.
 
 ---
 
-## ⚡ Démarrage express (5 minutes)
+## Exemples d'utilisation
 
 ```bash
-# 1. Ouvrir l'interface graphique native complète
+# Interface graphique native
 ./target/release/malo gui
 
-# 2. Gouverner un dépôt pour TOUS les agents IA (AGENTS.md, CLAUDE.md, GEMINI.md, Cursor, Copilot)
+# Gouvernance multi-agents + hook pre-commit
 ./target/release/malo init ./mon-projet --install-hook
+./target/release/malo check ./mon-projet --format sarif
 
-# 3. Vérifier l'intégrité SHA-256, les secrets, l'obfuscation et les symlinks (sortie texte, JSON ou SARIF)
-./target/release/malo check ./mon-projet
-./target/release/malo check ./mon-projet --staged --format sarif
-
-# 4. Déclarer un hôte SSH et tester le filtre anti-obfuscation
+# Garde SSH (simulation et test du blocage anti-obfuscation)
 ./target/release/malo ssh host add --alias dev-api --env dev --target dev@10.0.10.21
-./target/release/malo ssh exec --host dev-api --reason "Santé serveur" --dry-run -- "uptime" -- "df -h"
-./target/release/malo ssh exec --host dev-api --reason "Test blocage" -- "echo id | base64 -d | bash"
+./target/release/malo ssh exec --host dev-api --reason "Santé serveur" --dry-run -- "uptime"
+./target/release/malo ssh exec --host dev-api --reason "Test filtre" -- "echo id | base64 -d | bash"
 
-# 5. Enregistrer un secret chiffré et l'injecter aveuglément sans que l'IA ne le lise
+# Coffre à secrets et injection aveugle
 ./target/release/malo vault set stripe-api-dev --kind api-key --description "Clé paiement dev"
 ./target/release/malo vault list
 ./target/release/malo vault exec --secret stripe-api-dev --reason "Solde API" -- curl -sS https://api.stripe.com/v1/balance
 
-# 6. Tester une règle de protection fichiers & vérifier l'intégrité cryptographique de l'audit
+# Test de règle fichiers, audit et diagnostic
 ./target/release/malo guard test-rule /chemin/vers/.env read
 ./target/release/malo audit verify
 ./target/release/malo doctor
@@ -171,45 +155,45 @@ Placez un fichier vide `.malo-portable` (ou un `malo.toml`) à côté de `malo`,
 
 ---
 
-## 📖 Référence complète des commandes
+## Référence CLI
 
-Options globales applicables à toutes les sous-commandes : `--portable`, `--config <FICHIER>` *(interdit au Niveau 3)*, `--version`, `--help`.
+Options globales : `--portable`, `--config <FICHIER>` *(interdit au Niveau 3)*, `--version`, `--help`.
 
-| Commande | Rôle | Options clés |
+| Commande | Description | Options principales |
 |---|---|---|
-| `malo init [dossier]` | Détecte la stack (`Cargo.toml`, `package.json`, `pyproject.toml`, Frappe `hooks.py`, `go.mod`, Docker, CI), crée `.malo/rules.md`, synchronise les 5 adaptateurs IA sans écraser vos sections métier (`<!-- malo:begin/end -->`) et scelle `.malo/manifest.sha256` | `--targets all\|agents,claude,gemini,cursor,copilot`, `--install-hook`, `--dry-run`, `--profile standard\|strict` |
-| `malo check [dossier]` | Vérifie `.malo/manifest.sha256`, détecte secrets/clés privées/haute entropie, commandes obfusquées et symlinks sortants (zéro valeur brute de secret affichée) | `--staged`, `--format text\|json\|sarif` |
-| `malo ssh host <add\|list\|remove>` | Gère les hôtes SSH typés (`dev`, `staging`, `prod` bloqué par défaut) | `--alias`, `--env dev\|staging\|prod`, `--target` |
-| `malo ssh exec` | Filtre lexical POSIX anti-obfuscation (max 5 commandes / 1 000 car.) puis approbation humaine | `--host`, `--reason`, `--dry-run`, `--mock-decision allow\|deny`, `-- <cmd1> [-- <cmd2>...]` |
-| `malo vault <set\|list\|remove\|request\|exec>` | Coffre chiffré `ChaCha20-Poly1305`, demande interactive de secret manquant, injection aveugle et scrubber multi-encodages | `--kind api-key\|token\|password\|generic`, `--env-var`, `--from-stdin`, `--secret <nom[=VAR]>`, `--no-prompt`, `--dry-run`, `--mock-decision` |
-| `malo guard <status\|check-config\|test-rule\|add-dir\|add-file\|dry-run\|daemon>` | Protection dossiers centralisés + 17 globs de fichiers sensibles par défaut (`**/.env`, `**/.ssh/id_*`, `**/vault.key`, etc.) + démon IPC N2 / `fanotify` N3 | `--label`, `--allow-ttl`, `--max-requests` |
-| `malo audit <tail\|verify\|export>` | Journal JSONL append-only chaîné SHA-256 + détection d'altération/troncature + export sécurisé anti-injection CSV | `-n <lignes>`, `--format json\|csv`, `--output <fichier>` |
-| `malo status` | Affiche un résumé immédiat (niveau actif, mode, règles, audit, démon IPC) | — |
-| `malo level <show\|preview\|set\|script>` | Consulte, prévisualise ou change le niveau `1`/`2` ; génère le script Niveau 3 à relire par un humain | `--os linux\|macos\|windows`, `--bin <chemin>` |
-| `malo doctor` | Diagnostic environnement (permissions, `fanotify`/WSL2, audit, coffre `vault.key`, session graphique, kill-switch) | — |
-| `malo gui` | Lance l'interface graphique native Slint (7 vues, clair/sombre, 3D animée) | — |
-| `malo popup` | Fenêtre compacte fail-closed (aperçu ou pont stdio anonyme) | `--stdio-approval`, `--stdio-secret-prompt`, `--demo-secret` |
+| `malo init [dossier]` | Génère `.malo/rules.md`, les adaptateurs IA et `.malo/manifest.sha256` | `--targets`, `--install-hook`, `--dry-run`, `--profile standard\|strict` |
+| `malo check [dossier]` | Vérifie manifeste, secrets, obfuscation et symlinks | `--staged`, `--format text\|json\|sarif` |
+| `malo ssh host <add\|list\|remove>` | Gère les hôtes SSH (`dev`, `staging`, `prod`) | `--alias`, `--env`, `--target` |
+| `malo ssh exec` | Filtre puis soumet un lot de commandes SSH à approbation | `--host`, `--reason`, `--dry-run`, `--mock-decision allow\|deny`, `-- <cmd>...` |
+| `malo vault <set\|list\|remove\|request\|exec>` | Coffre chiffré, saisie à la demande et injection aveugle | `--kind`, `--env-var`, `--from-stdin`, `--secret <nom[=VAR]>`, `--no-prompt`, `--dry-run`, `--mock-decision` |
+| `malo guard <status\|check-config\|test-rule\|add-dir\|add-file\|dry-run\|daemon>` | Règles fichiers/dossiers et démon IPC / `fanotify` | `--label`, `--allow-ttl`, `--max-requests` |
+| `malo audit <tail\|verify\|export>` | Consultation, vérification SHA-256 et export JSON/CSV | `-n`, `--format json\|csv`, `--output` |
+| `malo status` | Résumé rapide de l'état local | — |
+| `malo level <show\|preview\|set\|script>` | Gestion des niveaux 1 / 2 et génération script Niveau 3 | `--os linux\|macos\|windows`, `--bin` |
+| `malo doctor` | Diagnostic environnement (permissions, `fanotify`, audit, coffre, GUI) | — |
+| `malo gui` | Lance l'interface graphique native Slint | — |
+| `malo popup` | Pop-up fail-closed ou pont stdio anonyme | `--stdio-approval`, `--stdio-secret-prompt`, `--demo-secret` |
 
-### Codes retour déterministes
+### Codes retour
 
 | Code | Signification |
 |---|---|
 | `0` | Succès / aucune alerte / décision autorisée |
 | `1` | Alerte de sécurité (`check`, `audit verify`, `doctor`), règle protégée (`guard test-rule`) ou blocage pré-pop-up (`ssh`, `vault exec`) |
 | `2` | Erreur de configuration, d'arguments, de schéma, de permission ou d'environnement |
-| `3` | Refus explicite de l'opérateur humain (ou délai dépassé) dans `malo ssh exec`, `malo vault exec` ou `malo vault request` |
+| `3` | Refus explicite de l'opérateur humain ou délai dépassé (`ssh exec`, `vault exec`, `vault request`) |
 
 ---
 
-## 🏗️ Architecture du workspace
+## Architecture du workspace
 
 ```mermaid
 flowchart LR
-    CLI["malo-cli\n(binaire unique malo)\n#![forbid(unsafe_code)]"]
-    UI["malo-ui\n(Slint logiciel + 11 sprites 3D)\n#![deny(unsafe_code)] / #[forbid] manuscrit"]
-    IPC["malo-ipc\n(socket Unix / Named Pipe)\n#![forbid(unsafe_code)]"]
-    OS["malo-os\n(fanotify, fs_safe, vault_fs)\nunsafe minimal // SAFETY:"]
-    CORE["malo-core\n(policy, ssh, vault, audit, init, check)\n#![forbid(unsafe_code)]"]
+    CLI["malo-cli\nbinaire unique malo\n#![forbid(unsafe_code)]"]
+    UI["malo-ui\nSlint logiciel + SVG\n#![deny(unsafe_code)] / #[forbid] manuscrit"]
+    IPC["malo-ipc\nsocket Unix / Named Pipe\n#![forbid(unsafe_code)]"]
+    OS["malo-os\nfanotify, fs_safe, vault_fs\nunsafe minimal // SAFETY:"]
+    CORE["malo-core\npolicy, ssh, vault, audit, init, check\n#![forbid(unsafe_code)]"]
 
     CLI --> UI
     CLI --> IPC
@@ -223,21 +207,7 @@ flowchart LR
     OS --> CORE
 ```
 
-| Crate | Rôle | `unsafe` |
-|---|---|---|
-| [`crates/malo-core`](crates/malo-core) | Domaine pur (0 dépendance OS/GUI) : policy engine, canonisation chemins, `init`/`check`, filtre SSH, chiffrement Vault + scrubber 1-passe, chaîne SHA-256, protocole IPC | Interdit (`#![forbid(unsafe_code)]`) |
-| [`crates/malo-os`](crates/malo-os) | Intégrations OS : `fanotify` `FAN_OPEN_PERM`, `O_NOFOLLOW`, `flock`, `termios`, `vault.key` `0600`, `setpgid`, `SO_PEERCRED`, scripts Niveau 3 | Minimal, documenté `// SAFETY:` |
-| [`crates/malo-ipc`](crates/malo-ipc) | Canal IPC local authentifié (`0` port TCP), trames JSON bornées (`64 Kio`), réponses d'approbation strictement par canal anonyme + nonce CSPRNG | Interdit (`#![forbid(unsafe_code)]`) |
-| [`crates/malo-ui`](crates/malo-ui) | Interface Slint (`renderer-software`), 11 spritesheets 3D animés (`225 Kio`), 7 vues, 2 fenêtres pop-up fail-closed | Interdit sur tout code manuscrit *(isolé au code généré `slint-build`)* |
-| [`crates/malo-cli`](crates/malo-cli) | Point d'entrée unique `[[bin]] name = "malo"` avec chargement paresseux de Slint | Interdit (`#![forbid(unsafe_code)]`) |
-
----
-
-## 🧪 Qualité, Audits & Documentation détaillée
-
-Le dépôt suit une discipline de vérification continue (CI multi-OS Linux/macOS/Windows, `cargo fmt`, `cargo clippy -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::pedantic`, `cargo audit`, `cargo deny check`, SBOM CycloneDX) et a passé **6 cycles de double-revue + un audit multi-agents complet (41 agents)** :
-
-- 📐 **Architecture, menace STRIDE & protocole** : [`docs/SPEC.md`](docs/SPEC.md)
-- 🔒 **Installation manuelle & retour arrière Niveau 3** : [`docs/INSTALL_LEVEL3.md`](docs/INSTALL_LEVEL3.md)
-- 📋 **Journal complet des revues de sécurité & corrections** : [`docs/REVIEW_LOG.md`](docs/REVIEW_LOG.md)
-- ⚖️ **Licences & attributions** : [`LICENSE`](LICENSE) (`MIT OR Apache-2.0`) · [`NOTICE`](NOTICE) (`LicenseRef-Slint-Royalty-free-2.0`)
+- **Spécification et modèle de menaces STRIDE** : [`docs/SPEC.md`](docs/SPEC.md)
+- **Installation manuelle et retour arrière Niveau 3** : [`docs/INSTALL_LEVEL3.md`](docs/INSTALL_LEVEL3.md)
+- **Journal complet des revues de sécurité** : [`docs/REVIEW_LOG.md`](docs/REVIEW_LOG.md)
+- **Licences** : code original sous `MIT OR Apache-2.0` ([`LICENSE`](LICENSE)) ; interface liée à Slint sous `LicenseRef-Slint-Royalty-free-2.0` ([`NOTICE`](NOTICE)).

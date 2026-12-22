@@ -1,27 +1,28 @@
 import { Theme } from "theme.slint";
-import { MaloIcon3D } from "mascot.slint";
+import { MaloIcon } from "mascot.slint";
 
-export component Card inherits Rectangle {
+export component TwCard inherits Rectangle {
+    border-radius: Theme.radius-md;
     background: Theme.surface;
-    border-radius: Theme.radius-card;
     border-width: 1px;
-    border-color: Theme.border;
+    border-color: Theme.border-subtle;
 }
 
-export component Badge inherits Rectangle {
+export component TwBadge inherits Rectangle {
     in property <string> text;
-    in property <color> fg: Theme.text;
-    in property <color> bg: Theme.surface-alt;
+    in property <color> fg: Theme.text-secondary;
+    in property <color> bg: Theme.surface-muted;
+    in property <color> stroke: Theme.border-subtle;
 
-    height: 24px;
-    border-radius: 12px;
+    height: 22px;
+    border-radius: Theme.radius-sm;
     background: root.bg;
-    horizontal-stretch: 0;
-    clip: true;
+    border-width: 1px;
+    border-color: root.stroke;
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
+        padding-left: 8px;
+        padding-right: 8px;
         alignment: center;
         Text {
             text: root.text;
@@ -29,57 +30,201 @@ export component Badge inherits Rectangle {
             font-size: 11px;
             font-weight: 600;
             vertical-alignment: center;
-            overflow: elide;
         }
+    }
+}
+
+// Champ de saisie 100 % custom (remplace std-widgets::LineEdit pour un vrai rendu Tailwind clair/sombre).
+export component TwInput inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    in property <InputType> input-type: InputType.text;
+    in property <bool> enabled: true;
+    callback accepted();
+    callback edited(string);
+
+    height: 36px;
+    min-width: 110px;
+    border-radius: Theme.radius-sm;
+    background: Theme.input-bg;
+    border-width: ti.has-focus ? 2px : 1px;
+    border-color: ti.has-focus ? Theme.ring : (hover.has-hover ? Theme.border-strong : Theme.border-input);
+    clip: true;
+
+    hover := TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { ti.focus(); }
+    }
+
+    if root.text == "" && root.placeholder != "": Text {
+        x: 11px;
+        y: 0px;
+        width: parent.width - 22px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.placeholder;
+        font-size: 13px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ti := TextInput {
+        x: 11px;
+        y: 0px;
+        width: parent.width - 22px;
+        height: parent.height;
+        text <=> root.text;
+        input-type: root.input-type;
+        enabled: root.enabled;
+        color: Theme.text;
+        selection-background-color: Theme.accent-bg;
+        selection-foreground-color: Theme.text;
+        font-size: 13px;
+        single-line: true;
+        vertical-alignment: center;
+        accepted => { root.accepted(); }
+        edited => { root.edited(self.text); }
     }
 }
 
 export component PrimaryButton inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
+    in property <bool> compact: false;
     callback clicked();
 
-    height: 36px;
-    border-radius: Theme.radius-ctrl;
-    background: !root.enabled
-        ? Theme.surface-alt
-        : ta.pressed
-            ? #7C2D12
-            : (ta.has-hover || fs.has-focus)
-                ? #9A3412
-                : Theme.accent-bg;
-    border-width: fs.has-focus ? 2px : 0px;
-    border-color: Theme.text;
-    opacity: root.enabled ? 1.0 : 0.6;
+    height: root.compact ? 32px : 36px;
+    border-radius: Theme.radius-sm;
+    background: !root.enabled ? Theme.surface-muted
+        : (ta.pressed || ta.has-hover) ? Theme.primary-hover
+        : Theme.primary-bg;
+    border-width: fs.has-focus ? 2px : 1px;
+    border-color: fs.has-focus ? Theme.ring : (!root.enabled ? Theme.border-subtle : Theme.primary-bg);
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
     forward-focus: fs;
 
     fs := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") {
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
                 root.clicked();
                 return accept;
             }
             return reject;
         }
-        accessible-role: button;
-        accessible-label: root.text;
-        accessible-action-default => {
-            if (root.enabled) {
-                root.clicked();
-            }
-        }
+    }
 
-        ta := TouchArea {
-            enabled: root.enabled;
-            mouse-cursor: root.enabled ? pointer : default;
-            clicked => { root.clicked(); }
-        }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
     }
 
     HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
+        padding-left: root.compact ? 12px : 14px;
+        padding-right: root.compact ? 12px : 14px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.enabled ? Theme.primary-fg : Theme.text-muted;
+            font-size: root.compact ? 12px : 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SecondaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> compact: false;
+    callback clicked();
+
+    height: root.compact ? 30px : 36px;
+    border-radius: Theme.radius-sm;
+    background: !root.enabled ? Theme.surface-muted
+        : ta.pressed ? Theme.surface-hover
+        : ta.has-hover ? Theme.surface-muted
+        : Theme.surface;
+    border-width: fs.has-focus ? 2px : 1px;
+    border-color: fs.has-focus ? Theme.ring : Theme.border-input;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    forward-focus: fs;
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: root.compact ? 10px : 14px;
+        padding-right: root.compact ? 10px : 14px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.enabled ? Theme.text : Theme.text-muted;
+            font-size: root.compact ? 12px : 13px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component DangerButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> emphasized: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: Theme.radius-sm;
+    background: !root.enabled ? Theme.surface-muted
+        : fs.has-focus ? #991B1B
+        : (ta.pressed || ta.has-hover) ? Theme.danger-hover
+        : Theme.danger-solid;
+    border-width: fs.has-focus ? 2px : (root.emphasized ? 1px : 0px);
+    border-color: fs.has-focus ? Theme.ring : Theme.text;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    forward-focus: fs;
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
         alignment: center;
         Text {
             text: root.text;
@@ -91,28 +236,22 @@ export component PrimaryButton inherits Rectangle {
     }
 }
 
-export component SecondaryButton inherits Rectangle {
-    in property <string> text;
-    in property <bool> enabled: true;
+// Bouton segment interne pour sélecteurs de type shadcn TabsList (remplace ComboBox).
+component SegmentCell inherits Rectangle {
+    in property <string> label;
     in property <bool> active: false;
     callback clicked();
 
-    height: 36px;
-    border-radius: Theme.radius-ctrl;
-    background: root.active
-        ? Theme.accent-soft
-        : ta.pressed
-            ? Theme.border
-            : ta.has-hover
-                ? Theme.surface-alt
-                : Theme.surface;
-    border-width: fs.has-focus ? 2px : 1px;
-    border-color: root.active ? Theme.accent : fs.has-focus ? Theme.accent : Theme.border;
-    opacity: root.enabled ? 1.0 : 0.55;
+    height: 30px;
+    border-radius: 5px;
+    background: root.active ? Theme.surface : (ta.has-hover ? Theme.surface-hover : transparent);
+    border-width: fs.has-focus ? 2px : (root.active ? 1px : 0px);
+    border-color: fs.has-focus ? Theme.ring : Theme.border-subtle;
+    accessible-role: button;
+    accessible-label: root.label;
     forward-focus: fs;
 
     fs := FocusScope {
-        enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == Key.Return || event.text == " ") {
                 root.clicked();
@@ -120,78 +259,202 @@ export component SecondaryButton inherits Rectangle {
             }
             return reject;
         }
-        accessible-role: button;
-        accessible-label: root.text;
-        accessible-action-default => {
-            if (root.enabled) {
-                root.clicked();
-            }
-        }
+    }
 
-        ta := TouchArea {
-            enabled: root.enabled;
-            mouse-cursor: root.enabled ? pointer : default;
-            clicked => { root.clicked(); }
-        }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
     }
 
     HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
+        padding-left: 10px;
+        padding-right: 10px;
         alignment: center;
         Text {
-            text: root.text;
-            color: root.active ? Theme.accent : Theme.text;
-            font-size: 13px;
+            text: root.label;
+            color: root.active ? Theme.text : Theme.text-muted;
+            font-size: 12px;
             font-weight: root.active ? 600 : 500;
             vertical-alignment: center;
         }
     }
 }
 
-export component DangerButton inherits Rectangle {
-    in property <string> text;
-    in property <bool> emphasized: false;
-    callback clicked();
+export component TwSegmented2 inherits Rectangle {
+    in property <string> opt0;
+    in property <string> opt1;
+    in-out property <bool> second-selected: false;
+    callback changed(bool);
 
     height: 36px;
-    border-radius: Theme.radius-ctrl;
-    background: ta.pressed
-        ? #7F1D1D
-        : (ta.has-hover || fs.has-focus)
-            ? #991B1B
-            : Theme.danger-bg;
-    border-width: fs.has-focus ? 3px : root.emphasized ? 2px : 0px;
-    border-color: fs.has-focus ? Theme.accent : Theme.text;
+    border-radius: Theme.radius-sm;
+    background: Theme.surface-muted;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        SegmentCell {
+            label: root.opt0;
+            active: !root.second-selected;
+            clicked => {
+                root.second-selected = false;
+                root.changed(false);
+            }
+        }
+        SegmentCell {
+            label: root.opt1;
+            active: root.second-selected;
+            clicked => {
+                root.second-selected = true;
+                root.changed(true);
+            }
+        }
+    }
+}
+
+export component TwSegmented3 inherits Rectangle {
+    in property <string> opt0;
+    in property <string> opt1;
+    in property <string> opt2;
+    in-out property <int> current-index: 0;
+    callback changed(int);
+
+    height: 36px;
+    border-radius: Theme.radius-sm;
+    background: Theme.surface-muted;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        SegmentCell {
+            label: root.opt0;
+            active: root.current-index == 0;
+            clicked => { root.current-index = 0; root.changed(0); }
+        }
+        SegmentCell {
+            label: root.opt1;
+            active: root.current-index == 1;
+            clicked => { root.current-index = 1; root.changed(1); }
+        }
+        SegmentCell {
+            label: root.opt2;
+            active: root.current-index == 2;
+            clicked => { root.current-index = 2; root.changed(2); }
+        }
+    }
+}
+
+export component TwSegmented4 inherits Rectangle {
+    in property <string> opt0;
+    in property <string> opt1;
+    in property <string> opt2;
+    in property <string> opt3;
+    in-out property <int> current-index: 0;
+    callback changed(int);
+
+    height: 36px;
+    border-radius: Theme.radius-sm;
+    background: Theme.surface-muted;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        SegmentCell {
+            label: root.opt0;
+            active: root.current-index == 0;
+            clicked => { root.current-index = 0; root.changed(0); }
+        }
+        SegmentCell {
+            label: root.opt1;
+            active: root.current-index == 1;
+            clicked => { root.current-index = 1; root.changed(1); }
+        }
+        SegmentCell {
+            label: root.opt2;
+            active: root.current-index == 2;
+            clicked => { root.current-index = 2; root.changed(2); }
+        }
+        SegmentCell {
+            label: root.opt3;
+            active: root.current-index == 3;
+            clicked => { root.current-index = 3; root.changed(3); }
+        }
+    }
+}
+
+// Interrupteur Tailwind / shadcn (remplace std-widgets::CheckBox).
+export component TwSwitch inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    height: 32px;
+    background: transparent;
+    border-radius: Theme.radius-sm;
+    border-width: fs.has-focus ? 2px : 0px;
+    border-color: Theme.ring;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
     forward-focus: fs;
 
     fs := FocusScope {
         key-pressed(event) => {
             if (event.text == Key.Return || event.text == " ") {
-                root.clicked();
+                root.checked = !root.checked;
+                root.toggled(root.checked);
                 return accept;
             }
             return reject;
         }
-        accessible-role: button;
-        accessible-label: root.text;
-        accessible-action-default => { root.clicked(); }
+    }
 
-        ta := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.clicked(); }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
         }
     }
 
     HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 16px;
-        alignment: center;
+        padding-left: 4px;
+        padding-right: 4px;
+        spacing: 8px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 36px;
+                height: 20px;
+                border-radius: 10px;
+                background: root.checked ? Theme.primary-bg : Theme.surface-muted;
+                border-width: 1px;
+                border-color: root.checked ? Theme.primary-bg : Theme.border-input;
+
+                Rectangle {
+                    x: root.checked ? 17px : 2px;
+                    y: 2px;
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: root.checked ? Theme.primary-fg : Theme.text-muted;
+                }
+            }
+        }
+
         Text {
-            text: root.text;
-            color: #FFFFFF;
-            font-size: 13px;
-            font-weight: 600;
+            text: root.label;
+            color: Theme.text-secondary;
+            font-size: 12px;
+            font-weight: 500;
             vertical-alignment: center;
         }
     }
@@ -199,20 +462,19 @@ export component DangerButton inherits Rectangle {
 
 export component NavItem inherits Rectangle {
     in property <string> label;
-    in property <string> icon-kind: "";
+    in property <string> icon-name: "dashboard";
     in property <bool> active: false;
     callback clicked();
 
-    height: 38px;
-    border-radius: Theme.radius-ctrl;
-    background: root.active
-        ? Theme.accent-soft
-        : ta.has-hover
-            ? Theme.surface-alt
-            : transparent;
-    animate background { duration: 150ms; easing: ease-out; }
-    border-width: fs.has-focus ? 2px : 0px;
-    border-color: Theme.accent;
+    height: 36px;
+    border-radius: Theme.radius-sm;
+    background: root.active ? Theme.surface-muted
+        : ta.has-hover ? (Theme.dark-mode ? #18181B : #F4F4F5)
+        : transparent;
+    border-width: fs.has-focus ? 2px : (root.active ? 1px : 0px);
+    border-color: fs.has-focus ? Theme.ring : Theme.border-subtle;
+    accessible-role: button;
+    accessible-label: root.label;
     forward-focus: fs;
 
     fs := FocusScope {
@@ -223,36 +485,81 @@ export component NavItem inherits Rectangle {
             }
             return reject;
         }
-        accessible-role: button;
-        accessible-label: root.label;
-        accessible-action-default => { root.clicked(); }
+    }
 
-        ta := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.clicked(); }
-        }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
     }
 
     HorizontalLayout {
         padding-left: 10px;
-        padding-right: 12px;
-        spacing: 8px;
+        padding-right: 10px;
+        spacing: 10px;
         alignment: start;
-        if root.icon-kind != "": VerticalLayout {
+
+        VerticalLayout {
             alignment: center;
-            MaloIcon3D {
-                kind: root.icon-kind;
-                icon-size: 24px;
-                animated: root.active || ta.has-hover;
+            MaloIcon {
+                name: root.icon-name;
+                size: 16px;
+                tint: root.active ? Theme.text : Theme.text-muted;
             }
         }
+
         Text {
             text: root.label;
-            color: root.active ? Theme.accent : Theme.text;
+            color: root.active ? Theme.text : Theme.text-secondary;
             font-size: 13px;
             font-weight: root.active ? 600 : 500;
             vertical-alignment: center;
             overflow: elide;
+        }
+    }
+}
+
+export component PageHeader inherits HorizontalLayout {
+    in property <string> icon-name;
+    in property <string> title;
+    in property <string> subtitle;
+
+    spacing: 12px;
+
+    VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 38px;
+            height: 38px;
+            border-radius: Theme.radius-md;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            MaloIcon {
+                x: 10px;
+                y: 10px;
+                name: root.icon-name;
+                size: 18px;
+                tint: Theme.text;
+            }
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 2px;
+        horizontal-stretch: 1;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: 20px;
+            font-weight: 700;
+            overflow: elide;
+        }
+        Text {
+            text: root.subtitle;
+            color: Theme.text-muted;
+            font-size: 12.5px;
+            wrap: word-wrap;
         }
     }
 }

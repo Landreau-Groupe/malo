@@ -14,6 +14,11 @@ malo-os.workspace = true
 slint.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+winit.workspace = true
+softbuffer.workspace = true
+arboard.workspace = true
+
 [build-dependencies]
 slint-build.workspace = true
 

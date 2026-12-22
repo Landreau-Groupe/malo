@@ -2674,12 +2674,15 @@ dependencies = [
 name = "malo-ui"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "malo-core",
  "malo-ipc",
  "malo-os",
  "slint",
  "slint-build",
+ "softbuffer",
  "tempfile",
+ "winit",
  "zeroize",
 ]
 

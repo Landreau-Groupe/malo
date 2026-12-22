@@ -51,6 +51,26 @@ pub fn run_doctor(ctx: &AppContext) -> i32 {
             "absente (pop-ups en refus fail-closed)"
         }
     );
+    if platform.has_gui_session {
+        match malo_os::check_gui_runtime_prereqs() {
+            Ok(()) => {
+                #[cfg(target_os = "linux")]
+                let mode = match malo_os::linux::detect_linux_gui_backend() {
+                    Ok(malo_os::linux::LinuxGuiBackend::WaylandFallback) => {
+                        "Wayland natif (sans dépendance libxkbcommon-x11)"
+                    }
+                    _ => "bibliothèques système disponibles",
+                };
+                #[cfg(not(target_os = "linux"))]
+                let mode = "bibliothèques système disponibles";
+                println!("  [OK] Prérequis runtime GUI : {mode}");
+            }
+            Err(err) => println!(
+                "  [INFO] Prérequis runtime GUI : {}",
+                strip_unsafe_display_chars(&err.to_string())
+            ),
+        }
+    }
     println!(
         "  [{}] Support fanotify : {} — {}",
         if fanotify.supported { "OK" } else { "INFO" },

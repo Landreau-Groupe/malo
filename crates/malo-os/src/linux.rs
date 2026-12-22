@@ -66,6 +66,82 @@ pub fn has_gui_session() -> bool {
         || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
+fn can_dlopen_soname(soname: &std::ffi::CStr) -> bool {
+    // SAFETY: `soname` is a valid NUL-terminated static C string; `RTLD_LAZY | RTLD_LOCAL` probes
+    // shared-library availability without exporting symbols globally, and non-null handles are
+    // immediately released with `dlclose`.
+    let handle = unsafe { libc::dlopen(soname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: `handle` was just returned non-null by `dlopen`.
+    let _ = unsafe { libc::dlclose(handle) };
+    true
+}
+
+/// Selected GUI backend strategy on Linux/WSL2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxGuiBackend {
+    /// Standard Slint `winit` backend (Wayland on desktop Linux, or X11 when `libxkbcommon-x11` is present).
+    DefaultSlint,
+    /// Native Wayland software fallback when `i-slint-backend-winit` would force X11 (WSL2)
+    /// while `libxkbcommon-x11.so.0` is absent and a live Wayland session is available.
+    WaylandFallback,
+}
+
+/// Determines which GUI backend can run safely on this Linux/WSL2 host without triggering
+/// `xkbcommon-dl`'s unrecoverable panic on missing `libxkbcommon-x11.so.0`.
+///
+/// # Errors
+/// Returns `MaloError::LevelUnavailable` if no usable GUI session or required library exists.
+pub fn detect_linux_gui_backend() -> Result<LinuxGuiBackend> {
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    if !has_wayland && !has_x11 {
+        return Err(MaloError::LevelUnavailable(
+            "aucune session graphique détectée (DISPLAY et WAYLAND_DISPLAY absents)".to_owned(),
+        ));
+    }
+    if !can_dlopen_soname(c"libxkbcommon.so.0") && !can_dlopen_soname(c"libxkbcommon.so") {
+        return Err(MaloError::LevelUnavailable(
+            "bibliothèque système libxkbcommon.so.0 absente — installez : sudo apt-get install -y libxkbcommon0"
+                .to_owned(),
+        ));
+    }
+    // `i-slint-backend-winit` forces X11/XWayland on WSL (`/proc/sys/fs/binfmt_misc/WSLInterop`
+    // or `/run/WSL`) even when `WAYLAND_DISPLAY` is set, and `xkbcommon-dl` panics if
+    // `libxkbcommon-x11.so.0` cannot be loaded.
+    let slint_would_force_x11 = !has_wayland
+        || detect_wsl2()
+        || std::fs::metadata("/proc/sys/fs/binfmt_misc/WSLInterop").is_ok()
+        || std::fs::metadata("/run/WSL").is_ok();
+    let has_xkb_x11 =
+        can_dlopen_soname(c"libxkbcommon-x11.so.0") || can_dlopen_soname(c"libxkbcommon-x11.so");
+    if slint_would_force_x11 && !has_xkb_x11 {
+        if has_wayland
+            && (can_dlopen_soname(c"libwayland-client.so.0")
+                || can_dlopen_soname(c"libwayland-client.so"))
+        {
+            return Ok(LinuxGuiBackend::WaylandFallback);
+        }
+        return Err(MaloError::LevelUnavailable(
+            "session X11 sans Wayland et bibliothèque libxkbcommon-x11.so.0 absente — installez libxkbcommon-x11-0"
+                .to_owned(),
+        ));
+    }
+    Ok(LinuxGuiBackend::DefaultSlint)
+}
+
+/// Checks whether the Linux X11/Wayland shared libraries required by Slint or our native Wayland
+/// fallback are available.
+///
+/// # Errors
+/// Returns `MaloError::LevelUnavailable` if neither backend can start cleanly.
+pub fn check_gui_runtime_prereqs() -> Result<()> {
+    let _ = detect_linux_gui_backend()?;
+    Ok(())
+}
+
 /// Inspects kernel peer credentials via `SO_PEERCRED` on a connected Linux `AF_UNIX` stream socket.
 ///
 /// # Errors

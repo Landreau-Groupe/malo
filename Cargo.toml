@@ -49,6 +49,19 @@ slint = { version = "1.19.1", default-features = false, features = [
     "compat-1-2",
 ] }
 slint-build = "1.19.1"
+# Dépendances déjà présentes dans Cargo.lock (transitives Slint) réutilisées pour le fallback
+# Wayland natif sous Linux/WSL2 lorsque `libxkbcommon-x11.so.0` n'est pas installé.
+winit = { version = "0.30.13", default-features = false, features = [
+    "wayland",
+    "wayland-dlopen",
+    "wayland-csd-adwaita",
+    "rwh_06",
+] }
+softbuffer = { version = "0.4.8", default-features = false, features = [
+    "wayland",
+    "wayland-dlopen",
+] }
+arboard = { version = "3.7.0", default-features = false }
 # Dépendances plateforme : à déclarer uniquement sous [target.'cfg(...)'.dependencies].
 libc = "0.2.192"
 # Réservé exclusivement aux [dev-dependencies].
