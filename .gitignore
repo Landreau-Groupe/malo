@@ -9,6 +9,9 @@ Thumbs.db
 .malo/runtime/
 .malo/audit.jsonl
 .malo-portable
+*.glb
+vault.key
+vault.enc.json
 .env
 .env.*
 *.pem

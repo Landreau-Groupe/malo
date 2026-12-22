@@ -34,6 +34,8 @@ pub enum Command {
     Check(CheckArgs),
     /// Gestion des hôtes SSH et exécution déterministe filtrée avant approbation humaine.
     Ssh(SshArgs),
+    /// Coffre chiffré (mots de passe, clés API, tokens) avec injection aveugle et saisie à la demande.
+    Vault(VaultArgs),
     /// Protection des dossiers centralisés et fichiers dispersés (règles, testeur, démon local).
     Guard(GuardArgs),
     /// Consultation, vérification cryptographique et export du journal d'audit chaîné SHA-256.
@@ -168,7 +170,7 @@ pub struct SshExecArgs {
     pub raw_args: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MockDecision {
     Allow,
     Deny,
@@ -293,8 +295,92 @@ pub enum ScriptOs {
 }
 
 #[derive(Debug, Args)]
+pub struct VaultArgs {
+    #[command(subcommand)]
+    pub subcommand: VaultSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VaultSubcommand {
+    /// Enregistre ou met à jour un secret chiffré (saisie masquée TTY ou `--from-stdin`, jamais en argument CLI).
+    Set {
+        name: String,
+        #[arg(long, value_enum, default_value_t = SecretKindArg::ApiKey)]
+        kind: SecretKindArg,
+        #[arg(long)]
+        env_var: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Lit la valeur secrète depuis un flux `stdin` pipé (au lieu d'un TTY interactif).
+        #[arg(long)]
+        from_stdin: bool,
+    },
+    /// Liste les métadonnées des secrets (nom, variable env, empreinte SHA-256 — jamais les valeurs).
+    List,
+    /// Supprime définitivement un secret du coffre.
+    Remove { name: String },
+    /// Ouvre une fenêtre sécurisée pour que l'humain colle un secret absent et l'enregistre dans le coffre.
+    Request {
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_enum, default_value_t = SecretKindArg::ApiKey)]
+        kind: SecretKindArg,
+        #[arg(long)]
+        env_var: Option<String>,
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Décision simulée pour tests automatisés (aucun pop-up ouvert).
+        #[arg(long, value_enum)]
+        mock_decision: Option<MockDecision>,
+    },
+    /// Injecte aveuglément un ou plusieurs secrets dans une commande filtrée (sans jamais exposer leur valeur à l'IA).
+    Exec(VaultExecArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SecretKindArg {
+    ApiKey,
+    Token,
+    Password,
+    Generic,
+}
+
+#[derive(Debug, Args)]
+pub struct VaultExecArgs {
+    /// Secret(s) à injecter (`nom` ou `nom=VAR_ENV`, max 5).
+    #[arg(long = "secret", required = true)]
+    pub secrets: Vec<String>,
+
+    /// Motif déclaré par l'appelant (toujours affiché comme non vérifié).
+    #[arg(long, default_value = "")]
+    pub reason: String,
+
+    /// Refuse immédiatement si un secret est absent du coffre au lieu d'ouvrir le pop-up de saisie.
+    #[arg(long)]
+    pub no_prompt: bool,
+
+    /// Décision simulée pour tests automatisés (aucun pop-up, aucun déchiffrement, aucune exécution).
+    #[arg(long, value_enum)]
+    pub mock_decision: Option<MockDecision>,
+
+    /// Prévisualise les vérifications sans déchiffrement, sans pop-up et sans exécution.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Commande exécutée directement par `argv` (jamais via un shell).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct PopupArgs {
     /// Lit une trame `ApprovalRequest` sur `stdin` et renvoie `ApprovalResponse` sur `stdout`.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "stdio_secret_prompt")]
     pub stdio_approval: bool,
+    /// Lit une trame `SecretPromptRequest` sur `stdin` et renvoie `SecretPromptResponse` sur `stdout`.
+    #[arg(long, conflicts_with = "stdio_approval")]
+    pub stdio_secret_prompt: bool,
+    /// Lance un aperçu du pop-up de saisie sécurisée d'un secret.
+    #[arg(long, conflicts_with_all = ["stdio_approval", "stdio_secret_prompt"])]
+    pub demo_secret: bool,
 }

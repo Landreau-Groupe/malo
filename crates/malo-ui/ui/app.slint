@@ -1,8 +1,8 @@
 import { LineEdit, ScrollView, CheckBox, ComboBox, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { MaloMascot } from "mascot.slint";
+import { MaloIcon3D, MaloMascot } from "mascot.slint";
 import { Badge, Card, NavItem, PrimaryButton, SecondaryButton } from "components.slint";
-export { ApprovalPopupWindow } from "popup.slint";
+export { ApprovalPopupWindow, SecretPromptWindow } from "popup.slint";
 
 export struct RuleRow {
     index: int,
@@ -17,6 +17,15 @@ export struct HostRow {
     alias: string,
     environment: string,
     target: string,
+}
+
+export struct SecretRow {
+    name: string,
+    kind: string,
+    env-var: string,
+    description: string,
+    fingerprint: string,
+    use-count: int,
 }
 
 export struct AuditRow {
@@ -39,6 +48,9 @@ export struct FindingRow {
 
 export component MaloMainWindow inherits Window {
     in-out property <int> current-page: 0;
+    changed current-page => {
+        root.new-secret-value = "";
+    }
     in-out property <bool> dark-mode: false;
 
     // Overview state
@@ -49,6 +61,7 @@ export component MaloMainWindow inherits Window {
     in property <string> audit-status-label: "Chaîne vérifiée";
     in property <bool> audit-ok: true;
     in property <int> rules-count: 0;
+    in property <int> vault-count: 0;
     in property <string> status-banner: "";
     in property <string> platform-summary: "";
     in property <[AuditRow]> recent-audit-rows: [];
@@ -74,18 +87,26 @@ export component MaloMainWindow inherits Window {
     in property <string> sim-result: "";
     in property <bool> sim-blocked: false;
 
-    // Governance page
+    // Vault page (Page 3)
+    in property <[SecretRow]> vault-secrets: [];
+    in-out property <string> new-secret-name: "";
+    in-out property <int> new-secret-kind-index: 0;
+    in-out property <string> new-secret-env-var: "";
+    in-out property <string> new-secret-desc: "";
+    in-out property <string> new-secret-value: "";
+
+    // Governance page (Page 4)
     in-out property <string> repo-path: ".";
     in-out property <bool> init-strict: false;
     in property <string> gov-summary: "";
     in property <[FindingRow]> check-findings: [];
 
-    // Audit page
+    // Audit page (Page 5)
     in-out property <string> audit-filter: "all";
     in property <[AuditRow]> audit-rows: [];
     in property <string> audit-export-msg: "";
 
-    // Settings page
+    // Settings page (Page 6)
     in property <int> selected-preview-level: 1;
     in property <string> level-preview-text: "";
     in-out property <string> timeout-input: "30";
@@ -97,6 +118,9 @@ export component MaloMainWindow inherits Window {
     callback add-ssh-host(string, string, string);
     callback remove-ssh-host(int);
     callback simulate-ssh(string, string);
+    callback save-vault-secret(string, string, string, string, string);
+    callback remove-vault-secret(string);
+    callback trigger-secret-prompt-demo();
     callback preview-init(string, bool);
     callback apply-init(string, bool);
     callback run-check(string);
@@ -109,8 +133,8 @@ export component MaloMainWindow inherits Window {
     callback trigger-popup-demo();
 
     title: "Malo — Suite SI de Sécurité Déterministe";
-    preferred-width: 1140px;
-    preferred-height: 760px;
+    preferred-width: 1180px;
+    preferred-height: 780px;
     min-width: 980px;
     min-height: 640px;
     background: Theme.bg;
@@ -126,21 +150,21 @@ export component MaloMainWindow inherits Window {
     }
 
     HorizontalLayout {
-        // Sidebar navigation
+        // Sidebar navigation with 3D icons
         Rectangle {
-            width: 236px;
+            width: 244px;
             background: Theme.sidebar-bg;
 
             VerticalLayout {
                 padding: 16px;
-                spacing: 8px;
+                spacing: 6px;
 
                 HorizontalLayout {
                     spacing: 10px;
                     alignment: start;
                     MaloMascot {
                         state: root.mascot-state;
-                        icon-size: 44px;
+                        icon-size: 48px;
                     }
                     VerticalLayout {
                         alignment: center;
@@ -162,12 +186,13 @@ export component MaloMainWindow inherits Window {
 
                 Rectangle { height: 10px; }
 
-                NavItem { label: "Accueil"; active: root.current-page == 0; clicked => { root.current-page = 0; } }
-                NavItem { label: "Fichiers & Dossiers"; active: root.current-page == 1; clicked => { root.current-page = 1; } }
-                NavItem { label: "Garde SSH"; active: root.current-page == 2; clicked => { root.current-page = 2; } }
-                NavItem { label: "Gouvernance Dépôts"; active: root.current-page == 3; clicked => { root.current-page = 3; } }
-                NavItem { label: "Journal d'Audit"; active: root.current-page == 4; clicked => { root.current-page = 4; } }
-                NavItem { label: "Paramètres & Niveaux"; active: root.current-page == 5; clicked => { root.current-page = 5; } }
+                NavItem { label: "Accueil"; icon-kind: "fox"; active: root.current-page == 0; clicked => { root.current-page = 0; } }
+                NavItem { label: "Fichiers & Dossiers"; icon-kind: "folder"; active: root.current-page == 1; clicked => { root.current-page = 1; } }
+                NavItem { label: "Garde SSH"; icon-kind: "ssh"; active: root.current-page == 2; clicked => { root.current-page = 2; } }
+                NavItem { label: "Coffre Secrets"; icon-kind: "vault"; active: root.current-page == 3; clicked => { root.current-page = 3; } }
+                NavItem { label: "Gouvernance Dépôts"; icon-kind: "git"; active: root.current-page == 4; clicked => { root.current-page = 4; } }
+                NavItem { label: "Journal d'Audit"; icon-kind: "timer"; active: root.current-page == 5; clicked => { root.current-page = 5; } }
+                NavItem { label: "Paramètres & Niveaux"; icon-kind: "shield"; active: root.current-page == 6; clicked => { root.current-page = 6; } }
 
                 Rectangle { vertical-stretch: 1; }
 
@@ -199,7 +224,6 @@ export component MaloMainWindow inherits Window {
             }
         }
 
-        // Divider
         Rectangle { width: 1px; background: Theme.border; }
 
         // Main content area
@@ -226,7 +250,7 @@ export component MaloMainWindow inherits Window {
                 spacing: 16px;
                 HorizontalLayout {
                     spacing: 18px;
-                    MaloMascot { state: root.mascot-state; icon-size: 84px; }
+                    MaloMascot { state: root.mascot-state; icon-size: 96px; }
                     VerticalLayout {
                         alignment: center;
                         spacing: 6px;
@@ -251,27 +275,36 @@ export component MaloMainWindow inherits Window {
                     Card {
                         horizontal-stretch: 1;
                         VerticalLayout {
-                            padding: 16px;
+                            padding: 14px;
                             spacing: 6px;
                             Text { text: "Niveau actif"; color: Theme.text-muted; font-size: 12px; }
-                            Text { text: root.security-level + " — " + root.level-label; color: Theme.text; font-size: 18px; font-weight: 700; overflow: elide; }
+                            Text { text: root.security-level + " — " + root.level-label; color: Theme.text; font-size: 17px; font-weight: 700; overflow: elide; }
                         }
                     }
                     Card {
                         horizontal-stretch: 1;
                         VerticalLayout {
-                            padding: 16px;
+                            padding: 14px;
                             spacing: 6px;
                             Text { text: "Règles de protection"; color: Theme.text-muted; font-size: 12px; }
-                            Text { text: root.rules-count + " actives"; color: Theme.text; font-size: 18px; font-weight: 700; }
+                            Text { text: root.rules-count + " actives"; color: Theme.text; font-size: 17px; font-weight: 700; }
                         }
                     }
                     Card {
                         horizontal-stretch: 1;
                         VerticalLayout {
-                            padding: 16px;
+                            padding: 14px;
                             spacing: 6px;
-                            Text { text: "Intégrité audit SHA-256"; color: Theme.text-muted; font-size: 12px; }
+                            Text { text: "Coffre à secrets"; color: Theme.text-muted; font-size: 12px; }
+                            Text { text: root.vault-count + " chiffré(s)"; color: Theme.text; font-size: 17px; font-weight: 700; }
+                        }
+                    }
+                    Card {
+                        horizontal-stretch: 1;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 6px;
+                            Text { text: "Audit SHA-256"; color: Theme.text-muted; font-size: 12px; }
                             HorizontalLayout {
                                 alignment: start;
                                 Badge {
@@ -287,8 +320,9 @@ export component MaloMainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 10px;
                     alignment: start;
-                    PrimaryButton { text: "Lancer check dépôt"; clicked => { root.current-page = 3; root.run-check(root.repo-path); } }
-                    SecondaryButton { text: "Tester le pop-up"; clicked => { root.trigger-popup-demo(); } }
+                    PrimaryButton { text: "Coffre Secrets"; clicked => { root.current-page = 3; } }
+                    SecondaryButton { text: "Lancer check dépôt"; clicked => { root.current-page = 4; root.run-check(root.repo-path); } }
+                    SecondaryButton { text: "Tester pop-up"; clicked => { root.trigger-popup-demo(); } }
                     SecondaryButton { text: "Vérifier l'audit"; clicked => { root.verify-audit(); } }
                 }
 
@@ -318,8 +352,16 @@ export component MaloMainWindow inherits Window {
             // PAGE 1 — PROTECTION FICHIERS & DOSSIERS
             if root.current-page == 1: VerticalLayout {
                 spacing: 14px;
-                Text { text: "Protection Fichiers & Dossiers"; color: Theme.text; font-size: 22px; font-weight: 700; }
-                Text { text: "Dossiers centralisés et fichiers/globs dispersés protégés en lecture et écriture."; color: Theme.text-muted; font-size: 13px; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    MaloIcon3D { kind: "folder"; icon-size: 48px; }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: "Protection Fichiers & Dossiers"; color: Theme.text; font-size: 22px; font-weight: 700; }
+                        Text { text: "Dossiers centralisés et fichiers/globs dispersés protégés en lecture et écriture."; color: Theme.text-muted; font-size: 13px; }
+                    }
+                }
 
                 Card {
                     VerticalLayout {
@@ -391,8 +433,16 @@ export component MaloMainWindow inherits Window {
             // PAGE 2 — GARDE SSH
             if root.current-page == 2: VerticalLayout {
                 spacing: 14px;
-                Text { text: "Garde SSH déterministe"; color: Theme.text; font-size: 22px; font-weight: 700; }
-                Text { text: "Filtre lexical POSIX fail-closed exécuté avant tout pop-up. Profil prod bloqué par défaut."; color: Theme.text-muted; font-size: 13px; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    MaloIcon3D { kind: "ssh"; icon-size: 48px; }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: "Garde SSH déterministe"; color: Theme.text; font-size: 22px; font-weight: 700; }
+                        Text { text: "Filtre lexical POSIX fail-closed exécuté avant tout pop-up. Profil prod bloqué par défaut."; color: Theme.text-muted; font-size: 13px; }
+                    }
+                }
 
                 Card {
                     VerticalLayout {
@@ -465,11 +515,128 @@ export component MaloMainWindow inherits Window {
                 }
             }
 
-            // PAGE 3 — GOUVERNANCE DÉPÔTS
+            // PAGE 3 — COFFRE SECRETS (MDP, API, TOKENS — INJECTION AVEUGLE)
             if root.current-page == 3: VerticalLayout {
                 spacing: 14px;
-                Text { text: "Gouvernance Dépôts (init / check)"; color: Theme.text; font-size: 22px; font-weight: 700; }
-                Text { text: "Synchronise .malo/rules.md, AGENTS.md, CLAUDE.md, GEMINI.md, Cursor et Copilot avec scellement SHA-256."; color: Theme.text-muted; font-size: 13px; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    MaloIcon3D { kind: "vault"; icon-size: 52px; }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text { text: "Coffre Secrets (Mots de passe, API & Tokens)"; color: Theme.text; font-size: 22px; font-weight: 700; }
+                        Text {
+                            text: "Chiffré localement (ChaCha20-Poly1305 · 0600). Les agents IA peuvent les injecter via `malo vault exec` sans jamais lire leur valeur.";
+                            color: Theme.text-muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    SecondaryButton {
+                        text: "Tester demande de secret";
+                        clicked => { root.trigger-secret-prompt-demo(); }
+                    }
+                }
+
+                Card {
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            MaloIcon3D { kind: "key"; icon-size: 24px; }
+                            Text {
+                                text: "Enregistrer ou mettre à jour un secret (valeur jamais réaffichée)";
+                                color: Theme.text;
+                                font-size: 13px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit { text <=> root.new-secret-name; placeholder-text: "Nom (ex. openai-api-key)"; horizontal-stretch: 2; }
+                            ComboBox {
+                                model: ["Clé API", "Token", "Mot de passe", "Identifiant"];
+                                current-index <=> root.new-secret-kind-index;
+                                width: 145px;
+                            }
+                            LineEdit { text <=> root.new-secret-env-var; placeholder-text: "Variable env (auto si vide)"; horizontal-stretch: 2; }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.new-secret-value;
+                                input-type: password;
+                                placeholder-text: "Valeur secrète (masquée · Ctrl+V)";
+                                horizontal-stretch: 2;
+                            }
+                            LineEdit {
+                                text <=> root.new-secret-desc;
+                                placeholder-text: "Description (optionnelle)";
+                                horizontal-stretch: 2;
+                            }
+                            PrimaryButton {
+                                text: "Enregistrer";
+                                enabled: root.new-secret-name != "" && root.new-secret-value != "";
+                                clicked => {
+                                    root.save-vault-secret(
+                                        root.new-secret-name,
+                                        root.new-secret-kind-index == 1 ? "token" : root.new-secret-kind-index == 2 ? "password" : root.new-secret-kind-index == 3 ? "generic" : "api_key",
+                                        root.new-secret-env-var,
+                                        root.new-secret-desc,
+                                        root.new-secret-value
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Card {
+                    vertical-stretch: 1;
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            if root.vault-secrets.length == 0: Text {
+                                text: "Aucun identifiant enregistré pour l'instant. Ajoutez une clé API, un token ou un mot de passe ci-dessus (chiffré localement · jamais exposé aux IA).";
+                                color: Theme.text-muted;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                            for sec in root.vault-secrets: HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+                                Badge { text: sec.kind; fg: Theme.teal; bg: Theme.teal-soft; }
+                                Text { text: sec.name; color: Theme.text; font-size: 13px; font-weight: 600; width: 150px; overflow: elide; vertical-alignment: center; }
+                                Badge { text: "$" + sec.env-var; fg: Theme.accent; bg: Theme.accent-soft; }
+                                Text { text: sec.description == "" ? "—" : sec.description; color: Theme.text-muted; font-size: 12px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                Text { text: sec.fingerprint + " · " + sec.use-count + "×"; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
+                                SecondaryButton {
+                                    text: "Retirer";
+                                    clicked => { root.remove-vault-secret(sec.name); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // PAGE 4 — GOUVERNANCE DÉPÔTS
+            if root.current-page == 4: VerticalLayout {
+                spacing: 14px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    MaloIcon3D { kind: "git"; icon-size: 48px; }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: "Gouvernance Dépôts (init / check)"; color: Theme.text; font-size: 22px; font-weight: 700; }
+                        Text { text: "Synchronise .malo/rules.md, AGENTS.md, CLAUDE.md, GEMINI.md, Cursor et Copilot avec scellement SHA-256."; color: Theme.text-muted; font-size: 13px; wrap: word-wrap; }
+                    }
+                }
 
                 Card {
                     VerticalLayout {
@@ -515,12 +682,13 @@ export component MaloMainWindow inherits Window {
                 }
             }
 
-            // PAGE 4 — JOURNAL D'AUDIT
-            if root.current-page == 4: VerticalLayout {
+            // PAGE 5 — JOURNAL D'AUDIT
+            if root.current-page == 5: VerticalLayout {
                 spacing: 14px;
                 HorizontalLayout {
                     spacing: 12px;
-                    Text { text: "Journal d'Audit SHA-256"; color: Theme.text; font-size: 22px; font-weight: 700; horizontal-stretch: 1; }
+                    MaloIcon3D { kind: "timer"; icon-size: 46px; }
+                    Text { text: "Journal d'Audit SHA-256"; color: Theme.text; font-size: 22px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
                     Badge {
                         text: root.audit-status-label;
                         fg: root.audit-ok ? Theme.success : Theme.danger;
@@ -533,6 +701,7 @@ export component MaloMainWindow inherits Window {
                     SecondaryButton { text: "Tout"; active: root.audit-filter == "all"; clicked => { root.audit-filter = "all"; root.filter-audit("all"); } }
                     SecondaryButton { text: "Fichiers"; active: root.audit-filter == "guard"; clicked => { root.audit-filter = "guard"; root.filter-audit("guard"); } }
                     SecondaryButton { text: "SSH"; active: root.audit-filter == "ssh"; clicked => { root.audit-filter = "ssh"; root.filter-audit("ssh"); } }
+                    SecondaryButton { text: "Secrets"; active: root.audit-filter == "vault"; clicked => { root.audit-filter = "vault"; root.filter-audit("vault"); } }
                     SecondaryButton { text: "Intégrité"; active: root.audit-filter == "check"; clicked => { root.audit-filter = "check"; root.filter-audit("check"); } }
                     SecondaryButton { text: "Système"; active: root.audit-filter == "system"; clicked => { root.audit-filter = "system"; root.filter-audit("system"); } }
                 }
@@ -569,10 +738,14 @@ export component MaloMainWindow inherits Window {
                 }
             }
 
-            // PAGE 5 — PARAMÈTRES & NIVEAUX
-            if root.current-page == 5: VerticalLayout {
+            // PAGE 6 — PARAMÈTRES & NIVEAUX
+            if root.current-page == 6: VerticalLayout {
                 spacing: 14px;
-                Text { text: "Paramètres & Niveaux de sécurité"; color: Theme.text; font-size: 22px; font-weight: 700; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    MaloIcon3D { kind: "admin"; icon-size: 46px; }
+                    Text { text: "Paramètres & Niveaux de sécurité"; color: Theme.text; font-size: 22px; font-weight: 700; vertical-alignment: center; }
+                }
 
                 HorizontalLayout {
                     spacing: 12px;
@@ -583,7 +756,11 @@ export component MaloMainWindow inherits Window {
                         VerticalLayout {
                             padding: 14px;
                             spacing: 8px;
-                            Text { text: "Niveau 1 — Portable"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                MaloIcon3D { kind: "fox"; icon-size: 28px; }
+                                Text { text: "Niveau 1 — Portable"; color: Theme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                            }
                             Text { text: "Zéro modif OS, zéro droit admin. Défaut immédiat."; color: Theme.text-muted; font-size: 12px; wrap: word-wrap; }
                             SecondaryButton { text: "Aperçu"; clicked => { root.preview-level(1); } }
                         }
@@ -595,7 +772,11 @@ export component MaloMainWindow inherits Window {
                         VerticalLayout {
                             padding: 14px;
                             spacing: 8px;
-                            Text { text: "Niveau 2 — Renforcé"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                MaloIcon3D { kind: "shield"; icon-size: 28px; }
+                                Text { text: "Niveau 2 — Renforcé"; color: Theme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                            }
                             Text { text: "IPC local utilisateur (0 TCP), audit continu, hooks Git."; color: Theme.text-muted; font-size: 12px; wrap: word-wrap; }
                             SecondaryButton { text: "Aperçu"; clicked => { root.preview-level(2); } }
                         }
@@ -607,7 +788,11 @@ export component MaloMainWindow inherits Window {
                         VerticalLayout {
                             padding: 14px;
                             spacing: 8px;
-                            Text { text: "Niveau 3 — Bouclier"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                MaloIcon3D { kind: "admin"; icon-size: 28px; }
+                                Text { text: "Niveau 3 — Bouclier"; color: Theme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                            }
                             Text { text: "fanotify / ACL NTFS / LaunchDaemon (installation manuelle)."; color: Theme.text-muted; font-size: 12px; wrap: word-wrap; }
                             SecondaryButton { text: "Aperçu"; clicked => { root.preview-level(3); } }
                         }
@@ -649,11 +834,11 @@ export component MaloMainWindow inherits Window {
                         spacing: 8px;
                         HorizontalLayout {
                             spacing: 10px;
-                            Text { text: "Timeout pop-up (5..=120 s → refus auto)"; color: Theme.text; font-size: 13px; vertical-alignment: center; }
-                            LineEdit { text <=> root.timeout-input; width: 80px; }
+                            Text { text: "Timeout pop-up (5–120 s) :"; color: Theme.text; font-size: 13px; vertical-alignment: center; }
+                            LineEdit { text <=> root.timeout-input; width: 90px; }
                             SecondaryButton { text: "Enregistrer"; clicked => { root.save-timeout(root.timeout-input); } }
                             Rectangle { horizontal-stretch: 1; }
-                            PrimaryButton { text: "Tester le pop-up"; clicked => { root.trigger-popup-demo(); } }
+                            SecondaryButton { text: "Tester pop-up"; clicked => { root.trigger-popup-demo(); } }
                         }
                     }
                 }

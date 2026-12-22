@@ -3,12 +3,17 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    HARD_MAX_SSH_COMMANDS, MAX_ALLOW_TTL_SECONDS, MAX_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS,
+    HARD_MAX_SSH_COMMANDS, HARD_MAX_SSH_TOTAL_CHARS, MAX_ALLOW_TTL_SECONDS, MAX_TIMEOUT_SECONDS,
+    MIN_TIMEOUT_SECONDS,
 };
 use crate::error::{MaloError, Result};
 use crate::hex::{ct_eq_hex, is_valid_nonce_hex, is_valid_sha256_hex};
 use crate::levels::SecurityLevel;
 use crate::ssh::RiskLevel;
+use crate::vault::{
+    SecretKind, validate_env_var_name, validate_secret_name, validate_secret_value,
+};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_IPC_FRAME_BYTES: usize = 65_536;
@@ -19,6 +24,7 @@ pub const MAX_JSON_DEPTH: usize = 8;
 pub enum ApprovalKind {
     FileAccess,
     SshExec,
+    VaultExec,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +80,79 @@ impl ApprovalResponse {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretPromptDecision {
+    Deny,
+    UseOnce,
+    SaveAndUse,
+}
+
+/// Request sent exclusively over anonymous inherited stdin/stdout pipes to prompt the human
+/// to paste a missing secret (password / API key / token) into a masked native window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretPromptRequest {
+    pub version: u32,
+    pub id: String,
+    pub nonce: String,
+    pub secret_name: String,
+    pub kind: SecretKind,
+    pub env_var: String,
+    pub allow_save: bool,
+    pub allow_use_once: bool,
+    pub command_preview: String,
+    pub caller_pid: u32,
+    pub caller_ppid: u32,
+    pub caller_cmd_untrusted: String,
+    pub reason_unverified: String,
+    pub timeout_seconds: u64,
+}
+
+/// Response returned exclusively over anonymous inherited stdout pipe; wipes `secret_value` on Drop
+/// and redacts it in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct SecretPromptResponse {
+    #[zeroize(skip)]
+    pub version: u32,
+    #[zeroize(skip)]
+    pub id: String,
+    #[zeroize(skip)]
+    pub nonce: String,
+    #[zeroize(skip)]
+    pub decision: SecretPromptDecision,
+    pub secret_value: String,
+    #[zeroize(skip)]
+    pub human_reason: String,
+}
+
+impl std::fmt::Debug for SecretPromptResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretPromptResponse")
+            .field("version", &self.version)
+            .field("id", &self.id)
+            .field("nonce", &"<redacted>")
+            .field("decision", &self.decision)
+            .field("secret_value", &"<redacted>")
+            .field("human_reason", &self.human_reason)
+            .finish()
+    }
+}
+
+impl SecretPromptResponse {
+    #[must_use]
+    pub fn matches_request(&self, req: &SecretPromptRequest) -> bool {
+        !req.id.is_empty()
+            && is_valid_nonce_hex(&req.nonce)
+            && is_valid_nonce_hex(&self.nonce)
+            && req.version == IPC_PROTOCOL_VERSION
+            && self.version == IPC_PROTOCOL_VERSION
+            && self.id == req.id
+            && ct_eq_hex(&self.nonce, &req.nonce)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IpcMessage {
@@ -108,13 +187,23 @@ pub enum IpcMessage {
     ApprovalRequest(Box<ApprovalRequest>),
     /// Strictly forbidden on any filesystem-exposed IPC socket.
     ApprovalResponse(ApprovalResponse),
+    /// Transmitted ONLY over an anonymous inherited pipe for missing-secret prompts!
+    SecretPromptRequest(Box<SecretPromptRequest>),
+    /// Strictly forbidden on any filesystem-exposed IPC socket (carries pasted secret).
+    SecretPromptResponse(Box<SecretPromptResponse>),
 }
 
 impl IpcMessage {
     /// Returns true for messages that must NEVER be accepted on a filesystem socket/named pipe.
     #[must_use]
     pub const fn is_forbidden_on_fs_socket(&self) -> bool {
-        matches!(self, Self::ApprovalResponse(_) | Self::ApprovalRequest(_))
+        matches!(
+            self,
+            Self::ApprovalResponse(_)
+                | Self::ApprovalRequest(_)
+                | Self::SecretPromptRequest(_)
+                | Self::SecretPromptResponse(_)
+        )
     }
 
     #[must_use]
@@ -128,6 +217,8 @@ impl IpcMessage {
             | Self::Ack { version, .. } => *version,
             Self::ApprovalRequest(req) => req.version,
             Self::ApprovalResponse(resp) => resp.version,
+            Self::SecretPromptRequest(req) => req.version,
+            Self::SecretPromptResponse(resp) => resp.version,
         }
     }
 }
@@ -143,10 +234,13 @@ pub fn encode_frame(msg: &IpcMessage) -> Result<Vec<u8>> {
             msg.version()
         )));
     }
-    let payload = serde_json::to_vec(msg).map_err(|err| MaloError::Serialization {
-        context: "encodage trame IPC".to_owned(),
-        detail: err.to_string(),
-    })?;
+    let payload =
+        Zeroizing::new(
+            serde_json::to_vec(msg).map_err(|err| MaloError::Serialization {
+                context: "encodage trame IPC".to_owned(),
+                detail: err.to_string(),
+            })?,
+        );
     if payload.is_empty() || payload.len() > MAX_IPC_FRAME_BYTES {
         return Err(MaloError::Ipc(format!(
             "taille de trame hors bornes ({} octets, max {MAX_IPC_FRAME_BYTES})",
@@ -283,74 +377,7 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
         IpcMessage::StatusResponse { audit_head, .. } if !is_valid_sha256_hex(audit_head) => Err(
             MaloError::Ipc("audit_head invalide dans StatusResponse".to_owned()),
         ),
-        IpcMessage::ApprovalRequest(req) => {
-            if req.id.is_empty() || req.id.len() > 128 {
-                return Err(MaloError::Ipc("id ApprovalRequest invalide".to_owned()));
-            }
-            if !is_valid_nonce_hex(&req.nonce) {
-                return Err(MaloError::Ipc(
-                    "nonce CSPRNG invalide dans ApprovalRequest".to_owned(),
-                ));
-            }
-            if !(MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(&req.timeout_seconds) {
-                return Err(MaloError::Ipc(
-                    "timeout_seconds hors bornes dans ApprovalRequest".to_owned(),
-                ));
-            }
-            if req.allow_ttl_seconds > MAX_ALLOW_TTL_SECONDS {
-                return Err(MaloError::Ipc(
-                    "allow_ttl_seconds hors bornes dans ApprovalRequest".to_owned(),
-                ));
-            }
-            if req.commands.len() > HARD_MAX_SSH_COMMANDS {
-                return Err(MaloError::Ipc(
-                    "trop de commandes dans ApprovalRequest".to_owned(),
-                ));
-            }
-            if req.target.is_empty()
-                || req.target.len() > 4_096
-                || req.action.is_empty()
-                || req.action.len() > 128
-            {
-                return Err(MaloError::Ipc(
-                    "target ou action hors bornes dans ApprovalRequest".to_owned(),
-                ));
-            }
-            // Reject ANSI/control/bidi characters in authoritative approval fields so display
-            // sanitization can never silently truncate what the operator thinks they approve.
-            for field in [req.target.as_str(), req.action.as_str()] {
-                if field
-                    .chars()
-                    .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
-                {
-                    return Err(MaloError::Ipc(
-                        "caractère de contrôle/ANSI/Unicode invisible interdit dans target/action"
-                            .to_owned(),
-                    ));
-                }
-            }
-            for cmd in &req.commands {
-                if cmd.is_empty()
-                    || cmd.len() > 1_000
-                    || cmd
-                        .chars()
-                        .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
-                {
-                    return Err(MaloError::Ipc(
-                        "commande invalide ou contenant des caractères cachés dans ApprovalRequest"
-                            .to_owned(),
-                    ));
-                }
-                if req.kind == ApprovalKind::SshExec
-                    && !crate::sanitize::is_strict_printable_ascii(cmd)
-                {
-                    return Err(MaloError::Ipc(
-                        "commande SSH non ASCII imprimable refusée dans ApprovalRequest".to_owned(),
-                    ));
-                }
-            }
-            Ok(())
-        }
+        IpcMessage::ApprovalRequest(req) => validate_approval_request(req),
         IpcMessage::ApprovalResponse(resp) => {
             if resp.id.is_empty() || resp.id.len() > 128 {
                 return Err(MaloError::Ipc("id ApprovalResponse invalide".to_owned()));
@@ -362,8 +389,152 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
             }
             Ok(())
         }
+        IpcMessage::SecretPromptRequest(req) => validate_secret_prompt_request(req),
+        IpcMessage::SecretPromptResponse(resp) => {
+            if resp.id.is_empty() || resp.id.len() > 128 {
+                return Err(MaloError::Ipc(
+                    "id SecretPromptResponse invalide".to_owned(),
+                ));
+            }
+            if !is_valid_nonce_hex(&resp.nonce) {
+                return Err(MaloError::Ipc(
+                    "nonce invalide dans SecretPromptResponse".to_owned(),
+                ));
+            }
+            if resp.decision == SecretPromptDecision::Deny {
+                if !resp.secret_value.is_empty() {
+                    return Err(MaloError::Ipc(
+                        "secret_value non vide interdit sur décision Deny".to_owned(),
+                    ));
+                }
+            } else {
+                validate_secret_value(&resp.secret_value)
+                    .map_err(|err| MaloError::Ipc(err.to_string()))?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
+}
+
+/// Validates every authoritative field of `ApprovalRequest`.
+///
+/// # Errors
+/// Returns `MaloError::Ipc` if any field violates bounds or contains control/ANSI/bidi chars.
+pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
+    if req.id.is_empty() || req.id.len() > 128 {
+        return Err(MaloError::Ipc("id ApprovalRequest invalide".to_owned()));
+    }
+    if !is_valid_nonce_hex(&req.nonce) {
+        return Err(MaloError::Ipc(
+            "nonce CSPRNG invalide dans ApprovalRequest".to_owned(),
+        ));
+    }
+    if !(MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(&req.timeout_seconds) {
+        return Err(MaloError::Ipc(
+            "timeout_seconds hors bornes dans ApprovalRequest".to_owned(),
+        ));
+    }
+    if req.allow_ttl_seconds > MAX_ALLOW_TTL_SECONDS {
+        return Err(MaloError::Ipc(
+            "allow_ttl_seconds hors bornes dans ApprovalRequest".to_owned(),
+        ));
+    }
+    if req.commands.len() > HARD_MAX_SSH_COMMANDS {
+        return Err(MaloError::Ipc(
+            "trop de commandes dans ApprovalRequest".to_owned(),
+        ));
+    }
+    if req.target.is_empty()
+        || req.target.len() > 4_096
+        || req.action.is_empty()
+        || req.action.len() > 128
+    {
+        return Err(MaloError::Ipc(
+            "target ou action hors bornes dans ApprovalRequest".to_owned(),
+        ));
+    }
+    for field in [req.target.as_str(), req.action.as_str()] {
+        if field
+            .chars()
+            .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
+        {
+            return Err(MaloError::Ipc(
+                "caractère de contrôle/ANSI/Unicode invisible interdit dans target/action"
+                    .to_owned(),
+            ));
+        }
+    }
+    if req.kind == ApprovalKind::SshExec
+        && req.commands.iter().map(String::len).sum::<usize>() > HARD_MAX_SSH_TOTAL_CHARS
+    {
+        return Err(MaloError::Ipc(
+            "longueur cumulée des commandes SSH dépassée dans ApprovalRequest".to_owned(),
+        ));
+    }
+    for cmd in &req.commands {
+        if cmd.is_empty()
+            || cmd.len() > 1_000
+            || cmd
+                .chars()
+                .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
+        {
+            return Err(MaloError::Ipc(
+                "commande invalide ou contenant des caractères cachés dans ApprovalRequest"
+                    .to_owned(),
+            ));
+        }
+        if req.kind == ApprovalKind::SshExec && !crate::sanitize::is_strict_printable_ascii(cmd) {
+            return Err(MaloError::Ipc(
+                "commande SSH non ASCII imprimable refusée dans ApprovalRequest".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates every authoritative field of `SecretPromptRequest` against injection/bounds.
+///
+/// # Errors
+/// Returns `MaloError::Ipc` if any field fails validation.
+pub fn validate_secret_prompt_request(req: &SecretPromptRequest) -> Result<()> {
+    if req.version != IPC_PROTOCOL_VERSION {
+        return Err(MaloError::Ipc(
+            "version SecretPromptRequest invalide".to_owned(),
+        ));
+    }
+    if req.id.is_empty() || req.id.len() > 128 {
+        return Err(MaloError::Ipc("id SecretPromptRequest invalide".to_owned()));
+    }
+    if !is_valid_nonce_hex(&req.nonce) {
+        return Err(MaloError::Ipc(
+            "nonce invalide dans SecretPromptRequest".to_owned(),
+        ));
+    }
+    validate_secret_name(&req.secret_name).map_err(|err| MaloError::Ipc(err.to_string()))?;
+    validate_env_var_name(&req.env_var).map_err(|err| MaloError::Ipc(err.to_string()))?;
+    if !req.allow_save && !req.allow_use_once {
+        return Err(MaloError::Ipc(
+            "SecretPromptRequest sans aucune option d'acceptation".to_owned(),
+        ));
+    }
+    if !(MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(&req.timeout_seconds) {
+        return Err(MaloError::Ipc(
+            "timeout_seconds hors bornes dans SecretPromptRequest".to_owned(),
+        ));
+    }
+    if req.command_preview.len() > crate::vault::MAX_EXEC_TOTAL_CMD_BYTES
+        || req
+            .command_preview
+            .chars()
+            .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
+    {
+        return Err(MaloError::Ipc(
+            "aperçu commande invalide ou contenant des caractères cachés dans SecretPromptRequest"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -438,5 +609,61 @@ mod tests {
         assert!(decode_payload(deep.as_bytes()).is_err());
         let big = vec![b'a'; MAX_IPC_FRAME_BYTES + 1];
         assert!(decode_payload(&big).is_err());
+    }
+
+    #[test]
+    fn validates_secret_prompt_messages_and_redacts_debug() -> TestResult {
+        let req = SecretPromptRequest {
+            version: IPC_PROTOCOL_VERSION,
+            id: "sec-1".to_owned(),
+            nonce: VALID_NONCE.to_owned(),
+            secret_name: "stripe-dev".to_owned(),
+            kind: SecretKind::ApiKey,
+            env_var: "STRIPE_DEV".to_owned(),
+            allow_save: true,
+            allow_use_once: true,
+            command_preview: "curl https://api.example.invalid".to_owned(),
+            caller_pid: 42,
+            caller_ppid: 1,
+            caller_cmd_untrusted: "malo vault".to_owned(),
+            reason_unverified: "test".to_owned(),
+            timeout_seconds: 30,
+        };
+        assert!(IpcMessage::SecretPromptRequest(Box::new(req.clone())).is_forbidden_on_fs_socket());
+        let frame = encode_frame(&IpcMessage::SecretPromptRequest(Box::new(req.clone())))?;
+        let decoded = decode_payload(frame.get(4..).unwrap_or(&[]))?;
+        assert!(matches!(decoded, IpcMessage::SecretPromptRequest(_)));
+
+        let resp = SecretPromptResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: "sec-1".to_owned(),
+            nonce: VALID_NONCE.to_owned(),
+            decision: SecretPromptDecision::UseOnce,
+            secret_value: "sk_secret_NeverShowInDebug!".to_owned(),
+            human_reason: String::new(),
+        };
+        assert!(resp.matches_request(&req));
+        assert!(
+            IpcMessage::SecretPromptResponse(Box::new(resp.clone())).is_forbidden_on_fs_socket()
+        );
+        let dbg = format!("{resp:?}");
+        assert!(!dbg.contains("sk_secret_NeverShowInDebug!"));
+        assert!(!dbg.contains(VALID_NONCE));
+        assert!(dbg.contains("<redacted>"));
+
+        let mut bad_deny = resp;
+        bad_deny.decision = SecretPromptDecision::Deny;
+        let bad_deny_bytes =
+            serde_json::to_vec(&IpcMessage::SecretPromptResponse(Box::new(bad_deny)))?;
+        assert!(decode_payload(&bad_deny_bytes).is_err());
+
+        let mut bad_req = req.clone();
+        bad_req.env_var = "LD_PRELOAD".to_owned();
+        assert!(validate_secret_prompt_request(&bad_req).is_err());
+
+        let mut oversized = req;
+        oversized.command_preview = "a".repeat(crate::vault::MAX_EXEC_TOTAL_CMD_BYTES + 1);
+        assert!(validate_secret_prompt_request(&oversized).is_err());
+        Ok(())
     }
 }

@@ -12,6 +12,7 @@ malo-core.workspace = true
 malo-ipc.workspace = true
 malo-os.workspace = true
 slint.workspace = true
+zeroize.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true

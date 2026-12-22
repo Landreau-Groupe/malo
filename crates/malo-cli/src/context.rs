@@ -140,6 +140,8 @@ pub fn resolve_paths(
                 audit_file: parent.join("audit.jsonl"),
                 audit_state_file: parent.join("audit.state"),
                 audit_anchor_file: parent.join("audit.head"),
+                vault_file: parent.join("vault.enc.json"),
+                vault_key_file: parent.join("vault.key"),
                 config_dir: parent.clone(),
                 state_dir: parent,
                 runtime_dir,

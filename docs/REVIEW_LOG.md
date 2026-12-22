@@ -113,3 +113,37 @@ Critère bloquant : verdict `DOUBLE-PASS` exigé (0 `BLOQUANT`, 0 `MAJEUR` sur l
   - `cargo deny check` : exit `0` (`advisories ok, bans ok, licenses ok, sources ok`)
   - `cargo build --release --locked` : exit `0` (`target/release/malo` = **15 366 968 octets**, binaire unique, zéro `malo-gui`)
 - **Verdict final** : `DOUBLE-PASS`.
+
+
+## Feature Additionnelle — Intégration Rendus 3D (`.glb`) & Coffre à Secrets Chiffré (`malo vault`)
+
+- **Fichiers couverts** : `Cargo.toml`, `Cargo.lock`, `.gitignore`, `docs/SPEC.md`, `crates/malo-core/Cargo.toml`, `crates/malo-core/src/{lib,error,hex,audit,config,ipc_proto,vault}.rs`, `crates/malo-os/Cargo.toml`, `crates/malo-os/src/{lib,linux,fs_safe,vault_fs}.rs`, `crates/malo-ipc/Cargo.toml`, `crates/malo-ipc/src/lib.rs`, `crates/malo-ui/Cargo.toml`, `crates/malo-ui/assets/3d/*.png` (11 rendus studio 3D, 228 Kio total ; 4 anciens SVG supprimés), `crates/malo-ui/ui/{mascot,components,popup,app}.slint`, `crates/malo-ui/src/{lib,popup,secret_popup,controller}.rs`, `crates/malo-cli/Cargo.toml`, `crates/malo-cli/src/{cli,context,main}.rs`, `crates/malo-cli/src/commands/{mod,audit_level,doctor,ssh,vault}.rs`, `crates/malo-cli/tests/cli_integration.rs`.
+- **Passe 1** :
+  - **Relecteur 1 (`REFUSÉ`)** : 3 `BLOQUANT` (`--mock-decision allow` exécutant réellement la commande avec secrets déchiffrés ; environnement parent non filtré dans `execute_blind_and_scrub` ; contournements du filtre anti-exfiltration : wrappers, `jq`/`openssl`/`gpg`, binaires versionnés, extensions Windows, grappes de drapeaux courts, options `git`, symlink `argv[0]`), 9 `MAJEUR` (troncature silencieuse `cmd_preview` + déchiffrement avant approbation humaine ; absence de `.vault.lock` / `create_new` / `fstat` anti-TOCTOU ; variables `DISPLAY`/`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` non validées dans `spawn_popup_mode_stdio` ; écho terminal non vérifié / clair hors Unix ; comparaison sensible à la casse dans `reject_protected_state_overwrite` ; empreinte SHA-256 non salée ; variables d'env dangereuses manquantes ; buffers en clair non zéroïsés ; validation incomplète de `VaultFile` + AAD), 5 `MINEUR`.
+  - **Relecteur 2 (`REFUSÉ`)** : 0 `BLOQUANT`, 9 `MAJEUR` (écho terminal hors Unix/non-TTY ; extensions `.exe`/`.bat`/`.cmd` ; sur-allocation `O(S×V×N)` dans `scrub_secrets_from_bytes` ; déchiffrement avant approbation ; incohérence bornes `command_preview` ; focus clavier initial dans `SecretPromptWindow` ; `on_close_requested` non câblé en mode non-bloquant ; warning `unused_mut` sous Windows dans `doctor.rs` ; tests unitaires manquants sur `SecretPrompt*`/`decode_hex`/`controller`), 7 `MINEUR`.
+- **Corrections Passe 1 → Passe 2** :
+  - `--mock-decision allow|deny` ne déchiffre ni n'exécute plus jamais aucune commande (test d'intégration dédiant la preuve) ; `run_blind_child_and_scrub` testé en `#[cfg(test)]` interne avec `env_clear()`, `PATH` système fixe et résolution canonique de l'exécutable avant validation anti-exfiltration.
+  - Durcissement complet de `crates/malo-core/src/vault.rs` : plafond dur `MAX_EXEC_TOTAL_CMD_BYTES = 1 000` + `format_command_preview`, blocage wrappers/LOLBins/scripts `.bat`/`.cmd`/`.ps1`, retrait `.exe`/`.com`, binaires versionnés, grappes d'options courtes (`-uc`, `-m`, `-pe`, `-r`, `-d`…), options `git` dangereuses, liste `BLOCKED_ENV_*` étendue, AAD lié à `(name, kind, env_var_default)`, empreinte à clé `keyed:<12 hex>`, unicité des nonces, chemin zéro-allocation `Cow::Borrowed` + percent minuscule + échappement JSON + `Zeroizing`.
+  - `crates/malo-os/src/vault_fs.rs` : verrou exclusif `.vault.lock` (`mutate_vault_locked`), création atomique `create_new(true)` de `vault.key`, `O_NOFOLLOW` + `fstat` strict `0600`/`nlink == 1`, vérification `tcgetattr` que `ECHO == 0` (fail-closed hors Unix/non-TTY), lecture sans `BufReader`.
+  - `crates/malo-os/src/linux.rs` : validation stricte `DISPLAY`/`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`/`XAUTHORITY` dans `spawn_popup_mode_stdio` + `Zeroizing`.
+  - `crates/malo-ui` : focus clavier direct sur `deny-btn`/`secret-deny-btn`, `error-text` sur saisie invalide, `on_close_requested` sur les deux pop-ups, reset `new-secret-value` au changement d'onglet, état vide & alignement vertical dans *Coffre Secrets*, déduplication `validate_popup_request`/`read_single_stdio_frame`, `mutate_vault_locked` dans `controller.rs`.
+  - `crates/malo-cli` : `reject_protected_state_overwrite` insensible à la casse (`normalize_for_glob`), `doctor.rs` multi-OS sans `unused_mut` + `validate_existing_vault_key_strict`, `**/vault.enc.json` et `**/vault.key` ajoutés aux règles par défaut, tests complets ajoutés dans les 5 crates.
+- **Passe 2** :
+  - **Relecteur 2 (`APPROUVÉ`)** : 0 `BLOQUANT`, 0 `MAJEUR`, 1 `MINEUR` (`cmd_preview.len() <= 1 000` après canonisation).
+  - **Relecteur 1 (`REFUSÉ`)** : 0 `BLOQUANT`, 3 `MAJEUR` (`HOME` Unix / `SystemRoot` Windows non autoritaires ; fail-open sur chemin canonique non-UTF-8 + risque basé sur le nom du symlink + borne `1 000` post-canonisation ; régression Windows sur `socket_file` vide dans `reject_protected_state_overwrite`), 1 `MINEUR` (casse `nonce_hex` + `// SAFETY:` séparé sur `verify.assume_init()`).
+- **Corrections Passe 2 → Passe 3** :
+  - Ajout de `malo_os::authoritative_user_home()` (`getpwuid_r(current_euid())` + validation répertoire sûr) et `SAFE_WINDOWS_ROOT = r"C:\Windows"` fixe.
+  - `resolve_canonical_executable` renvoie `Result<Option<(PathBuf, String)>>` (fail-closed sur non-UTF-8 / non-ASCII imprimable), `classify_vault_exec_risk_with_resolved` utilise aussi le binaire canonique, et `cmd_preview.len() <= MAX_EXEC_TOTAL_CMD_BYTES` est vérifié post-canonisation.
+  - Garde `!ctx.paths.socket_file.as_os_str().is_empty()` dans `reject_protected_state_overwrite`.
+  - Hex minuscule strict sur `nonce_hex`/`ciphertext_hex`, `// SAFETY:` dédié sur `verify.assume_init()`, et `UmaskGuard::set(0o077)` dans `fs_safe.rs` (supprime la course sur les `mkdir` concurrents sans relâcher les permissions groupe/autres).
+- **Passe 3 Finale** :
+  - **Relecteur 1 (`APPROUVÉ`)** : 0 `BLOQUANT`, 0 `MAJEUR`, 0 `MINEUR`.
+  - **Relecteur 2 (`APPROUVÉ`)** : 0 `BLOQUANT`, 0 `MAJEUR`, 0 `MINEUR` (commentaire doc résiduel nettoyé dans `malo-os/src/lib.rs`).
+- **Batterie complète locale** :
+  - `cargo fmt --all -- --check` : exit `0`
+  - `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::pedantic` : exit `0`
+  - `cargo test --workspace` : exit `0` (**76/76 OK** : 45 core + 11 os + 4 ipc + 7 ui + 2 cli unit + 7 cli integration)
+  - `cargo audit` : exit `0` (**0 vulnérabilité**, 7 warnings transitifs `unmaintained`)
+  - `cargo deny check` : exit `0` (`advisories ok, bans ok, licenses ok, sources ok`)
+  - `cargo build --release --locked` : exit `0` (`target/release/malo` = **16 359 280 octets**, binaire unique, zéro `malo-gui`, zéro dépendance GPU dans `ldd`, latence CLI `4–15 ms`)
+- **Verdict final** : `DOUBLE-PASS`.

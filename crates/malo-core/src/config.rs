@@ -229,6 +229,8 @@ pub fn default_file_rules() -> Vec<FileRule> {
         ("**/.netrc", "Identifiants netrc"),
         ("**/.npmrc", "Identifiants npm"),
         ("**/.pypirc", "Identifiants PyPI"),
+        ("**/vault.enc.json", "Coffre à secrets chiffré"),
+        ("**/vault.key", "Clé du coffre à secrets"),
     ];
     patterns
         .into_iter()

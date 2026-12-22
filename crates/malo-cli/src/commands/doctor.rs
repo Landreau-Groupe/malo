@@ -108,44 +108,43 @@ pub fn run_doctor(ctx: &AppContext) -> Result<i32> {
     }
 
     warnings = warnings.saturating_add(check_config_and_cwd_permissions(ctx));
+    warnings = warnings.saturating_add(check_vault_health(ctx));
 
     println!("Diagnostic terminé : {warnings} alerte(s).");
     Ok(if warnings == 0 { EXIT_OK } else { EXIT_ALERT })
 }
 
+#[cfg(unix)]
 #[allow(
     clippy::print_stdout,
     reason = "sortie CLI déterministe de `malo doctor`"
 )]
 fn check_config_and_cwd_permissions(ctx: &AppContext) -> usize {
-    let mut warnings = 0_usize;
-    #[cfg(unix)]
-    {
-        use crate::context::safe_disp;
-        use malo_core::levels::SecurityLevel;
-        use std::os::unix::fs::MetadataExt;
+    use crate::context::safe_disp;
+    use malo_core::levels::SecurityLevel;
+    use std::os::unix::fs::MetadataExt;
 
-        if let Ok(meta) = std::fs::symlink_metadata(&ctx.paths.config_dir) {
-            if meta.file_type().is_symlink() {
+    let mut warnings = 0_usize;
+    if let Ok(meta) = std::fs::symlink_metadata(&ctx.paths.config_dir) {
+        if meta.file_type().is_symlink() {
+            warnings = warnings.saturating_add(1);
+            println!(
+                "  [ALERTE] Dossier de config est un lien symbolique : {}",
+                safe_disp(&ctx.paths.config_dir)
+            );
+        } else {
+            let mask = if ctx.config.security_level == SecurityLevel::SystemShield {
+                0o022
+            } else {
+                0o077
+            };
+            if meta.mode() & mask != 0 {
                 warnings = warnings.saturating_add(1);
                 println!(
-                    "  [ALERTE] Dossier de config est un lien symbolique : {}",
-                    safe_disp(&ctx.paths.config_dir)
+                    "  [ALERTE] Permissions trop larges sur {} (mode {:o})",
+                    safe_disp(&ctx.paths.config_dir),
+                    meta.mode() & 0o777
                 );
-            } else {
-                let mask = if ctx.config.security_level == SecurityLevel::SystemShield {
-                    0o022
-                } else {
-                    0o077
-                };
-                if meta.mode() & mask != 0 {
-                    warnings = warnings.saturating_add(1);
-                    println!(
-                        "  [ALERTE] Permissions trop larges sur {} (mode {:o})",
-                        safe_disp(&ctx.paths.config_dir),
-                        meta.mode() & 0o777
-                    );
-                }
             }
         }
     }
@@ -155,33 +154,78 @@ fn check_config_and_cwd_permissions(ctx: &AppContext) -> usize {
         for suspect in [".env", "site_config.json", "id_rsa", "id_ed25519"] {
             let p = cwd.join(suspect);
             if let Ok(meta) = std::fs::symlink_metadata(&p) {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if meta.file_type().is_symlink() {
+                if meta.file_type().is_symlink() {
+                    warnings = warnings.saturating_add(1);
+                    println!(
+                        "  [ALERTE] Fichier sensible '{}' est un lien symbolique",
+                        strip_unsafe_display_chars(suspect)
+                    );
+                } else {
+                    let mode = meta.mode() & 0o777;
+                    if mode & 0o077 != 0 {
                         warnings = warnings.saturating_add(1);
                         println!(
-                            "  [ALERTE] Fichier sensible '{}' est un lien symbolique",
-                            strip_unsafe_display_chars(suspect)
+                            "  [ALERTE] Fichier sensible '{}' lisible/modifiable hors propriétaire (mode {:o})",
+                            strip_unsafe_display_chars(suspect),
+                            mode
                         );
-                    } else {
-                        let mode = meta.mode() & 0o777;
-                        if mode & 0o077 != 0 {
-                            warnings = warnings.saturating_add(1);
-                            println!(
-                                "  [ALERTE] Fichier sensible '{}' lisible/modifiable hors propriétaire (mode {:o})",
-                                strip_unsafe_display_chars(suspect),
-                                mode
-                            );
-                        }
                     }
                 }
-                #[cfg(not(unix))]
-                let _ = meta;
             }
         }
     }
-    #[cfg(not(unix))]
-    let _ = ctx;
+    warnings
+}
+
+#[cfg(not(unix))]
+fn check_config_and_cwd_permissions(_ctx: &AppContext) -> usize {
+    0
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "sortie CLI déterministe de `malo doctor`"
+)]
+fn check_vault_health(ctx: &AppContext) -> usize {
+    let mut warnings = 0_usize;
+    let key_exists = std::fs::symlink_metadata(&ctx.paths.vault_key_file).is_ok();
+    let vault_exists = std::fs::symlink_metadata(&ctx.paths.vault_file).is_ok();
+    if !key_exists && !vault_exists {
+        println!("  [INFO] Coffre à secrets : non initialisé (0 secret)");
+        return 0;
+    }
+
+    if vault_exists && !key_exists {
+        warnings = warnings.saturating_add(1);
+        println!("  [ALERTE] Coffre à secrets présent sans fichier vault.key");
+    } else if key_exists {
+        if let Err(err) =
+            malo_os::vault_fs::validate_existing_vault_key_strict(&ctx.paths.vault_key_file)
+        {
+            warnings = warnings.saturating_add(1);
+            println!(
+                "  [ALERTE] Clé du coffre invalide : {}",
+                strip_unsafe_display_chars(&err.to_string())
+            );
+        } else {
+            println!("  [OK] Clé du coffre (vault.key) : 0600, nlink=1, format 256 bits valide");
+        }
+    }
+
+    if vault_exists {
+        match malo_os::vault_fs::load_vault_strict(&ctx.paths.vault_file) {
+            Ok(vault) => println!(
+                "  [OK] Coffre à secrets : intègre ({} identifiant(s) chiffré(s) ChaCha20-Poly1305)",
+                vault.entries.len()
+            ),
+            Err(err) => {
+                warnings = warnings.saturating_add(1);
+                println!(
+                    "  [ALERTE] Coffre à secrets corrompu ou invalide : {}",
+                    strip_unsafe_display_chars(&err.to_string())
+                );
+            }
+        }
+    }
     warnings
 }

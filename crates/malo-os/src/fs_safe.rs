@@ -494,7 +494,8 @@ pub fn bind_unix_socket_0600(socket_path: &Path) -> Result<std::os::unix::net::U
     let mutex_guard = UMASK_GUARD
         .lock()
         .map_err(|_| MaloError::Ipc("verrou umask corrompu".to_owned()))?;
-    let umask_guard = UmaskGuard::set(0o177);
+    // 0o077 strips all group/other bits at bind time without stripping owner +x from concurrent mkdirs.
+    let umask_guard = UmaskGuard::set(0o077);
     let bind_res = std::os::unix::net::UnixListener::bind(socket_path);
     drop(umask_guard);
     drop(mutex_guard);

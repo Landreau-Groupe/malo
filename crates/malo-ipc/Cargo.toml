@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 malo-core.workspace = true
 malo-os.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

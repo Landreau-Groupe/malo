@@ -120,49 +120,28 @@ fn init_dry_run_real_idempotent_hook_and_check_sarif() -> TestResult {
     Ok(())
 }
 
+fn add_test_ssh_hosts(cfg: &Path) -> TestResult {
+    for (alias, env, target) in [
+        ("devbox", "dev", "alice@dev.example.invalid:2222"),
+        ("v6plain", "dev", "alice@[::1]"),
+        ("prodbox", "prod", "alice@prod.example.invalid"),
+    ] {
+        let out = run_malo(
+            cfg,
+            &[
+                "ssh", "host", "add", "--alias", alias, "--env", env, "--target", target,
+            ],
+        )?;
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_str(&out));
+    }
+    Ok(())
+}
+
 #[test]
 fn ssh_crud_ipv6_batch_caps_obfuscation_prod_and_mock() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let cfg = tmp.path().join("malo").join("malo.toml");
-
-    for args in [
-        &[
-            "ssh",
-            "host",
-            "add",
-            "--alias",
-            "devbox",
-            "--env",
-            "dev",
-            "--target",
-            "alice@dev.example.invalid:2222",
-        ][..],
-        &[
-            "ssh",
-            "host",
-            "add",
-            "--alias",
-            "v6plain",
-            "--env",
-            "dev",
-            "--target",
-            "alice@[::1]",
-        ][..],
-        &[
-            "ssh",
-            "host",
-            "add",
-            "--alias",
-            "prodbox",
-            "--env",
-            "prod",
-            "--target",
-            "alice@prod.example.invalid",
-        ][..],
-    ] {
-        let out = run_malo(&cfg, args)?;
-        assert_eq!(out.status.code(), Some(0), "{}", stderr_str(&out));
-    }
+    add_test_ssh_hosts(&cfg)?;
 
     let list = run_malo(&cfg, &["ssh", "host", "list"])?;
     assert_eq!(list.status.code(), Some(0));
@@ -241,9 +220,14 @@ fn ssh_crud_ipv6_batch_caps_obfuscation_prod_and_mock() -> TestResult {
     )?;
     assert_eq!(allowed.status.code(), Some(0), "{}", stderr_str(&allowed));
 
+    assert_ssh_blocked_and_cleanup(&cfg)?;
+    Ok(())
+}
+
+fn assert_ssh_blocked_and_cleanup(cfg: &Path) -> TestResult {
     // Empty segment, > 5 commands, obfuscation, and prod blocked (exit 1).
     let empty_seg = run_malo(
-        &cfg,
+        cfg,
         &[
             "ssh",
             "exec",
@@ -261,7 +245,7 @@ fn ssh_crud_ipv6_batch_caps_obfuscation_prod_and_mock() -> TestResult {
     )?;
     assert_eq!(empty_seg.status.code(), Some(1));
     let too_many = run_malo(
-        &cfg,
+        cfg,
         &[
             "ssh",
             "exec",
@@ -286,7 +270,7 @@ fn ssh_crud_ipv6_batch_caps_obfuscation_prod_and_mock() -> TestResult {
     )?;
     assert_eq!(too_many.status.code(), Some(1));
     let obf = run_malo(
-        &cfg,
+        cfg,
         &[
             "ssh",
             "exec",
@@ -303,7 +287,7 @@ fn ssh_crud_ipv6_batch_caps_obfuscation_prod_and_mock() -> TestResult {
     assert_eq!(obf.status.code(), Some(1));
     assert!(stderr_str(&obf).contains("BLOQUÉ"));
     let prod = run_malo(
-        &cfg,
+        cfg,
         &[
             "ssh",
             "exec",
@@ -320,7 +304,7 @@ fn ssh_crud_ipv6_batch_caps_obfuscation_prod_and_mock() -> TestResult {
     assert_eq!(prod.status.code(), Some(1));
     assert!(stderr_str(&prod).contains("PROD"));
     assert_eq!(
-        run_malo(&cfg, &["ssh", "host", "remove", "prodbox"])?
+        run_malo(cfg, &["ssh", "host", "remove", "prodbox"])?
             .status
             .code(),
         Some(0)
@@ -398,17 +382,22 @@ fn guard_audit_levels_corrupt_and_level3_override_rejected() -> TestResult {
         );
     }
 
-    assert_eq!(run_malo(&cfg, &["audit", "verify"])?.status.code(), Some(0));
-    let tail = run_malo(&cfg, &["audit", "tail", "-n", "10"])?;
+    assert_audit_levels_and_tamper(&cfg_dir, &cfg, tmp.path())?;
+    Ok(())
+}
+
+fn assert_audit_levels_and_tamper(cfg_dir: &Path, cfg: &Path, tmp_root: &Path) -> TestResult {
+    assert_eq!(run_malo(cfg, &["audit", "verify"])?.status.code(), Some(0));
+    let tail = run_malo(cfg, &["audit", "tail", "-n", "10"])?;
     assert_eq!(tail.status.code(), Some(0));
     assert!(stdout_str(&tail).contains("guard_rule_add"));
-    let csv = run_malo(&cfg, &["audit", "export", "--format", "csv"])?;
+    let csv = run_malo(cfg, &["audit", "export", "--format", "csv"])?;
     assert_eq!(csv.status.code(), Some(0));
     assert!(stdout_str(&csv).contains("prev_hash,entry_hash"));
-    let export_file = tmp.path().join("export.json");
+    let export_file = tmp_root.join("export.json");
     assert_eq!(
         run_malo(
-            &cfg,
+            cfg,
             &[
                 "audit",
                 "export",
@@ -423,17 +412,16 @@ fn guard_audit_levels_corrupt_and_level3_override_rejected() -> TestResult {
         Some(0)
     );
     assert!(export_file.is_file());
-    // Refuses overwriting malo.toml.
     assert_eq!(
         run_malo(
-            &cfg,
+            cfg,
             &[
                 "audit",
                 "export",
                 "--format",
                 "json",
                 "--output",
-                path_str(&cfg)?
+                path_str(cfg)?
             ]
         )?
         .status
@@ -441,48 +429,44 @@ fn guard_audit_levels_corrupt_and_level3_override_rejected() -> TestResult {
         Some(2)
     );
 
-    // Level transitions & safe scripts.
     assert_eq!(
-        run_malo(&cfg, &["level", "preview", "2"])?.status.code(),
+        run_malo(cfg, &["level", "preview", "2"])?.status.code(),
         Some(0)
     );
     assert_eq!(
-        run_malo(&cfg, &["level", "set", "3"])?.status.code(),
+        run_malo(cfg, &["level", "set", "3"])?.status.code(),
         Some(1)
     );
     for os in ["linux", "macos", "windows"] {
-        let script = run_malo(&cfg, &["level", "script", "--os", os])?;
+        let script = run_malo(cfg, &["level", "script", "--os", os])?;
         assert_eq!(script.status.code(), Some(0), "{}", stderr_str(&script));
         let text = stdout_str(&script);
         assert!(!text.contains("EncodedCommand"));
         assert!(!text.contains("curl | sh"));
     }
 
-    // Tamper audit.jsonl -> verify exits 1.
     let audit_file = cfg_dir.join("audit.jsonl");
     let content = std::fs::read_to_string(&audit_file)?;
     std::fs::write(
         &audit_file,
         content.replace("guard_rule_add", "tampered_action"),
     )?;
-    let tampered = run_malo(&cfg, &["audit", "verify"])?;
+    let tampered = run_malo(cfg, &["audit", "verify"])?;
     assert_eq!(tampered.status.code(), Some(1));
     assert!(stderr_str(&tampered).contains("ALTÉRATION"));
 
-    // Level 3 config via --config rejected (exit 2).
-    let l3_cfg = tmp.path().join("l3").join("malo.toml");
-    std::fs::create_dir_all(tmp.path().join("l3"))?;
+    let l3_cfg = tmp_root.join("l3").join("malo.toml");
+    std::fs::create_dir_all(tmp_root.join("l3"))?;
     std::fs::write(&l3_cfg, "schema_version = 1\nsecurity_level = 3\n")?;
     assert_eq!(run_malo(&l3_cfg, &["status"])?.status.code(), Some(2));
 
-    // Corrupt malo.toml -> exit 2.
-    std::fs::write(&cfg, "not valid toml = [[[")?;
-    assert_eq!(run_malo(&cfg, &["status"])?.status.code(), Some(2));
+    std::fs::write(cfg, "not valid toml = [[[")?;
+    assert_eq!(run_malo(cfg, &["status"])?.status.code(), Some(2));
 
     #[cfg(unix)]
     {
-        let sym_cfg = tmp.path().join("sym.toml");
-        std::os::unix::fs::symlink(&cfg, &sym_cfg)?;
+        let sym_cfg = tmp_root.join("sym.toml");
+        std::os::unix::fs::symlink(cfg, &sym_cfg)?;
         assert_eq!(run_malo(&sym_cfg, &["status"])?.status.code(), Some(2));
     }
     Ok(())
@@ -652,5 +636,271 @@ fn version_doctor_and_staged_check_work() -> TestResult {
     let staged = run_malo(&cfg, &["check", path_str(&repo)?, "--staged"])?;
     assert_eq!(staged.status.code(), Some(1), "{}", stdout_str(&staged));
     assert!(stdout_str(&staged).contains("MALO-SEC-003"));
+    Ok(())
+}
+
+fn set_vault_secret_via_stdin(cfg: &Path, name: &str, value: &str) -> TestResult {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new(malo_bin())
+        .arg("--config")
+        .arg(cfg)
+        .args([
+            "vault",
+            "set",
+            name,
+            "--kind",
+            "api-key",
+            "--description",
+            "test",
+            "--from-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(format!("{value}\n").as_bytes())?;
+    }
+    let set_out = child.wait_with_output()?;
+    assert_eq!(set_out.status.code(), Some(0), "{}", stderr_str(&set_out));
+    assert!(!stdout_str(&set_out).contains(value));
+    Ok(())
+}
+
+#[test]
+fn vault_set_list_dry_run_anti_exfil_mock_and_remove() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let cfg_dir = tmp.path().join("malo");
+    let cfg = cfg_dir.join("malo.toml");
+    let secret = "sk_synth_VaultBlindTest_2026!";
+
+    set_vault_secret_via_stdin(&cfg, "openai-dev", secret)?;
+    assert!(!std::fs::read_to_string(cfg_dir.join("vault.enc.json"))?.contains(secret));
+
+    let list = run_malo(&cfg, &["vault", "list"])?;
+    assert_eq!(list.status.code(), Some(0));
+    let list_txt = stdout_str(&list);
+    assert!(
+        list_txt.contains("openai-dev")
+            && list_txt.contains("$OPENAI_DEV")
+            && list_txt.contains("keyed:")
+            && !list_txt.contains(secret)
+    );
+
+    let dry = run_malo(
+        &cfg,
+        &[
+            "vault",
+            "exec",
+            "--secret",
+            "openai-dev",
+            "--dry-run",
+            "--",
+            "curl",
+            "https://example.invalid",
+        ],
+    )?;
+    assert_eq!(dry.status.code(), Some(0), "{}", stderr_str(&dry));
+    assert!(stdout_str(&dry).contains("malo vault exec (dry-run)"));
+
+    // Env variable collision must fail closed (exit 2).
+    set_vault_secret_via_stdin(&cfg, "second-key", "sk_synth_Second_9999")?;
+    let collide = run_malo(
+        &cfg,
+        &[
+            "vault",
+            "exec",
+            "--secret",
+            "openai-dev=SHARED_TOK",
+            "--secret",
+            "second-key=SHARED_TOK",
+            "--dry-run",
+            "--",
+            "curl",
+            "https://example.invalid",
+        ],
+    )?;
+    assert_eq!(collide.status.code(), Some(2));
+    assert_vault_blocked_cmds(&cfg)?;
+    assert_eq!(
+        run_malo(&cfg, &["vault", "remove", "openai-dev"])?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_malo(&cfg, &["audit", "verify"])?.status.code(), Some(0));
+    Ok(())
+}
+
+fn assert_vault_blocked_cmds(cfg: &Path) -> TestResult {
+    let blocked_cmds: &[(&[&str], i32)] = &[
+        (
+            &[
+                "vault",
+                "exec",
+                "--secret",
+                "openai-dev",
+                "--mock-decision",
+                "allow",
+                "--",
+                "env",
+            ],
+            1,
+        ),
+        (
+            &[
+                "vault",
+                "exec",
+                "--secret",
+                "openai-dev",
+                "--mock-decision",
+                "allow",
+                "--",
+                "nohup",
+                "env",
+            ],
+            1,
+        ),
+        (
+            &[
+                "vault",
+                "exec",
+                "--secret",
+                "openai-dev",
+                "--mock-decision",
+                "allow",
+                "--",
+                "python3",
+                "-uc",
+                "import os; print(os.environ)",
+            ],
+            1,
+        ),
+        (
+            &[
+                "vault",
+                "exec",
+                "--secret",
+                "openai-dev",
+                "--mock-decision",
+                "deny",
+                "--",
+                "curl",
+                "https://example.invalid",
+            ],
+            3,
+        ),
+        (
+            &[
+                "vault",
+                "exec",
+                "--secret",
+                "absent-key",
+                "--no-prompt",
+                "--",
+                "curl",
+                "https://example.invalid",
+            ],
+            2,
+        ),
+        (
+            &[
+                "vault",
+                "request",
+                "--name",
+                "absent-key",
+                "--reason",
+                "test",
+                "--mock-decision",
+                "deny",
+            ],
+            3,
+        ),
+    ];
+    for (args, expected) in blocked_cmds {
+        assert_eq!(run_malo(cfg, args)?.status.code(), Some(*expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn vault_mock_allow_never_executes_child_and_popup_secret_stdio_fails_closed() -> TestResult {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("malo").join("malo.toml");
+    set_vault_secret_via_stdin(&cfg, "openai-dev", "sk_synth_NoMockExec_2026!")?;
+
+    // `--mock-decision allow` MUST NEVER decrypt or execute a child process!
+    let marker = tmp.path().join("should_never_exist.txt");
+    let script = tmp.path().join("touch_marker.py");
+    std::fs::write(
+        &script,
+        format!("open({:?}, 'w').write('BAD')\n", path_str(&marker)?),
+    )?;
+    let mock_ok = run_malo(
+        &cfg,
+        &[
+            "vault",
+            "exec",
+            "--secret",
+            "openai-dev",
+            "--mock-decision",
+            "allow",
+            "--",
+            "python3",
+            path_str(&script)?,
+        ],
+    )?;
+    assert_eq!(mock_ok.status.code(), Some(0), "{}", stderr_str(&mock_ok));
+    assert!(
+        !marker.exists(),
+        "--mock-decision allow ne doit jamais exécuter de commande"
+    );
+
+    // `malo popup --stdio-secret-prompt` without display must fail closed to Deny + empty secret.
+    let req = malo_core::ipc_proto::SecretPromptRequest {
+        version: malo_core::ipc_proto::IPC_PROTOCOL_VERSION,
+        id: "it-sec-1".to_owned(),
+        nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+        secret_name: "stripe-dev".to_owned(),
+        kind: malo_core::SecretKind::ApiKey,
+        env_var: "STRIPE_DEV".to_owned(),
+        allow_save: true,
+        allow_use_once: true,
+        command_preview: "curl https://example.invalid".to_owned(),
+        caller_pid: 42,
+        caller_ppid: 1,
+        caller_cmd_untrusted: "it".to_owned(),
+        reason_unverified: "test".to_owned(),
+        timeout_seconds: 30,
+    };
+    let frame = malo_core::ipc_proto::encode_frame(
+        &malo_core::ipc_proto::IpcMessage::SecretPromptRequest(Box::new(req.clone())),
+    )?;
+    let mut child = Command::new(malo_bin())
+        .args(["popup", "--stdio-secret-prompt"])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("SESSIONNAME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&frame)?;
+    }
+    let out = child.wait_with_output()?;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_str(&out));
+    let resp = malo_ipc::validate_anonymous_secret_prompt_reply(&req, &out.stdout);
+    assert_eq!(
+        resp.decision,
+        malo_core::ipc_proto::SecretPromptDecision::Deny
+    );
+    assert_eq!(resp.secret_value, "");
+    assert!(resp.matches_request(&req));
     Ok(())
 }

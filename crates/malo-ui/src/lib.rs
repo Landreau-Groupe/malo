@@ -1,9 +1,9 @@
 #![deny(unsafe_code)]
-//! Interface graphique native Slint (`MaloMainWindow` + `ApprovalPopupWindow`).
+//! Interface graphique native Slint (`MaloMainWindow`, `ApprovalPopupWindow` et `SecretPromptWindow`).
 //! Compilée dans l'unique binaire `malo`, mais initialisée **paresseusement** uniquement par
 //! `malo gui` et `malo popup` (les sous-commandes CLI n'ouvrent jamais de connexion display).
 //!
-//! Tout le code manuscrit (`controller`, `popup`, `run_gui`) porte explicitement
+//! Tout le code manuscrit (`controller`, `popup`, `secret_popup`, `run_gui`) porte explicitement
 //! `#[forbid(unsafe_code)]`. Seul `mod generated` autorise `unsafe_code` car la macro
 //! `ItemTreeVTable_static!` générée par `slint-build` émet `allow(unsafe_code)`.
 
@@ -25,18 +25,23 @@ mod generated {
     slint::include_modules!();
 }
 
-pub use generated::{ApprovalPopupWindow, AuditRow, FindingRow, HostRow, MaloMainWindow, RuleRow};
+pub use generated::{
+    ApprovalPopupWindow, AuditRow, FindingRow, HostRow, MaloMainWindow, RuleRow,
+    SecretPromptWindow, SecretRow,
+};
 
 #[forbid(unsafe_code)]
 pub mod controller;
 #[forbid(unsafe_code)]
 pub mod popup;
+#[forbid(unsafe_code)]
+pub mod secret_popup;
 
 use malo_core::error::{MaloError, Result};
 use malo_os::AppPaths;
 use slint::ComponentHandle;
 
-/// Launches the full 6-view native `malo gui` dashboard (lazy Slint initialization).
+/// Launches the full 7-view native `malo gui` dashboard (lazy Slint initialization).
 ///
 /// # Errors
 /// Returns an error if no interactive display session is available or Slint fails to initialize.

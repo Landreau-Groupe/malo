@@ -1,3 +1,61 @@
+export component MaloIcon3D inherits Rectangle {
+    in property <string> kind: "fox";
+    in property <length> icon-size: 32px;
+
+    width: root.icon-size;
+    height: root.icon-size;
+    background: transparent;
+
+    Image {
+        width: 100%;
+        height: 100%;
+        image-fit: contain;
+        source: root.kind == "shield"
+            ? @image-url("../assets/3d/icon-shield.png")
+            : root.kind == "alert"
+                ? @image-url("../assets/3d/icon-alert.png")
+                : root.kind == "folder"
+                    ? @image-url("../assets/3d/icon-folder.png")
+                    : root.kind == "ssh"
+                        ? @image-url("../assets/3d/icon-ssh.png")
+                        : root.kind == "git"
+                            ? @image-url("../assets/3d/icon-git.png")
+                            : root.kind == "vault"
+                                ? @image-url("../assets/3d/icon-vault.png")
+                                : root.kind == "key"
+                                    ? @image-url("../assets/3d/icon-key.png")
+                                    : root.kind == "timer"
+                                        ? @image-url("../assets/3d/icon-timer.png")
+                                        : root.kind == "admin"
+                                            ? @image-url("../assets/3d/icon-admin.png")
+                                            : root.kind == "hazard"
+                                                ? @image-url("../assets/3d/icon-hazard.png")
+                                                : @image-url("../assets/3d/mascot-fox.png");
+        accessible-role: image;
+        accessible-label: root.kind == "shield"
+            ? "Icône 3D bouclier"
+            : root.kind == "alert"
+                ? "Icône 3D alerte"
+                : root.kind == "folder"
+                    ? "Icône 3D dossier sécurisé"
+                    : root.kind == "ssh"
+                        ? "Icône 3D terminal SSH"
+                        : root.kind == "git"
+                            ? "Icône 3D dépôt Git verrouillé"
+                            : root.kind == "vault"
+                                ? "Icône 3D coffre à secrets"
+                                : root.kind == "key"
+                                    ? "Icône 3D clé de sécurité"
+                                    : root.kind == "timer"
+                                        ? "Icône 3D sablier"
+                                        : root.kind == "admin"
+                                            ? "Icône 3D bouclier administrateur"
+                                            : root.kind == "hazard"
+                                                ? "Icône 3D avertissement danger"
+                                                : "Mascotte 3D Malo";
+    }
+}
+
 export component MaloMascot inherits Rectangle {
     in property <string> state: "calm";
     in property <length> icon-size: 72px;
@@ -10,20 +68,28 @@ export component MaloMascot inherits Rectangle {
         width: 100%;
         height: 100%;
         image-fit: contain;
-        source: root.state == "question"
-            ? @image-url("../assets/malo-question.svg")
-            : root.state == "shield"
-                ? @image-url("../assets/malo-shield.svg")
-                : root.state == "alert"
-                    ? @image-url("../assets/malo-alert.svg")
-                    : @image-url("../assets/malo-calm.svg");
+        source: @image-url("../assets/3d/mascot-fox.png");
         accessible-role: image;
         accessible-label: root.state == "question"
-            ? "Mascotte Malo — demande de validation"
+            ? "Mascotte 3D Malo — demande de validation"
             : root.state == "shield"
-                ? "Mascotte Malo — bouclier actif"
+                ? "Mascotte 3D Malo — bouclier actif"
                 : root.state == "alert"
-                    ? "Mascotte Malo — alerte de sécurité"
-                    : "Mascotte Malo — veille sereine";
+                    ? "Mascotte 3D Malo — alerte de sécurité"
+                    : "Mascotte 3D Malo — veille sereine";
+    }
+
+    // Crisp 3D status emblem in bottom-right corner for shield / question / alert states
+    if root.state != "calm": Image {
+        width: root.icon-size * 0.44;
+        height: root.icon-size * 0.44;
+        x: root.width - self.width;
+        y: root.height - self.height;
+        image-fit: contain;
+        source: root.state == "question"
+            ? @image-url("../assets/3d/icon-timer.png")
+            : root.state == "shield"
+                ? @image-url("../assets/3d/icon-shield.png")
+                : @image-url("../assets/3d/icon-alert.png");
     }
 }

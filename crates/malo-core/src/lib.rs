@@ -13,6 +13,7 @@ pub mod policy;
 pub mod sanitize;
 pub mod ssh;
 pub mod time;
+pub mod vault;
 
 pub use config::{
     AccessKind, DirRule, Environment, FileRule, GuardConfig, MaloConfig, SshConfig, SshHost,
@@ -20,3 +21,4 @@ pub use config::{
 pub use error::{MaloError, Result};
 pub use levels::{LevelPreview, SecurityLevel, preview_transition};
 pub use policy::{GuardPolicy, PolicyDecision, TtlCache};
+pub use vault::{SecretKind, SecretMetadata, VaultFile};

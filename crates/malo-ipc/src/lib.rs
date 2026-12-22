@@ -17,8 +17,10 @@ use std::time::Duration;
 use malo_core::error::{MaloError, Result};
 use malo_core::ipc_proto::{
     ApprovalDecision, ApprovalRequest, ApprovalResponse, IPC_PROTOCOL_VERSION, IpcMessage,
-    MAX_IPC_FRAME_BYTES, decode_payload, encode_frame,
+    MAX_IPC_FRAME_BYTES, SecretPromptDecision, SecretPromptRequest, SecretPromptResponse,
+    decode_payload, encode_frame,
 };
+use zeroize::Zeroizing;
 
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 pub const CONTROL_TIMEOUT_SECS: u64 = 5;
@@ -28,7 +30,7 @@ pub const CONTROL_TIMEOUT_SECS: u64 = 5;
 /// # Errors
 /// Returns an error if encoding fails or writing to the stream fails.
 pub fn write_frame<W: Write>(writer: &mut W, msg: &IpcMessage) -> Result<()> {
-    let frame = encode_frame(msg)?;
+    let frame = Zeroizing::new(encode_frame(msg)?);
     writer
         .write_all(&frame)
         .map_err(|err| MaloError::io("écriture trame IPC", err))?;
@@ -39,6 +41,7 @@ pub fn write_frame<W: Write>(writer: &mut W, msg: &IpcMessage) -> Result<()> {
 }
 
 /// Reads and strictly validates a single length-prefixed JSON frame from any stream.
+/// Zeroizes the raw payload buffer on drop.
 ///
 /// # Errors
 /// Returns an error if length is `0` or `> MAX_IPC_FRAME_BYTES`, EOF occurs, or validation fails.
@@ -54,7 +57,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<IpcMessage> {
             "longueur de trame IPC refusée ({payload_len} octets, bornes 1..={MAX_IPC_FRAME_BYTES})"
         )));
     }
-    let mut payload = vec![0_u8; payload_len];
+    let mut payload = Zeroizing::new(vec![0_u8; payload_len]);
     reader
         .read_exact(&mut payload)
         .map_err(|err| MaloError::io("lecture corps trame IPC", err))?;
@@ -95,6 +98,54 @@ pub fn validate_anonymous_approval_reply(
     resp
 }
 
+/// Verifies a `SecretPromptResponse` received strictly on an anonymous inherited pipe.
+/// Fails closed to `SecretPromptDecision::Deny` with empty secret on any mismatch, corruption,
+/// trailing bytes, wrong message type, empty pasted secret, or disallowed `allow_save`/`allow_use_once` option.
+#[must_use]
+pub fn validate_anonymous_secret_prompt_reply(
+    request: &SecretPromptRequest,
+    raw_reply_bytes: &[u8],
+) -> SecretPromptResponse {
+    let deny = |reason: &str| SecretPromptResponse {
+        version: IPC_PROTOCOL_VERSION,
+        id: request.id.clone(),
+        nonce: request.nonce.clone(),
+        decision: SecretPromptDecision::Deny,
+        secret_value: String::new(),
+        human_reason: reason.to_owned(),
+    };
+
+    let mut cursor = std::io::Cursor::new(raw_reply_bytes);
+    let Ok(msg) = read_frame(&mut cursor) else {
+        return deny("réponse pop-up secret absente ou corrompue (fail-closed)");
+    };
+    if usize::try_from(cursor.position()).unwrap_or(usize::MAX) != raw_reply_bytes.len() {
+        return deny("octets résiduels détectés après la trame pop-up secret (fail-closed)");
+    }
+    let IpcMessage::SecretPromptResponse(resp) = msg else {
+        return deny("type de message pop-up secret invalide (fail-closed)");
+    };
+    if !resp.matches_request(request) {
+        return deny("nonce/id/version de réponse secret invalide (fail-closed)");
+    }
+    match resp.decision {
+        SecretPromptDecision::Deny => *resp,
+        SecretPromptDecision::UseOnce if !request.allow_use_once => {
+            deny("utilisation ponctuelle non autorisée pour cette demande (fail-closed)")
+        }
+        SecretPromptDecision::SaveAndUse if !request.allow_save => {
+            deny("enregistrement dans le coffre non autorisé pour cette demande (fail-closed)")
+        }
+        SecretPromptDecision::UseOnce | SecretPromptDecision::SaveAndUse => {
+            if malo_core::vault::validate_secret_value(&resp.secret_value).is_err() {
+                deny("valeur de secret vide ou invalide refusée (fail-closed)")
+            } else {
+                *resp
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 struct ConnPermit {
     active: Arc<AtomicUsize>,
@@ -126,7 +177,7 @@ fn read_frame_with_deadline(
             "longueur de trame IPC refusée ({payload_len} octets, bornes 1..={MAX_IPC_FRAME_BYTES})"
         )));
     }
-    let mut payload = vec![0_u8; payload_len];
+    let mut payload = Zeroizing::new(vec![0_u8; payload_len]);
     read_exact_deadline(stream, &mut payload, deadline)?;
     decode_payload(&payload)
 }
@@ -516,8 +567,19 @@ mod tests {
             human_reason: String::new(),
         });
         let forged_req = IpcMessage::ApprovalRequest(Box::new(sample_req()));
+        let forged_sec_req = IpcMessage::SecretPromptRequest(Box::new(sample_secret_req()));
+        let forged_sec_resp = IpcMessage::SecretPromptResponse(Box::new(SecretPromptResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: "s1".to_owned(),
+            nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+            decision: SecretPromptDecision::UseOnce,
+            secret_value: "sk_test_123".to_owned(),
+            human_reason: String::new(),
+        }));
         assert!(send_control_request(&sock, &forged_resp).is_err());
         assert!(send_control_request(&sock, &forged_req).is_err());
+        assert!(send_control_request(&sock, &forged_sec_req).is_err());
+        assert!(send_control_request(&sock, &forged_sec_resp).is_err());
 
         let sock_raw = sock.clone();
         let raw_bytes = encode_frame(&forged_resp)?;
@@ -534,6 +596,97 @@ mod tests {
         });
         let _ = attacker.join();
         assert!(srv_res.is_err());
+        Ok(())
+    }
+
+    fn sample_secret_req() -> SecretPromptRequest {
+        SecretPromptRequest {
+            version: IPC_PROTOCOL_VERSION,
+            id: "s1".to_owned(),
+            nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+            secret_name: "stripe-dev".to_owned(),
+            kind: malo_core::SecretKind::ApiKey,
+            env_var: "STRIPE_DEV".to_owned(),
+            allow_save: true,
+            allow_use_once: true,
+            command_preview: "curl https://api.example.invalid".to_owned(),
+            caller_pid: 100,
+            caller_ppid: 1,
+            caller_cmd_untrusted: "malo vault".to_owned(),
+            reason_unverified: "test".to_owned(),
+            timeout_seconds: 30,
+        }
+    }
+
+    #[test]
+    fn anonymous_secret_prompt_reply_validates_nonce_options_secret_and_trailing_bytes()
+    -> TestResult {
+        let req = sample_secret_req();
+        let ok_once = IpcMessage::SecretPromptResponse(Box::new(SecretPromptResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: "s1".to_owned(),
+            nonce: req.nonce.clone(),
+            decision: SecretPromptDecision::UseOnce,
+            secret_value: "sk_synth_secret_123".to_owned(),
+            human_reason: String::new(),
+        }));
+        let ok_frame = encode_frame(&ok_once)?;
+        let validated = validate_anonymous_secret_prompt_reply(&req, &ok_frame);
+        assert_eq!(validated.decision, SecretPromptDecision::UseOnce);
+        assert_eq!(validated.secret_value, "sk_synth_secret_123");
+
+        // Trailing bytes must fail closed.
+        let mut trailing = ok_frame.clone();
+        trailing.push(b' ');
+        let r_trail = validate_anonymous_secret_prompt_reply(&req, &trailing);
+        assert_eq!(r_trail.decision, SecretPromptDecision::Deny);
+        assert_eq!(r_trail.secret_value, "");
+
+        // Disallowed UseOnce must fail closed.
+        let mut no_once = req.clone();
+        no_once.allow_use_once = false;
+        assert_eq!(
+            validate_anonymous_secret_prompt_reply(&no_once, &ok_frame).decision,
+            SecretPromptDecision::Deny
+        );
+
+        // Disallowed SaveAndUse must fail closed.
+        let save_msg = IpcMessage::SecretPromptResponse(Box::new(SecretPromptResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: "s1".to_owned(),
+            nonce: req.nonce.clone(),
+            decision: SecretPromptDecision::SaveAndUse,
+            secret_value: "sk_synth_secret_123".to_owned(),
+            human_reason: String::new(),
+        }));
+        let save_frame = encode_frame(&save_msg)?;
+        let mut no_save = req.clone();
+        no_save.allow_save = false;
+        assert_eq!(
+            validate_anonymous_secret_prompt_reply(&no_save, &save_frame).decision,
+            SecretPromptDecision::Deny
+        );
+
+        // Wrong nonce or wrong message type must fail closed.
+        let wrong_nonce = IpcMessage::SecretPromptResponse(Box::new(SecretPromptResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: "s1".to_owned(),
+            nonce: "fedcba9876543210fedcba9876543210".to_owned(),
+            decision: SecretPromptDecision::SaveAndUse,
+            secret_value: "sk_synth_secret_123".to_owned(),
+            human_reason: String::new(),
+        }));
+        assert_eq!(
+            validate_anonymous_secret_prompt_reply(&req, &encode_frame(&wrong_nonce)?).decision,
+            SecretPromptDecision::Deny
+        );
+        let wrong_type = encode_frame(&IpcMessage::Ping {
+            version: IPC_PROTOCOL_VERSION,
+        })?;
+        assert_eq!(
+            validate_anonymous_secret_prompt_reply(&req, &wrong_type).decision,
+            SecretPromptDecision::Deny
+        );
         Ok(())
     }
 }

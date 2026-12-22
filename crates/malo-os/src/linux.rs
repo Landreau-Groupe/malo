@@ -809,6 +809,22 @@ fn validate_popup_spawn_params(
     Ok(Some((uid, gid)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupStdioMode {
+    Approval,
+    SecretPrompt,
+}
+
+impl PopupStdioMode {
+    #[must_use]
+    pub const fn cli_flag(self) -> &'static str {
+        match self {
+            Self::Approval => "--stdio-approval",
+            Self::SecretPrompt => "--stdio-secret-prompt",
+        }
+    }
+}
+
 /// Spawns `malo popup --stdio-approval` over anonymous OS pipes (`O_CLOEXEC`), dropping privileges
 /// completely (`uid`, `gid`, **and `groups(&[])`**) if running as root, passing ONLY explicit
 /// caller display environment (never copying root's `HOME`/`DBUS`/`PATH`), writing stdin and
@@ -822,16 +838,104 @@ pub fn spawn_popup_stdio<F>(
     caller_display_env: &[(&str, &str)],
     request_frame: &[u8],
     timeout_secs: u64,
-    mut on_pid_change: F,
+    on_pid_change: F,
 ) -> Result<Vec<u8>>
+where
+    F: FnMut(u32, bool),
+{
+    let mut reply = spawn_popup_mode_stdio(
+        malo_exe,
+        PopupStdioMode::Approval,
+        target_uid_gid,
+        caller_display_env,
+        request_frame,
+        timeout_secs,
+        on_pid_change,
+    )?;
+    Ok(std::mem::take(&mut *reply))
+}
+
+fn filter_validated_display_env(
+    caller_display_env: &[(&str, &str)],
+    target_uid_gid: Option<(u32, u32)>,
+) -> Result<Vec<(&'static str, String)>> {
+    let mut out = Vec::new();
+    let mut seen_display = false;
+    let mut seen_wayland = false;
+    let mut seen_runtime = false;
+    let mut seen_xauth = false;
+
+    for &(key, val) in caller_display_env {
+        match key {
+            "DISPLAY" if !seen_display && is_valid_x11_display(val) => {
+                seen_display = true;
+                out.push(("DISPLAY", val.to_owned()));
+            }
+            "WAYLAND_DISPLAY" if !seen_wayland && is_valid_wayland_display(val) => {
+                seen_wayland = true;
+                out.push(("WAYLAND_DISPLAY", val.to_owned()));
+            }
+            "XDG_RUNTIME_DIR" if !seen_runtime => {
+                let valid = if let Some((uid, _)) = target_uid_gid {
+                    val == format!("/run/user/{uid}")
+                } else {
+                    malo_core::paths::validate_xdg_abs_path(
+                        val,
+                        malo_core::paths::OsPathFlavor::Linux,
+                    )
+                    .is_ok()
+                        && crate::fs_safe::validate_secure_dir(Path::new(val)).is_ok()
+                };
+                if valid {
+                    seen_runtime = true;
+                    out.push(("XDG_RUNTIME_DIR", val.to_owned()));
+                }
+            }
+            "XAUTHORITY"
+                if !seen_xauth
+                    && target_uid_gid.is_none()
+                    && crate::fs_safe::validate_secure_regular_file(Path::new(val)).is_ok() =>
+            {
+                seen_xauth = true;
+                out.push(("XAUTHORITY", val.to_owned()));
+            }
+            _ => {}
+        }
+    }
+
+    if !seen_display && !seen_wayland {
+        return Err(MaloError::LevelUnavailable(
+            "aucune variable d'affichage locale valide (DISPLAY/WAYLAND_DISPLAY) — refus fail-closed"
+                .to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Spawns `malo popup --stdio-approval` or `malo popup --stdio-secret-prompt` over anonymous pipes,
+/// validating every display variable before forwarding and zeroizing buffers on drop.
+///
+/// # Errors
+/// Returns an error if privilege/display validation, spawn, timeout, or non-zero exit occurs.
+pub fn spawn_popup_mode_stdio<F>(
+    malo_exe: &Path,
+    mode: PopupStdioMode,
+    target_uid_gid: Option<(u32, u32)>,
+    caller_display_env: &[(&str, &str)],
+    request_frame: &[u8],
+    timeout_secs: u64,
+    mut on_pid_change: F,
+) -> Result<zeroize::Zeroizing<Vec<u8>>>
 where
     F: FnMut(u32, bool),
 {
     use std::io::Write;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
+    use zeroize::Zeroizing;
 
     let drop_ids = validate_popup_spawn_params(malo_exe, target_uid_gid)?;
+    let safe_display = filter_validated_display_env(caller_display_env, target_uid_gid)?;
     let max_reply_bytes =
         4_u64.saturating_add(u64::try_from(MAX_IPC_FRAME_BYTES).unwrap_or(65_536));
     if u64::try_from(request_frame.len()).unwrap_or(u64::MAX) > max_reply_bytes {
@@ -842,17 +946,15 @@ where
 
     let mut cmd = Command::new(malo_exe);
     cmd.arg("popup")
-        .arg("--stdio-approval")
+        .arg(mode.cli_flag())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
     cmd.env_clear();
     cmd.env("PATH", "/usr/bin:/bin");
-    for &(key, val) in caller_display_env {
-        if matches!(key, "DISPLAY" | "WAYLAND_DISPLAY" | "XDG_RUNTIME_DIR") {
-            cmd.env(key, val);
-        }
+    for (key, val) in &safe_display {
+        cmd.env(key, val);
     }
 
     if let Some((uid, gid)) = drop_ids {
@@ -870,14 +972,14 @@ where
     let child_pid = child.id();
     on_pid_change(child_pid, true);
 
-    let frame_owned = request_frame.to_vec();
+    let frame_owned = Zeroizing::new(request_frame.to_vec());
     let writer_handle = child.stdin.take().map(|mut stdin| {
         std::thread::spawn(move || stdin.write_all(&frame_owned).and_then(|()| stdin.flush()))
     });
 
     let reader_handle = child.stdout.take().map(|stdout| {
         std::thread::spawn(move || {
-            let mut reply = Vec::new();
+            let mut reply = Zeroizing::new(Vec::with_capacity(512));
             let _ = stdout.take(max_reply_bytes).read_to_end(&mut reply);
             reply
         })
@@ -923,7 +1025,7 @@ where
         Some(rh) => rh
             .join()
             .map_err(|_| MaloError::Policy("thread lecture popup paniqué".to_owned()))?,
-        None => Vec::new(),
+        None => Zeroizing::new(Vec::new()),
     };
 
     let status = wait_res?;

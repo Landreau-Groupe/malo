@@ -363,10 +363,15 @@ fn request_human_approval(
 
         let exe = std::env::current_exe()
             .map_err(|err| MaloError::io("localisation binaire malo", err))?;
-        let display_vars: Vec<(String, String)> = ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
-            .into_iter()
-            .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
-            .collect();
+        let display_vars: Vec<(String, String)> = [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "XAUTHORITY",
+        ]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
+        .collect();
         let display_refs: Vec<(&str, &str)> = display_vars
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))

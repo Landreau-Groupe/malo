@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { MaloIcon3D } from "mascot.slint";
 
 export component Card inherits Rectangle {
     background: Theme.surface;
@@ -43,9 +44,9 @@ export component PrimaryButton inherits Rectangle {
     background: !root.enabled
         ? Theme.surface-alt
         : ta.pressed
-            ? #9A3412
+            ? #7C2D12
             : (ta.has-hover || fs.has-focus)
-                ? #EA580C
+                ? #9A3412
                 : Theme.accent-bg;
     border-width: fs.has-focus ? 2px : 0px;
     border-color: Theme.text;
@@ -198,6 +199,7 @@ export component DangerButton inherits Rectangle {
 
 export component NavItem inherits Rectangle {
     in property <string> label;
+    in property <string> icon-kind: "";
     in property <bool> active: false;
     callback clicked();
 
@@ -231,9 +233,17 @@ export component NavItem inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 12px;
+        padding-left: 10px;
         padding-right: 12px;
+        spacing: 8px;
         alignment: start;
+        if root.icon-kind != "": VerticalLayout {
+            alignment: center;
+            MaloIcon3D {
+                kind: root.icon-kind;
+                icon-size: 22px;
+            }
+        }
         Text {
             text: root.label;
             color: root.active ? Theme.accent : Theme.text;

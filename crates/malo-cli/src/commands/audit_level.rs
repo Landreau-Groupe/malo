@@ -108,22 +108,36 @@ pub fn run_audit(ctx: &AppContext, args: &AuditArgs) -> Result<i32> {
 }
 
 fn reject_protected_state_overwrite(ctx: &AppContext, target: &Path) -> Result<()> {
+    use malo_core::paths::{canonicalize_best_effort, normalize_for_glob, path_to_strict_utf8};
+
     let flavor = ctx.flavor;
-    let norm_target = malo_core::paths::canonicalize_best_effort(target, flavor)?;
-    let lock_path = ctx.paths.state_dir.join(".audit.lock");
+    let norm_target = canonicalize_best_effort(target, flavor)?;
+    let target_cmp = normalize_for_glob(&path_to_strict_utf8(&norm_target, flavor)?, flavor)?;
+    let audit_lock = ctx.paths.state_dir.join(".audit.lock");
+    let vault_lock = ctx.paths.vault_file.parent().map_or_else(
+        || ctx.paths.config_dir.join(".vault.lock"),
+        |p| p.join(".vault.lock"),
+    );
     let mut protected = vec![
         ctx.paths.config_file.clone(),
         ctx.paths.audit_file.clone(),
         ctx.paths.audit_state_file.clone(),
         ctx.paths.audit_anchor_file.clone(),
-        lock_path,
+        ctx.paths.vault_file.clone(),
+        ctx.paths.vault_key_file.clone(),
+        audit_lock,
+        vault_lock,
     ];
+    if !ctx.paths.socket_file.as_os_str().is_empty() {
+        protected.push(ctx.paths.socket_file.clone());
+    }
     for (_, arch_path) in list_archived_audit_segments(&ctx.paths.state_dir) {
         protected.push(arch_path);
     }
     for p in protected {
-        let norm_p = malo_core::paths::canonicalize_best_effort(&p, flavor)?;
-        if norm_target == norm_p {
+        let norm_p = canonicalize_best_effort(&p, flavor)?;
+        let p_cmp = normalize_for_glob(&path_to_strict_utf8(&norm_p, flavor)?, flavor)?;
+        if target_cmp == p_cmp {
             return Err(MaloError::Policy(format!(
                 "refus d'écraser le fichier d'état malo : {}",
                 safe_disp(target)

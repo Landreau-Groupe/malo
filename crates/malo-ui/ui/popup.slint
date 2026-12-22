@@ -1,10 +1,11 @@
 import { LineEdit, ScrollView, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { MaloMascot } from "mascot.slint";
-import { Badge, Card, DangerButton, SecondaryButton } from "components.slint";
+import { MaloIcon3D, MaloMascot } from "mascot.slint";
+import { Badge, Card, DangerButton, PrimaryButton, SecondaryButton } from "components.slint";
 
 export component ApprovalPopupWindow inherits Window {
     in property <string> title-text: "Demande d'approbation";
+    in property <string> kind-icon: "timer";
     in property <string> target-text: "";
     in property <string> action-text: "";
     in property <string> risk-label: "DANGEREUX";
@@ -24,29 +25,22 @@ export component ApprovalPopupWindow inherits Window {
     callback decide-allow-ttl();
 
     title: "Malo — Approbation requise";
-    preferred-width: 540px;
-    preferred-height: 480px;
-    min-width: 500px;
-    min-height: 440px;
+    preferred-width: 560px;
+    preferred-height: 490px;
+    min-width: 510px;
+    min-height: 450px;
     always-on-top: true;
     background: Theme.bg;
-    forward-focus: deny-focus;
+    forward-focus: deny-btn;
 
     init => {
         Theme.dark-mode = Palette.color-scheme == ColorScheme.dark;
-        deny-focus.focus();
+        deny-btn.focus();
     }
 
-    deny-focus := FocusScope {
+    FocusScope {
         capture-key-pressed(event) => {
             if (event.text == Key.Escape) {
-                root.decide-deny(root.refusal-reason);
-                return accept;
-            }
-            return reject;
-        }
-        key-pressed(event) => {
-            if (event.text == Key.Return) {
                 root.decide-deny(root.refusal-reason);
                 return accept;
             }
@@ -57,12 +51,12 @@ export component ApprovalPopupWindow inherits Window {
             padding: 18px;
             spacing: 12px;
 
-            // Header with mascot in question state + risk badge
+            // Header with contextual 3D icon + risk emblem
             HorizontalLayout {
                 spacing: 12px;
                 alignment: start;
-                MaloMascot {
-                    state: "question";
+                MaloIcon3D {
+                    kind: root.kind-icon;
                     icon-size: 56px;
                 }
                 VerticalLayout {
@@ -88,6 +82,10 @@ export component ApprovalPopupWindow inherits Window {
                         color: Theme.text-muted;
                         font-size: 12px;
                     }
+                }
+                if root.risk-label == "DANGEREUX": MaloIcon3D {
+                    kind: "hazard";
+                    icon-size: 40px;
                 }
             }
 
@@ -151,7 +149,6 @@ export component ApprovalPopupWindow inherits Window {
                         }
                     }
 
-                    // Quarantined caller declaration (secondary box)
                     Card {
                         background: Theme.warning-soft;
                         border-color: Theme.warning;
@@ -175,7 +172,6 @@ export component ApprovalPopupWindow inherits Window {
                 }
             }
 
-            // Optional human refusal reason (Enter submits Deny immediately)
             VerticalLayout {
                 spacing: 4px;
                 Text {
@@ -192,7 +188,6 @@ export component ApprovalPopupWindow inherits Window {
                 }
             }
 
-            // Actions — fixed widths avoid layout shift when anti-reflex delay ends
             HorizontalLayout {
                 spacing: 8px;
                 alignment: end;
@@ -207,7 +202,250 @@ export component ApprovalPopupWindow inherits Window {
                     enabled: root.allow-enabled;
                     clicked => { root.decide-allow-once(); }
                 }
-                DangerButton {
+                deny-btn := DangerButton {
+                    text: "Refuser (défaut)";
+                    emphasized: true;
+                    clicked => { root.decide-deny(root.refusal-reason); }
+                }
+            }
+        }
+    }
+}
+
+export component SecretPromptWindow inherits Window {
+    in property <string> secret-name: "";
+    in property <string> kind-label: "Clé API";
+    in property <string> env-var: "";
+    in property <string> command-preview: "";
+    in property <string> caller-meta: "";
+    in property <string> caller-cmd: "";
+    in property <string> reason-unverified: "";
+    in property <bool> allow-save: true;
+    in property <bool> allow-use-once: true;
+    in property <float> remaining-ratio: 1.0;
+    in property <int> remaining-seconds: 60;
+    in property <bool> allow-enabled: false;
+    in-out property <string> secret-input: "";
+    in-out property <string> refusal-reason: "";
+    in-out property <string> error-text: "";
+
+    callback decide-deny(string);
+    callback decide-use-once(string);
+    callback decide-save-and-use(string);
+
+    title: "Malo — Saisie sécurisée d'un secret";
+    preferred-width: 580px;
+    preferred-height: 550px;
+    min-width: 520px;
+    min-height: 500px;
+    always-on-top: true;
+    background: Theme.bg;
+    forward-focus: secret-deny-btn;
+
+    init => {
+        Theme.dark-mode = Palette.color-scheme == ColorScheme.dark;
+        secret-deny-btn.focus();
+    }
+
+    FocusScope {
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.decide-deny(root.refusal-reason);
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                MaloIcon3D {
+                    kind: "key";
+                    icon-size: 56px;
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Identifiant demandé (absent du coffre)";
+                            color: Theme.text;
+                            font-size: 16px;
+                            font-weight: 700;
+                        }
+                        Badge {
+                            text: root.kind-label;
+                            fg: Theme.teal;
+                            bg: Theme.teal-soft;
+                        }
+                    }
+                    Text {
+                        text: root.caller-meta;
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                    }
+                }
+                MaloMascot {
+                    state: "question";
+                    icon-size: 46px;
+                }
+            }
+
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.surface-alt;
+                clip: true;
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    height: 100%;
+                    width: parent.width * Math.clamp(root.remaining-ratio, 0.0, 1.0);
+                    border-radius: 3px;
+                    background: root.remaining-seconds <= 10 ? Theme.danger-bg : Theme.teal;
+                }
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 10px;
+
+                    Card {
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "Secret : " + root.secret-name;
+                                    color: Theme.text;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    horizontal-stretch: 1;
+                                }
+                                Badge {
+                                    text: "$" + root.env-var;
+                                    fg: Theme.accent;
+                                    bg: Theme.accent-soft;
+                                }
+                            }
+                            Text {
+                                text: "La valeur collée ci-dessous ne sera JAMAIS lisible par l'IA ni inscrite dans les journaux.";
+                                color: Theme.success;
+                                font-size: 11px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                            if root.command-preview != "": Rectangle {
+                                background: Theme.surface-alt;
+                                border-radius: 8px;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 2px;
+                                    Text {
+                                        text: "Commande destinataire (injection aveugle) :";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: root.command-preview;
+                                        color: Theme.text;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            if root.caller-cmd != "": Text {
+                                text: "Appelant (non fiable) : " + root.caller-cmd;
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Card {
+                        background: Theme.warning-soft;
+                        border-color: Theme.warning;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 4px;
+                            Text {
+                                text: "Déclaration de l'appelant — non vérifiée";
+                                color: Theme.warning;
+                                font-size: 11px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: root.reason-unverified == "" ? "(Aucun motif fourni)" : root.reason-unverified;
+                                color: Theme.text;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Masked paste input for human secret entry
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Collez la valeur du secret (masquée · Ctrl+V) :";
+                    color: Theme.text;
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+                LineEdit {
+                    text <=> root.secret-input;
+                    input-type: password;
+                    placeholder-text: "Mot de passe, clé API ou token à injecter…";
+                    edited => { root.error-text = ""; }
+                }
+                if root.error-text != "": Text {
+                    text: root.error-text;
+                    color: Theme.danger;
+                    font-size: 11px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.allow-enabled
+                        ? "Motif de refus (optionnel) · refus automatique dans " + root.remaining-seconds + " s"
+                        : "Vérification anti-réflexe en cours… · refus automatique dans " + root.remaining-seconds + " s";
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                }
+                LineEdit {
+                    text <=> root.refusal-reason;
+                    placeholder-text: "Ex. : clé non autorisée pour cet outil";
+                    accepted => { root.decide-deny(root.refusal-reason); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                if root.allow-use-once: SecondaryButton {
+                    text: "Utiliser une fois";
+                    enabled: root.allow-enabled && root.secret-input != "";
+                    clicked => { root.decide-use-once(root.secret-input); }
+                }
+                if root.allow-save: PrimaryButton {
+                    text: root.allow-use-once ? "Enregistrer & utiliser" : "Enregistrer dans le coffre";
+                    enabled: root.allow-enabled && root.secret-input != "";
+                    clicked => { root.decide-save-and-use(root.secret-input); }
+                }
+                secret-deny-btn := DangerButton {
                     text: "Refuser (défaut)";
                     emphasized: true;
                     clicked => { root.decide-deny(root.refusal-reason); }

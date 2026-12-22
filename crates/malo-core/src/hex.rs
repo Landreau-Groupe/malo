@@ -16,6 +16,32 @@ pub fn encode_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Decodes an even-length ASCII hex string into bytes (returns `None` on invalid length/digit).
+#[must_use]
+pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut iter = bytes.iter().copied();
+    while let (Some(hi), Some(lo)) = (iter.next(), iter.next()) {
+        let h = hex_nibble(hi)?;
+        let l = hex_nibble(lo)?;
+        out.push((h << 4) | l);
+    }
+    Some(out)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -89,5 +115,14 @@ mod tests {
         assert!(is_valid_nonce_hex("0123456789abcdef0123456789abcdef"));
         assert!(!is_valid_nonce_hex(""));
         assert!(!is_valid_nonce_hex("abcd"));
+    }
+
+    #[test]
+    fn decode_hex_handles_valid_and_invalid_inputs() {
+        assert_eq!(decode_hex(""), Some(Vec::new()));
+        assert_eq!(decode_hex("00ff0aA5"), Some(vec![0x00, 0xff, 0x0a, 0xa5]));
+        assert_eq!(decode_hex("abc"), None);
+        assert_eq!(decode_hex("zz"), None);
+        assert_eq!(decode_hex("0g"), None);
     }
 }

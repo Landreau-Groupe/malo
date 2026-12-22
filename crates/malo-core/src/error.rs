@@ -41,6 +41,9 @@ pub enum MaloError {
 
     #[error("niveau de sécurité non disponible : {0}")]
     LevelUnavailable(String),
+
+    #[error("coffre à secrets : {0}")]
+    Vault(String),
 }
 
 impl MaloError {

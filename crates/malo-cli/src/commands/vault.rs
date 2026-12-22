@@ -1,0 +1,1289 @@
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use malo_core::audit::{AuditCategory, AuditDecision, AuditRisk};
+use malo_core::error::{MaloError, Result};
+use malo_core::hex::sha256_hex;
+use malo_core::ipc_proto::{
+    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalResponse, IPC_PROTOCOL_VERSION,
+    SecretPromptDecision, SecretPromptRequest, SecretPromptResponse,
+};
+use malo_core::sanitize::strip_unsafe_display_chars;
+use malo_core::vault::{
+    MAX_EXEC_SECRETS, MAX_EXEC_TOTAL_CMD_BYTES, SecretKind, classify_vault_exec_risk_with_resolved,
+    default_env_var_for_name, format_command_preview, scrub_secrets_from_bytes,
+    unkeyed_secret_fingerprint, validate_env_var_name, validate_secret_name,
+    validate_vault_exec_with_resolved_binary,
+};
+use malo_os::vault_fs::{
+    load_or_create_vault_key, load_vault_strict, mutate_vault_locked, read_secret_from_stdin,
+};
+use zeroize::Zeroizing;
+
+use crate::cli::{MockDecision, SecretKindArg, VaultArgs, VaultExecArgs, VaultSubcommand};
+use crate::context::{AppContext, EXIT_ALERT, EXIT_HUMAN_DENIED, EXIT_OK, safe_err};
+
+/// Maximum bytes captured per child stream (`stdout` / `stderr`) for secret scrubbing (16 MiB).
+const MAX_CHILD_STREAM_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(unix)]
+const SAFE_SYSTEM_DIRS_UNIX: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
+#[cfg(unix)]
+const SAFE_SYSTEM_PATH_UNIX: &str = "/usr/local/bin:/usr/bin:/bin";
+/// Safe non-security-sensitive passthrough vars (`HOME` is NEVER copied from caller env;
+/// it is resolved authoritatively via `malo_os::authoritative_user_home()`).
+#[cfg(unix)]
+const SAFE_PASSTHROUGH_ENV: &[&str] = &[
+    "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+];
+#[cfg(not(unix))]
+const SAFE_WINDOWS_ROOT: &str = r"C:\Windows";
+#[cfg(not(unix))]
+const SAFE_PASSTHROUGH_ENV: &[&str] = &["TEMP", "TMP"];
+
+const fn to_secret_kind(arg: SecretKindArg) -> SecretKind {
+    match arg {
+        SecretKindArg::ApiKey => SecretKind::ApiKey,
+        SecretKindArg::Token => SecretKind::Token,
+        SecretKindArg::Password => SecretKind::Password,
+        SecretKindArg::Generic => SecretKind::Generic,
+    }
+}
+
+#[allow(
+    clippy::print_stderr,
+    reason = "signalement d'erreur d'audit non silencieux"
+)]
+fn append_audit_warn(
+    ctx: &AppContext,
+    action: &str,
+    decision: AuditDecision,
+    target: &str,
+    actor: &str,
+    risk: AuditRisk,
+    detail: &str,
+) {
+    if let Err(err) = ctx.append_audit(
+        AuditCategory::Vault,
+        action,
+        decision,
+        target,
+        actor,
+        risk,
+        detail,
+    ) {
+        eprintln!(
+            "[malo] ALERTE : échec d'écriture dans le journal d'audit ({action}) : {}",
+            safe_err(&err)
+        );
+    }
+}
+
+pub fn run_vault(ctx: &AppContext, args: &VaultArgs) -> Result<i32> {
+    match &args.subcommand {
+        VaultSubcommand::Set {
+            name,
+            kind,
+            env_var,
+            description,
+            from_stdin,
+        } => run_set(
+            ctx,
+            name,
+            to_secret_kind(*kind),
+            env_var.as_deref(),
+            description,
+            *from_stdin,
+        ),
+        VaultSubcommand::List => run_list(ctx),
+        VaultSubcommand::Remove { name } => run_remove(ctx, name),
+        VaultSubcommand::Request {
+            name,
+            kind,
+            env_var,
+            reason,
+            mock_decision,
+        } => run_request(
+            ctx,
+            name,
+            to_secret_kind(*kind),
+            env_var.as_deref(),
+            reason,
+            *mock_decision,
+        ),
+        VaultSubcommand::Exec(exec_args) => run_exec(ctx, exec_args),
+    }
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "saisie interactive masquée et confirmation sans valeur en clair"
+)]
+fn run_set(
+    ctx: &AppContext,
+    name: &str,
+    kind: SecretKind,
+    env_var: Option<&str>,
+    description: &str,
+    from_stdin: bool,
+) -> Result<i32> {
+    validate_secret_name(name)?;
+    if let Some(ev) = env_var {
+        validate_env_var_name(ev)?;
+    }
+
+    if !from_stdin {
+        eprint!(
+            "Saisissez la valeur pour '{}' (entrée masquée) : ",
+            strip_unsafe_display_chars(name)
+        );
+        let _ = std::io::stderr().flush();
+    }
+    let secret_value = read_secret_from_stdin(from_stdin)?;
+    if !from_stdin {
+        eprintln!();
+    }
+
+    let key = load_or_create_vault_key(&ctx.paths.vault_key_file)?;
+    let nonce = malo_os::generate_random_bytes::<12>()?;
+    let meta = mutate_vault_locked(&ctx.paths.vault_file, |vault| {
+        let meta = vault.upsert_secret(
+            &key,
+            &nonce,
+            name,
+            kind,
+            env_var,
+            description,
+            &secret_value,
+        )?;
+        Ok((meta, true))
+    })?;
+
+    ctx.append_audit(
+        AuditCategory::Vault,
+        "vault_set",
+        AuditDecision::Info,
+        &meta.name,
+        "cli",
+        AuditRisk::Medium,
+        &format!(
+            "secret enregistré ({}, ${}, {})",
+            meta.kind.as_str(),
+            meta.env_var_default,
+            strip_unsafe_display_chars(&meta.fingerprint)
+        ),
+    )?;
+
+    println!(
+        "Secret '{}' enregistré chiffré (ChaCha20-Poly1305) · variable : ${} · empreinte : {}",
+        strip_unsafe_display_chars(&meta.name),
+        strip_unsafe_display_chars(&meta.env_var_default),
+        strip_unsafe_display_chars(&meta.fingerprint)
+    );
+    Ok(EXIT_OK)
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "affichage métadonnées coffre (jamais de valeur en clair)"
+)]
+fn run_list(ctx: &AppContext) -> Result<i32> {
+    let vault = load_vault_strict(&ctx.paths.vault_file)?;
+    if vault.entries.is_empty() {
+        println!(
+            "Coffre à secrets vide. Ajoutez un identifiant avec `malo vault set <nom>` ou dans `malo gui`."
+        );
+        return Ok(EXIT_OK);
+    }
+    println!(
+        "Coffre à secrets ({} identifiant(s) chiffré(s) — valeurs jamais exposées) :",
+        vault.entries.len()
+    );
+    for meta in vault.list_metadata() {
+        let desc = if meta.description.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", strip_unsafe_display_chars(&meta.description))
+        };
+        println!(
+            "  - {} [{}] · ${} · {} · {} utilisation(s){desc}",
+            strip_unsafe_display_chars(&meta.name),
+            meta.kind.label_fr(),
+            strip_unsafe_display_chars(&meta.env_var_default),
+            strip_unsafe_display_chars(&meta.fingerprint),
+            meta.use_count
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+#[allow(clippy::print_stdout, reason = "sortie CLI de `malo vault remove`")]
+fn run_remove(ctx: &AppContext, name: &str) -> Result<i32> {
+    validate_secret_name(name)?;
+    let removed = mutate_vault_locked(&ctx.paths.vault_file, |vault| {
+        let ok = vault.remove(name);
+        Ok((ok, ok))
+    })?;
+    if !removed {
+        return Err(MaloError::Vault(format!(
+            "secret introuvable dans le coffre : '{}'",
+            strip_unsafe_display_chars(name)
+        )));
+    }
+    ctx.append_audit(
+        AuditCategory::Vault,
+        "vault_remove",
+        AuditDecision::Info,
+        name,
+        "cli",
+        AuditRisk::Medium,
+        "secret retiré du coffre",
+    )?;
+    println!(
+        "Secret '{}' retiré du coffre.",
+        strip_unsafe_display_chars(name)
+    );
+    Ok(EXIT_OK)
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI de `malo vault request`"
+)]
+fn run_request(
+    ctx: &AppContext,
+    name: &str,
+    kind: SecretKind,
+    env_var: Option<&str>,
+    reason: &str,
+    mock_decision: Option<MockDecision>,
+) -> Result<i32> {
+    validate_secret_name(name)?;
+    let resolved_env = match env_var {
+        Some(ev) => {
+            validate_env_var_name(ev)?;
+            ev.to_owned()
+        }
+        None => default_env_var_for_name(name)?,
+    };
+
+    let vault = load_vault_strict(&ctx.paths.vault_file)?;
+    if let Some(existing) = vault.find(name) {
+        println!(
+            "Secret '{}' déjà présent dans le coffre (${}, {}).",
+            strip_unsafe_display_chars(&existing.name),
+            strip_unsafe_display_chars(&existing.env_var_default),
+            strip_unsafe_display_chars(&existing.fingerprint)
+        );
+        return Ok(EXIT_OK);
+    }
+
+    if let Some(mock) = mock_decision {
+        return match mock {
+            MockDecision::Deny => {
+                append_audit_warn(
+                    ctx,
+                    "vault_request_mock",
+                    AuditDecision::Deny,
+                    name,
+                    "mock",
+                    AuditRisk::Medium,
+                    "demande de secret refusée (--mock-decision deny)",
+                );
+                eprintln!("Refus humain simulé (--mock-decision deny) : secret non fourni.");
+                Ok(EXIT_HUMAN_DENIED)
+            }
+            MockDecision::Allow => {
+                println!(
+                    "Simulation (--mock-decision allow) : la fenêtre de saisie s'ouvrirait pour '{}' (${}).",
+                    strip_unsafe_display_chars(name),
+                    resolved_env
+                );
+                Ok(EXIT_OK)
+            }
+        };
+    }
+
+    let resp = prompt_missing_secret(ctx, name, kind, &resolved_env, "", reason, true, false)?;
+    if resp.decision != SecretPromptDecision::SaveAndUse {
+        let why = if resp.human_reason.is_empty() {
+            "refusé par l'opérateur".to_owned()
+        } else {
+            strip_unsafe_display_chars(&resp.human_reason)
+        };
+        append_audit_warn(
+            ctx,
+            "vault_request",
+            AuditDecision::Deny,
+            name,
+            "human",
+            AuditRisk::Medium,
+            &why,
+        );
+        eprintln!("Refus humain : {why}");
+        return Ok(EXIT_HUMAN_DENIED);
+    }
+
+    let key = load_or_create_vault_key(&ctx.paths.vault_key_file)?;
+    let nonce = malo_os::generate_random_bytes::<12>()?;
+    let meta = mutate_vault_locked(&ctx.paths.vault_file, |v| {
+        let m = v.upsert_secret(
+            &key,
+            &nonce,
+            name,
+            kind,
+            Some(&resolved_env),
+            reason,
+            &resp.secret_value,
+        )?;
+        Ok((m, true))
+    })?;
+    ctx.append_audit(
+        AuditCategory::Vault,
+        "vault_request",
+        AuditDecision::Allow,
+        &meta.name,
+        "human",
+        AuditRisk::Medium,
+        &format!(
+            "secret saisi et enregistré ({})",
+            strip_unsafe_display_chars(&meta.fingerprint)
+        ),
+    )?;
+    println!(
+        "Secret '{}' enregistré dans le coffre (${}, {}).",
+        strip_unsafe_display_chars(&meta.name),
+        strip_unsafe_display_chars(&meta.env_var_default),
+        strip_unsafe_display_chars(&meta.fingerprint)
+    );
+    Ok(EXIT_OK)
+}
+
+struct SecretSpec {
+    name: String,
+    env_override: Option<String>,
+}
+
+struct PlannedSecret {
+    name: String,
+    env_var: String,
+    stored_fingerprint: Option<String>,
+}
+
+struct ResolvedInjection {
+    name: String,
+    env_var: String,
+    value: Zeroizing<String>,
+    from_vault: bool,
+}
+
+struct PromptedOutcome {
+    name: String,
+    env_var: String,
+    value: Zeroizing<String>,
+    save: bool,
+}
+
+fn parse_secret_specs(raw: &[String]) -> Result<Vec<SecretSpec>> {
+    if raw.is_empty() || raw.len() > MAX_EXEC_SECRETS {
+        return Err(MaloError::Vault(format!(
+            "nombre de secrets attendu 1..={MAX_EXEC_SECRETS}"
+        )));
+    }
+    let mut specs = Vec::with_capacity(raw.len());
+    let mut seen_names = BTreeSet::new();
+    for item in raw {
+        let (name, env_override) = if let Some((n, v)) = item.split_once('=') {
+            validate_secret_name(n)?;
+            validate_env_var_name(v)?;
+            (n.to_owned(), Some(v.to_owned()))
+        } else {
+            validate_secret_name(item)?;
+            (item.clone(), None)
+        };
+        if !seen_names.insert(name.clone()) {
+            return Err(MaloError::Vault(format!(
+                "secret spécifié plusieurs fois : '{}'",
+                strip_unsafe_display_chars(&name)
+            )));
+        }
+        specs.push(SecretSpec { name, env_override });
+    }
+    Ok(specs)
+}
+
+/// Resolves `bin` strictly without consulting the caller's untrusted `PATH` (uses fixed system
+/// directories for bare names, canonicalizes symlinks, rejects world-writable binaries and non-UTF-8
+/// canonical paths in fail-closed mode).
+fn resolve_canonical_executable(
+    bin: &str,
+    flavor: malo_core::paths::OsPathFlavor,
+) -> Result<Option<(PathBuf, String)>> {
+    let candidate = if bin.contains('/') || bin.contains('\\') {
+        let p = PathBuf::from(bin);
+        if p.exists() { Some(p) } else { None }
+    } else {
+        find_in_safe_system_dirs(bin)
+    };
+    let Some(path) = candidate else {
+        return Ok(None);
+    };
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|err| MaloError::io("canonisation exécutable", err))?;
+    let canonical_utf8 = malo_core::paths::path_to_strict_utf8(&canonical, flavor)?;
+    if !malo_core::sanitize::is_strict_printable_ascii(&canonical_utf8) {
+        return Err(MaloError::Vault(
+            "chemin canonique de l'exécutable non ASCII imprimable refusé (fail-closed)".to_owned(),
+        ));
+    }
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|err| MaloError::io("stat exécutable canonique", err))?;
+    if !meta.is_file() {
+        return Err(MaloError::Vault(
+            "la cible exécutable n'est pas un fichier régulier".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o002 != 0 {
+            return Err(MaloError::Vault(
+                "exécutable inscriptible par tous (world-writable) refusé".to_owned(),
+            ));
+        }
+        if meta.mode() & 0o111 == 0 {
+            return Err(MaloError::Vault(
+                "fichier cible non exécutable refusé".to_owned(),
+            ));
+        }
+    }
+    Ok(Some((canonical, canonical_utf8)))
+}
+
+#[cfg(unix)]
+fn find_in_safe_system_dirs(bin: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    for dir in SAFE_SYSTEM_DIRS_UNIX {
+        let p = Path::new(dir).join(bin);
+        if let Ok(meta) = std::fs::metadata(&p)
+            && meta.is_file()
+            && meta.mode() & 0o111 != 0
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn find_in_safe_system_dirs(bin: &str) -> Option<PathBuf> {
+    // Fixed verified Windows system directory (never trusts caller-supplied `%SystemRoot%`).
+    let sys32 = Path::new(SAFE_WINDOWS_ROOT).join("System32");
+    for candidate in [sys32.join(bin), sys32.join(format!("{bin}.exe"))] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Validates metadata, resolves target env vars and detects collisions WITHOUT loading `vault.key`
+/// or decrypting any secret.
+fn plan_secrets(vault: &malo_core::VaultFile, specs: &[SecretSpec]) -> Result<Vec<PlannedSecret>> {
+    let mut plans = Vec::with_capacity(specs.len());
+    let mut seen_env = BTreeSet::new();
+    for spec in specs {
+        let (env_var, stored_fingerprint) = if let Some(entry) = vault.find(&spec.name) {
+            let ev = spec
+                .env_override
+                .clone()
+                .unwrap_or_else(|| entry.env_var_default.clone());
+            (ev, Some(entry.fingerprint.clone()))
+        } else {
+            let ev = match &spec.env_override {
+                Some(v) => v.clone(),
+                None => default_env_var_for_name(&spec.name)?,
+            };
+            (ev, None)
+        };
+        validate_env_var_name(&env_var)?;
+        if !seen_env.insert(env_var.clone()) {
+            return Err(MaloError::Vault(format!(
+                "collision de variable d'environnement : '{env_var}'"
+            )));
+        }
+        plans.push(PlannedSecret {
+            name: spec.name.clone(),
+            env_var,
+            stored_fingerprint,
+        });
+    }
+    Ok(plans)
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI déterministe de `malo vault exec`"
+)]
+fn run_exec(ctx: &AppContext, args: &VaultExecArgs) -> Result<i32> {
+    let specs = parse_secret_specs(&args.secrets)?;
+    let first_bin = args
+        .command
+        .first()
+        .ok_or_else(|| MaloError::Vault("commande vide".to_owned()))?;
+    let canonical_exe = resolve_canonical_executable(first_bin, ctx.flavor)?;
+    let resolved_str = canonical_exe.as_ref().map(|(_, s)| s.as_str());
+
+    if let Err(err) = validate_vault_exec_with_resolved_binary(&args.command, resolved_str) {
+        append_audit_warn(
+            ctx,
+            "vault_exec_blocked",
+            AuditDecision::Deny,
+            first_bin,
+            "cli",
+            AuditRisk::High,
+            &safe_err(&err),
+        );
+        eprintln!("malo vault exec BLOQUÉ : {}", safe_err(&err));
+        return Ok(EXIT_ALERT);
+    }
+
+    let risk = classify_vault_exec_risk_with_resolved(&args.command, resolved_str);
+    let vault = load_vault_strict(&ctx.paths.vault_file)?;
+    let plans = plan_secrets(&vault, &specs)?;
+    let cmd_preview = build_canonical_preview(resolved_str, &args.command);
+    if cmd_preview.len() > MAX_EXEC_TOTAL_CMD_BYTES {
+        return Err(MaloError::Vault(format!(
+            "commande canonique trop longue ({} octets, max {MAX_EXEC_TOTAL_CMD_BYTES} — aucune troncature tolérée)",
+            cmd_preview.len()
+        )));
+    }
+
+    if args.dry_run {
+        print_exec_dry_run(&plans, risk, &cmd_preview);
+        return Ok(EXIT_OK);
+    }
+    if let Some(mock) = args.mock_decision {
+        return Ok(handle_exec_mock(ctx, &plans, risk, &cmd_preview, mock));
+    }
+
+    let Some((exe_path, _)) = canonical_exe else {
+        return Err(MaloError::Vault(format!(
+            "exécutable '{}' introuvable dans les chemins système sûrs",
+            strip_unsafe_display_chars(first_bin)
+        )));
+    };
+    if args.no_prompt && plans.iter().any(|p| p.stored_fingerprint.is_none()) {
+        let missing = plans
+            .iter()
+            .find(|p| p.stored_fingerprint.is_none())
+            .map_or("inconnu", |p| p.name.as_str());
+        return Err(MaloError::Vault(format!(
+            "secret absent du coffre : '{}' (utilisez `malo vault set` ou retirez --no-prompt)",
+            strip_unsafe_display_chars(missing)
+        )));
+    }
+
+    // Phase 2: Human approvals FIRST — zero stored secrets decrypted before consent!
+    let Some(prompted) = prompt_all_missing_secrets(ctx, &plans, &cmd_preview, &args.reason)?
+    else {
+        return Ok(EXIT_HUMAN_DENIED);
+    };
+    if !confirm_stored_secrets_if_needed(ctx, &plans, &cmd_preview, &args.reason, risk)? {
+        return Ok(EXIT_HUMAN_DENIED);
+    }
+
+    // Phase 3: Only AFTER all approvals succeeded, persist newly saved secrets and decrypt approved ones.
+    let injections = materialize_approved_injections(ctx, &plans, prompted, &args.reason)?;
+    audit_and_increment_before_exec(ctx, &cmd_preview, &injections)?;
+
+    let rest = args.command.get(1..).unwrap_or(&[]);
+    execute_blind_and_scrub(ctx, &exe_path, rest, &injections)
+}
+
+fn build_canonical_preview(canonical_exe: Option<&str>, argv: &[String]) -> String {
+    let mut display_argv = argv.to_vec();
+    if let (Some(exe), Some(first)) = (canonical_exe, display_argv.first_mut()) {
+        exe.clone_into(first);
+    }
+    format_command_preview(&display_argv)
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI simulée de `malo vault exec --mock-decision`"
+)]
+fn handle_exec_mock(
+    ctx: &AppContext,
+    plans: &[PlannedSecret],
+    risk: malo_core::ssh::RiskLevel,
+    cmd_preview: &str,
+    mock: MockDecision,
+) -> i32 {
+    let names = plans
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    match mock {
+        MockDecision::Deny => {
+            append_audit_warn(
+                ctx,
+                "vault_exec_mock",
+                AuditDecision::Deny,
+                &names,
+                "mock",
+                AuditRisk::Medium,
+                "refus simulé (--mock-decision deny)",
+            );
+            eprintln!("Refus humain simulé (--mock-decision deny) : arrêt demandé.");
+            EXIT_HUMAN_DENIED
+        }
+        MockDecision::Allow => {
+            append_audit_warn(
+                ctx,
+                "vault_exec_mock",
+                AuditDecision::Allow,
+                &names,
+                "mock",
+                AuditRisk::Medium,
+                "approbation simulée (--mock-decision allow, aucun déchiffrement ni exécution)",
+            );
+            println!(
+                "Approbation simulée (--mock-decision allow) · risque : {} · secrets : {} · commande : {} (aucun secret déchiffré ni commande exécutée).",
+                risk.label_fr(),
+                strip_unsafe_display_chars(&names),
+                strip_unsafe_display_chars(cmd_preview)
+            );
+            EXIT_OK
+        }
+    }
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "sortie dry-run déterministe de `malo vault exec`"
+)]
+fn print_exec_dry_run(plans: &[PlannedSecret], risk: malo_core::ssh::RiskLevel, cmd_preview: &str) {
+    println!(
+        "malo vault exec (dry-run) · risque : {} · commande : {}",
+        risk.label_fr(),
+        strip_unsafe_display_chars(cmd_preview)
+    );
+    for plan in plans {
+        let status = match &plan.stored_fingerprint {
+            Some(fp) => format!(
+                "présent (${}, {})",
+                plan.env_var,
+                strip_unsafe_display_chars(fp)
+            ),
+            None => format!("absent (${} — pop-up de saisie requis)", plan.env_var),
+        };
+        println!(
+            "  secret '{}' : {status}",
+            strip_unsafe_display_chars(&plan.name)
+        );
+    }
+}
+
+#[allow(clippy::print_stderr, reason = "retour de refus humain sur stderr")]
+fn prompt_all_missing_secrets(
+    ctx: &AppContext,
+    plans: &[PlannedSecret],
+    cmd_preview: &str,
+    reason: &str,
+) -> Result<Option<Vec<PromptedOutcome>>> {
+    let mut prompted = Vec::new();
+    for plan in plans {
+        if plan.stored_fingerprint.is_some() {
+            continue;
+        }
+        let resp = prompt_missing_secret(
+            ctx,
+            &plan.name,
+            SecretKind::Generic,
+            &plan.env_var,
+            cmd_preview,
+            reason,
+            true,
+            true,
+        )?;
+        match resp.decision {
+            SecretPromptDecision::Deny => {
+                let why = if resp.human_reason.is_empty() {
+                    "refusé par l'opérateur".to_owned()
+                } else {
+                    strip_unsafe_display_chars(&resp.human_reason)
+                };
+                append_audit_warn(
+                    ctx,
+                    "vault_prompt_missing",
+                    AuditDecision::Deny,
+                    &plan.name,
+                    "human",
+                    AuditRisk::Medium,
+                    &why,
+                );
+                eprintln!("Refus humain : {why}");
+                return Ok(None);
+            }
+            SecretPromptDecision::UseOnce => {
+                let fp = unkeyed_secret_fingerprint(&resp.secret_value);
+                append_audit_warn(
+                    ctx,
+                    "vault_prompt_missing",
+                    AuditDecision::Allow,
+                    &plan.name,
+                    "human",
+                    AuditRisk::Medium,
+                    &format!("secret fourni pour usage unique ({fp})"),
+                );
+                prompted.push(PromptedOutcome {
+                    name: plan.name.clone(),
+                    env_var: plan.env_var.clone(),
+                    value: Zeroizing::new(resp.secret_value.clone()),
+                    save: false,
+                });
+            }
+            SecretPromptDecision::SaveAndUse => {
+                prompted.push(PromptedOutcome {
+                    name: plan.name.clone(),
+                    env_var: plan.env_var.clone(),
+                    value: Zeroizing::new(resp.secret_value.clone()),
+                    save: true,
+                });
+            }
+        }
+    }
+    Ok(Some(prompted))
+}
+
+#[allow(clippy::print_stderr, reason = "retour de refus humain sur stderr")]
+fn confirm_stored_secrets_if_needed(
+    ctx: &AppContext,
+    plans: &[PlannedSecret],
+    cmd_preview: &str,
+    reason: &str,
+    risk: malo_core::ssh::RiskLevel,
+) -> Result<bool> {
+    let stored: Vec<&PlannedSecret> = plans
+        .iter()
+        .filter(|p| p.stored_fingerprint.is_some())
+        .collect();
+    if stored.is_empty() {
+        return Ok(true);
+    }
+    let approval = request_vault_exec_approval(ctx, &stored, cmd_preview, reason, risk)?;
+    if approval.decision == ApprovalDecision::Deny {
+        let why = if approval.human_reason.is_empty() {
+            "refusé par l'opérateur".to_owned()
+        } else {
+            strip_unsafe_display_chars(&approval.human_reason)
+        };
+        let target = stored
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        append_audit_warn(
+            ctx,
+            "vault_exec",
+            AuditDecision::Deny,
+            &target,
+            "human",
+            AuditRisk::High,
+            &why,
+        );
+        eprintln!("Refus humain : {why}");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn materialize_approved_injections(
+    ctx: &AppContext,
+    plans: &[PlannedSecret],
+    prompted: Vec<PromptedOutcome>,
+    reason: &str,
+) -> Result<Vec<ResolvedInjection>> {
+    let needs_key =
+        plans.iter().any(|p| p.stored_fingerprint.is_some()) || prompted.iter().any(|p| p.save);
+    let key = if needs_key {
+        Some(load_or_create_vault_key(&ctx.paths.vault_key_file)?)
+    } else {
+        None
+    };
+
+    let mut injections = Vec::with_capacity(plans.len());
+    if let Some(ref k) = key {
+        let fresh_vault = load_vault_strict(&ctx.paths.vault_file)?;
+        for plan in plans {
+            if plan.stored_fingerprint.is_some() {
+                let plain = fresh_vault.get_decrypted(k, &plan.name)?;
+                injections.push(ResolvedInjection {
+                    name: plan.name.clone(),
+                    env_var: plan.env_var.clone(),
+                    value: plain,
+                    from_vault: true,
+                });
+            }
+        }
+    }
+
+    for item in prompted {
+        if item.save {
+            let k = key
+                .as_ref()
+                .ok_or_else(|| MaloError::Vault("clé de coffre absente".to_owned()))?;
+            let nonce = malo_os::generate_random_bytes::<12>()?;
+            let meta = mutate_vault_locked(&ctx.paths.vault_file, |v| {
+                let m = v.upsert_secret(
+                    k,
+                    &nonce,
+                    &item.name,
+                    SecretKind::Generic,
+                    Some(&item.env_var),
+                    reason,
+                    &item.value,
+                )?;
+                Ok((m, true))
+            })?;
+            ctx.append_audit(
+                AuditCategory::Vault,
+                "vault_prompt_save",
+                AuditDecision::Allow,
+                &meta.name,
+                "human",
+                AuditRisk::Medium,
+                &format!(
+                    "secret saisi et enregistré ({})",
+                    strip_unsafe_display_chars(&meta.fingerprint)
+                ),
+            )?;
+            injections.push(ResolvedInjection {
+                name: item.name,
+                env_var: item.env_var,
+                value: item.value,
+                from_vault: true,
+            });
+        } else {
+            injections.push(ResolvedInjection {
+                name: item.name,
+                env_var: item.env_var,
+                value: item.value,
+                from_vault: false,
+            });
+        }
+    }
+    Ok(injections)
+}
+
+fn audit_and_increment_before_exec(
+    ctx: &AppContext,
+    cmd_preview: &str,
+    injections: &[ResolvedInjection],
+) -> Result<()> {
+    let target_names = injections
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let cmd_digest = sha256_hex(cmd_preview.as_bytes());
+    let short_digest = cmd_digest.get(..12).unwrap_or(&cmd_digest);
+    ctx.append_audit(
+        AuditCategory::Vault,
+        "vault_exec",
+        AuditDecision::Allow,
+        &target_names,
+        "human",
+        AuditRisk::High,
+        &format!(
+            "injection aveugle ({} secret(s), cmd sha256:{short_digest})",
+            injections.len()
+        ),
+    )?;
+
+    let stored_names: Vec<&str> = injections
+        .iter()
+        .filter(|i| i.from_vault)
+        .map(|i| i.name.as_str())
+        .collect();
+    if !stored_names.is_empty() {
+        let _ = mutate_vault_locked(&ctx.paths.vault_file, |v| {
+            for name in &stored_names {
+                v.increment_use_count(name);
+            }
+            Ok(((), true))
+        });
+    }
+    Ok(())
+}
+
+struct BlindExecOutput {
+    exit_code: i32,
+    clean_stdout: Vec<u8>,
+    clean_stderr: Vec<u8>,
+    redacted_names: Vec<String>,
+}
+
+fn run_blind_child_and_scrub(
+    canonical_exe: &Path,
+    args_rest: &[String],
+    injections: &[ResolvedInjection],
+) -> Result<BlindExecOutput> {
+    let mut cmd = Command::new(canonical_exe);
+    cmd.args(args_rest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear();
+
+    #[cfg(unix)]
+    {
+        cmd.env("PATH", SAFE_SYSTEM_PATH_UNIX);
+        if let Some(auth_home) = malo_os::authoritative_user_home() {
+            cmd.env("HOME", auth_home);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.env("SYSTEMROOT", SAFE_WINDOWS_ROOT);
+        cmd.env("WINDIR", SAFE_WINDOWS_ROOT);
+        cmd.env(
+            "PATH",
+            format!(r"{SAFE_WINDOWS_ROOT}\System32;{SAFE_WINDOWS_ROOT}"),
+        );
+    }
+    for &safe_key in SAFE_PASSTHROUGH_ENV {
+        if let Ok(val) = std::env::var(safe_key)
+            && !injections.iter().any(|i| i.env_var == safe_key)
+        {
+            cmd.env(safe_key, val);
+        }
+    }
+    for inj in injections {
+        cmd.env(&inj.env_var, inj.value.as_str());
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| MaloError::io("exécution commande avec secret", err))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || read_bounded_pipe(stdout_pipe));
+    let err_reader = std::thread::spawn(move || read_bounded_pipe(stderr_pipe));
+
+    let status = child
+        .wait()
+        .map_err(|err| MaloError::io("attente processus enfant vault", err))?;
+    let raw_stdout = out_reader
+        .join()
+        .map_err(|_| MaloError::Vault("thread lecture stdout paniqué".to_owned()))??;
+    let raw_stderr = err_reader
+        .join()
+        .map_err(|_| MaloError::Vault("thread lecture stderr paniqué".to_owned()))??;
+
+    let pairs: Vec<(&str, &str)> = injections
+        .iter()
+        .map(|i| (i.name.as_str(), i.value.as_str()))
+        .collect();
+    let (clean_stdout, mut redacted_names) = scrub_secrets_from_bytes(&raw_stdout, &pairs);
+    let (clean_stderr, redacted_err) = scrub_secrets_from_bytes(&raw_stderr, &pairs);
+    for name in redacted_err {
+        if !redacted_names.contains(&name) {
+            redacted_names.push(name);
+        }
+    }
+
+    Ok(BlindExecOutput {
+        exit_code: status.code().unwrap_or(EXIT_ALERT),
+        clean_stdout: clean_stdout.into_owned(),
+        clean_stderr: clean_stderr.into_owned(),
+        redacted_names,
+    })
+}
+
+#[allow(clippy::print_stderr, reason = "alerte fuite masquée sur stderr")]
+fn execute_blind_and_scrub(
+    ctx: &AppContext,
+    canonical_exe: &Path,
+    args_rest: &[String],
+    injections: &[ResolvedInjection],
+) -> Result<i32> {
+    let out = run_blind_child_and_scrub(canonical_exe, args_rest, injections)?;
+
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(&out.clean_stdout);
+    let _ = stdout.flush();
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(&out.clean_stderr);
+    let _ = stderr.flush();
+
+    if !out.redacted_names.is_empty() {
+        let joined = out.redacted_names.join(",");
+        append_audit_warn(
+            ctx,
+            "secret_output_redacted",
+            AuditDecision::Alert,
+            &joined,
+            "vault_scrubber",
+            AuditRisk::High,
+            "tentative d'exposition d'un secret dans stdout/stderr masquée",
+        );
+        eprintln!(
+            "[malo] ALERTE : exposition d'un secret détectée et masquée dans la sortie ({joined})."
+        );
+    }
+
+    Ok(out.exit_code)
+}
+
+fn read_bounded_pipe<R: Read>(pipe: Option<R>) -> Result<Zeroizing<Vec<u8>>> {
+    let mut buf = Zeroizing::new(Vec::new());
+    if let Some(r) = pipe {
+        r.take(MAX_CHILD_STREAM_BYTES)
+            .read_to_end(&mut buf)
+            .map_err(|err| MaloError::io("lecture flux enfant vault", err))?;
+    }
+    Ok(buf)
+}
+
+#[cfg(target_os = "linux")]
+fn collect_local_display_env() -> Vec<(String, String)> {
+    [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "XAUTHORITY",
+    ]
+    .into_iter()
+    .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
+    .collect()
+}
+
+fn request_vault_exec_approval(
+    ctx: &AppContext,
+    stored: &[&PlannedSecret],
+    cmd_preview: &str,
+    reason: &str,
+    risk: malo_core::ssh::RiskLevel,
+) -> Result<ApprovalResponse> {
+    let nonce = malo_os::generate_nonce_hex()?;
+    let short_nonce = nonce.get(..8).unwrap_or(&nonce);
+    let self_info = malo_os::read_process_info(std::process::id());
+    let target = stored
+        .iter()
+        .map(|p| format!("{} (${})", p.name, p.env_var))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let req = ApprovalRequest {
+        version: IPC_PROTOCOL_VERSION,
+        id: format!("vault-{short_nonce}-{}", malo_core::time::now_epoch_secs()),
+        nonce,
+        kind: ApprovalKind::VaultExec,
+        target,
+        action: "injection_aveugle".to_owned(),
+        risk,
+        caller_pid: self_info.pid,
+        caller_ppid: self_info.ppid,
+        caller_cmd_untrusted: "malo vault exec".to_owned(),
+        reason_unverified: reason.to_owned(),
+        timeout_seconds: ctx.config.guard.timeout_seconds,
+        allow_ttl_seconds: 0,
+        commands: vec![cmd_preview.to_owned()],
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        use malo_core::ipc_proto::{IpcMessage, encode_frame};
+        let exe = std::env::current_exe()
+            .map_err(|err| MaloError::io("localisation binaire malo", err))?;
+        let display_vars = collect_local_display_env();
+        let display_refs: Vec<(&str, &str)> = display_vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let frame = encode_frame(&IpcMessage::ApprovalRequest(Box::new(req.clone())))?;
+        let reply_bytes = malo_os::linux::spawn_popup_stdio(
+            &exe,
+            None,
+            &display_refs,
+            &frame,
+            req.timeout_seconds,
+            |_, _| {},
+        )?;
+        Ok(malo_ipc::validate_anonymous_approval_reply(
+            &req,
+            &reply_bytes,
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let has_gui = malo_os::current_platform_info().has_gui_session;
+        Ok(malo_ui::popup::run_popup_request(&req, has_gui))
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "paramètres explicites pour le pop-up de saisie de secret manquant"
+)]
+fn prompt_missing_secret(
+    ctx: &AppContext,
+    secret_name: &str,
+    kind: SecretKind,
+    env_var: &str,
+    command_preview: &str,
+    reason: &str,
+    allow_save: bool,
+    allow_use_once: bool,
+) -> Result<SecretPromptResponse> {
+    let nonce = malo_os::generate_nonce_hex()?;
+    let short_nonce = nonce.get(..8).unwrap_or(&nonce);
+    let self_info = malo_os::read_process_info(std::process::id());
+    let req = SecretPromptRequest {
+        version: IPC_PROTOCOL_VERSION,
+        id: format!("sec-{short_nonce}-{}", malo_core::time::now_epoch_secs()),
+        nonce,
+        secret_name: secret_name.to_owned(),
+        kind,
+        env_var: env_var.to_owned(),
+        allow_save,
+        allow_use_once,
+        command_preview: command_preview.to_owned(),
+        caller_pid: self_info.pid,
+        caller_ppid: self_info.ppid,
+        caller_cmd_untrusted: "malo vault".to_owned(),
+        reason_unverified: reason.to_owned(),
+        timeout_seconds: ctx.config.guard.timeout_seconds,
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        use malo_core::ipc_proto::{IpcMessage, encode_frame};
+        let exe = std::env::current_exe()
+            .map_err(|err| MaloError::io("localisation binaire malo", err))?;
+        let display_vars = collect_local_display_env();
+        let display_refs: Vec<(&str, &str)> = display_vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let frame = encode_frame(&IpcMessage::SecretPromptRequest(Box::new(req.clone())))?;
+        let reply_bytes = malo_os::linux::spawn_popup_mode_stdio(
+            &exe,
+            malo_os::linux::PopupStdioMode::SecretPrompt,
+            None,
+            &display_refs,
+            &frame,
+            req.timeout_seconds,
+            |_, _| {},
+        )?;
+        Ok(malo_ipc::validate_anonymous_secret_prompt_reply(
+            &req,
+            &reply_bytes,
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let has_gui = malo_os::current_platform_info().has_gui_session;
+        Ok(malo_ui::secret_popup::run_secret_prompt_request(
+            &req, has_gui,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn blind_exec_clears_parent_env_injects_secret_and_scrubs_stdout_and_stderr() -> TestResult {
+        let flavor = malo_os::current_platform_info().flavor;
+        let Some((python_exe, _)) = resolve_canonical_executable("python3", flavor)? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let probe = tmp.path().join("probe.py");
+        let secret = "sk_synth_UnitBlind_2026+/";
+        std::fs::write(
+            &probe,
+            "import os, sys, base64, urllib.parse, json, re\n\
+             v = os.environ.get('OPENAI_DEV', '')\n\
+             assert v == 'sk_synth_UnitBlind_2026+/'\n\
+             assert 'LD_PRELOAD' not in os.environ\n\
+             assert 'HTTPS_PROXY' not in os.environ\n\
+             assert 'CURL_HOME' not in os.environ\n\
+             pct_lo = re.sub(r'%[0-9A-F]{2}', lambda m: m.group(0).lower(), urllib.parse.quote(v, safe=''))\n\
+             print('INJECTION_AND_ENV_CLEAN_OK')\n\
+             print('RAW=' + v)\n\
+             print('B64=' + base64.b64encode(v.encode()).decode())\n\
+             print('PCT=' + pct_lo)\n\
+             print('JSON=' + json.dumps(v))\n\
+             print('REV=' + v[::-1])\n\
+             sys.stderr.write('ERR=' + v + '\\n')\n",
+        )?;
+        let probe_s = probe.to_str().ok_or("chemin probe non UTF-8")?.to_owned();
+        let injections = vec![ResolvedInjection {
+            name: "openai-dev".to_owned(),
+            env_var: "OPENAI_DEV".to_owned(),
+            value: Zeroizing::new(secret.to_owned()),
+            from_vault: true,
+        }];
+        let out = run_blind_child_and_scrub(&python_exe, &[probe_s], &injections)?;
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.redacted_names, vec!["openai-dev".to_owned()]);
+        let stdout_txt = String::from_utf8_lossy(&out.clean_stdout);
+        let stderr_txt = String::from_utf8_lossy(&out.clean_stderr);
+        assert!(stdout_txt.contains("INJECTION_AND_ENV_CLEAN_OK"));
+        assert!(stdout_txt.contains("[MALO-SECRET-MASQUÉ:openai-dev]"));
+        assert!(stderr_txt.contains("[MALO-SECRET-MASQUÉ:openai-dev]"));
+        for leaked in [
+            secret,
+            "c2tfc3ludGhfVW5pdEJsaW5kXzIwMjYrLw==",
+            "sk_synth_UnitBlind_2026%2b%2f",
+            "/+6202_dnilBtinU_htnys_ks",
+        ] {
+            assert!(!stdout_txt.contains(leaked), "stdout leaked {leaked}");
+            assert!(!stderr_txt.contains(leaked), "stderr leaked {leaked}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn canonical_resolution_blocks_symlink_to_env() -> TestResult {
+        let flavor = malo_os::current_platform_info().flavor;
+        let Some((env_bin, _)) = resolve_canonical_executable("env", flavor)? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let fake_bin = tmp.path().join("monoutil");
+        std::os::unix::fs::symlink(&env_bin, &fake_bin)?;
+        let fake_s = fake_bin
+            .to_str()
+            .ok_or("chemin symlink non UTF-8")?
+            .to_owned();
+        let resolved = resolve_canonical_executable(&fake_s, flavor)?;
+        assert!(resolved.is_some());
+        let argv = vec![fake_s, "arg".to_owned()];
+        assert!(
+            validate_vault_exec_with_resolved_binary(
+                &argv,
+                resolved.as_ref().map(|(_, s)| s.as_str()),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+}

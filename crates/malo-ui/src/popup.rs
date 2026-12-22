@@ -3,21 +3,16 @@ use std::io::{Read, Write};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use malo_core::config::{
-    HARD_MAX_SSH_COMMANDS, MAX_ALLOW_TTL_SECONDS, MAX_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS,
-};
 use malo_core::error::{MaloError, Result};
-use malo_core::hex::is_valid_nonce_hex;
 use malo_core::ipc_proto::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalResponse, IPC_PROTOCOL_VERSION,
-    IpcMessage, MAX_IPC_FRAME_BYTES, encode_frame,
+    IpcMessage, MAX_IPC_FRAME_BYTES, encode_frame, validate_approval_request,
 };
-use malo_core::sanitize::{
-    is_dangerous_unicode, is_strict_printable_ascii, strip_unsafe_display_chars, truncate_utf8,
-};
+use malo_core::sanitize::{strip_unsafe_display_chars, truncate_utf8};
 use malo_core::ssh::RiskLevel;
 use malo_ipc::read_frame;
-use slint::{ComponentHandle, Timer, TimerMode};
+use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
+use zeroize::Zeroizing;
 
 use crate::ApprovalPopupWindow;
 
@@ -27,11 +22,19 @@ const MAX_UI_REASON_BYTES: usize = 512;
 const MAX_UI_CALLER_CMD_BYTES: usize = 256;
 
 /// Keeps a non-blocking `ApprovalPopupWindow` and its timers alive inside a running GUI loop
-/// (avoids nested `win.run()` calls forbidden by `winit`).
+/// (avoids nested `win.run()` calls forbidden by `winit`). Stops timers & hides on `Drop`.
 pub struct ActivePopup {
-    _window: ApprovalPopupWindow,
-    _grace_timer: Timer,
-    _countdown_timer: Timer,
+    window: ApprovalPopupWindow,
+    grace_timer: Timer,
+    countdown_timer: Timer,
+}
+
+impl Drop for ActivePopup {
+    fn drop(&mut self) {
+        self.grace_timer.stop();
+        self.countdown_timer.stop();
+        let _ = self.window.hide();
+    }
 }
 
 fn make_deny_response(req: &ApprovalRequest, reason: &str) -> ApprovalResponse {
@@ -61,54 +64,13 @@ pub fn format_ttl_label(ttl_seconds: u64) -> String {
     }
 }
 
-fn contains_hidden_display_chars(s: &str) -> bool {
-    s.chars()
-        .any(|c| c == '\u{001B}' || is_dangerous_unicode(c))
-}
-
-/// Strictly validates every protocol and anti-spoofing invariant before rendering the pop-up.
-/// Rejects unterminated ANSI/OSC/DCS/bidi characters in authoritative fields (`target`, `action`,
-/// `commands`) so display sanitization can never silently hide content being approved.
-fn validate_popup_request(req: &ApprovalRequest) -> std::result::Result<(), &'static str> {
+fn validate_popup_request(req: &ApprovalRequest) -> Result<()> {
     if req.version != IPC_PROTOCOL_VERSION {
-        return Err("version IPC invalide (fail-closed)");
+        return Err(MaloError::Ipc(
+            "version IPC invalide (fail-closed)".to_owned(),
+        ));
     }
-    if req.id.is_empty() || req.id.len() > 128 {
-        return Err("identifiant de demande invalide (fail-closed)");
-    }
-    if !is_valid_nonce_hex(&req.nonce) {
-        return Err("nonce CSPRNG invalide (fail-closed)");
-    }
-    if !(MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(&req.timeout_seconds) {
-        return Err("timeout hors bornes autorisées (fail-closed)");
-    }
-    if req.allow_ttl_seconds > MAX_ALLOW_TTL_SECONDS {
-        return Err("durée allow_ttl_seconds excessive (fail-closed)");
-    }
-    if req.target.is_empty()
-        || req.target.len() > 4_096
-        || req.action.is_empty()
-        || req.action.len() > 128
-    {
-        return Err("cible ou action hors bornes (fail-closed)");
-    }
-    if contains_hidden_display_chars(&req.target) || contains_hidden_display_chars(&req.action) {
-        return Err(
-            "caractère ANSI/contrôle/invisible interdit dans la cible ou l'action (fail-closed)",
-        );
-    }
-    if req.commands.len() > HARD_MAX_SSH_COMMANDS {
-        return Err("nombre de commandes excessif (fail-closed)");
-    }
-    for cmd in &req.commands {
-        if cmd.is_empty() || cmd.len() > 1_000 || contains_hidden_display_chars(cmd) {
-            return Err("commande invalide ou contenant des séquences cachées (fail-closed)");
-        }
-        if req.kind == ApprovalKind::SshExec && !is_strict_printable_ascii(cmd) {
-            return Err("commande SSH non ASCII imprimable refusée (fail-closed)");
-        }
-    }
-    Ok(())
+    validate_approval_request(req)
 }
 
 struct BuiltPopup {
@@ -194,26 +156,24 @@ where
             "session graphique indisponible".to_owned(),
         ));
     }
-    if let Err(reason) = validate_popup_request(req) {
-        return Err(MaloError::Policy(reason.to_owned()));
-    }
+    validate_popup_request(req)?;
     let built = build_popup_window(req, on_complete).map_err(MaloError::LevelUnavailable)?;
     built
         .win
         .show()
         .map_err(|err| MaloError::LevelUnavailable(format!("échec affichage pop-up : {err}")))?;
     Ok(ActivePopup {
-        _window: built.win,
-        _grace_timer: built.grace_timer,
-        _countdown_timer: built.countdown_timer,
+        window: built.win,
+        grace_timer: built.grace_timer,
+        countdown_timer: built.countdown_timer,
     })
 }
 
 /// Runs the standalone compact centered fail-closed approval pop-up (`malo popup --stdio-approval`).
 #[must_use]
 pub fn run_popup_request(req: &ApprovalRequest, has_gui_session: bool) -> ApprovalResponse {
-    if let Err(reason) = validate_popup_request(req) {
-        return make_deny_response(req, reason);
+    if let Err(err) = validate_popup_request(req) {
+        return make_deny_response(req, &err.to_string());
     }
     if !has_gui_session {
         return make_deny_response(
@@ -241,11 +201,13 @@ pub fn run_popup_request(req: &ApprovalRequest, has_gui_session: bool) -> Approv
 }
 
 fn populate_popup_window(win: &ApprovalPopupWindow, req: &ApprovalRequest) {
-    let title = match req.kind {
-        ApprovalKind::FileAccess => "Accès fichier protégé",
-        ApprovalKind::SshExec => "Exécution SSH distante",
+    let (title, kind_icon) = match req.kind {
+        ApprovalKind::FileAccess => ("Accès fichier protégé", "folder"),
+        ApprovalKind::SshExec => ("Exécution SSH distante", "ssh"),
+        ApprovalKind::VaultExec => ("Exécution aveugle avec secret", "vault"),
     };
     win.set_title_text(title.into());
+    win.set_kind_icon(kind_icon.into());
     // Authoritative fields were already validated free of ANSI/control/bidi chars.
     win.set_target_text(req.target.as_str().into());
     win.set_action_text(req.action.as_str().into());
@@ -456,6 +418,64 @@ fn wire_popup_callbacks<F>(
         }
         cb_ttl(resp);
     });
+
+    wire_popup_close_requested(win, result_cell, completed, on_complete, req);
+}
+
+fn wire_popup_close_requested<F>(
+    win: &ApprovalPopupWindow,
+    result_cell: &Rc<RefCell<ApprovalResponse>>,
+    completed: &Rc<Cell<bool>>,
+    on_complete: &Rc<F>,
+    req: &ApprovalRequest,
+) where
+    F: Fn(ApprovalResponse) + 'static,
+{
+    let result_close = Rc::clone(result_cell);
+    let done_close = Rc::clone(completed);
+    let cb_close = Rc::clone(on_complete);
+    let id_close = req.id.clone();
+    let nonce_close = req.nonce.clone();
+    win.window().on_close_requested(move || {
+        if !done_close.get() {
+            let resp = ApprovalResponse {
+                version: IPC_PROTOCOL_VERSION,
+                id: id_close.clone(),
+                nonce: nonce_close.clone(),
+                decision: ApprovalDecision::Deny,
+                human_reason: "fenêtre fermée sans autorisation (fail-closed)".to_owned(),
+            };
+            *result_close.borrow_mut() = resp.clone();
+            done_close.set(true);
+            cb_close(resp);
+        }
+        CloseRequestResponse::HideWindow
+    });
+}
+
+/// Shared bounded stdin reader for both `ApprovalRequest` and `SecretPromptRequest`, rejecting
+/// oversized frames and trailing bytes while zeroizing the raw stdin buffer on drop.
+pub(crate) fn read_single_stdio_frame(label: &str) -> Result<IpcMessage> {
+    let mut stdin = std::io::stdin().lock();
+    let max_frame = 4_u64.saturating_add(u64::try_from(MAX_IPC_FRAME_BYTES).unwrap_or(65_536));
+    let mut raw = Zeroizing::new(Vec::new());
+    (&mut stdin)
+        .take(max_frame.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|err| MaloError::io(format!("lecture stdin {label}"), err))?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > max_frame {
+        return Err(MaloError::Ipc(format!(
+            "trame stdin {label} trop volumineuse"
+        )));
+    }
+    let mut cursor = std::io::Cursor::new(raw.as_slice());
+    let msg = read_frame(&mut cursor)?;
+    if usize::try_from(cursor.position()).unwrap_or(usize::MAX) != raw.len() {
+        return Err(MaloError::Ipc(format!(
+            "octets résiduels après la trame {label}"
+        )));
+    }
+    Ok(msg)
 }
 
 /// Reads a single `ApprovalRequest` frame from `stdin` (anonymous pipe), rejects trailing bytes,
@@ -464,32 +484,13 @@ fn wire_popup_callbacks<F>(
 /// # Errors
 /// Returns an error if framing, trailing-byte check, or stdout writing fails.
 pub fn run_popup_stdio(has_gui_session: bool) -> Result<()> {
-    let mut stdin = std::io::stdin().lock();
-    let max_frame = 4_u64.saturating_add(u64::try_from(MAX_IPC_FRAME_BYTES).unwrap_or(65_536));
-    let mut raw = Vec::new();
-    (&mut stdin)
-        .take(max_frame.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|err| MaloError::io("lecture stdin pop-up", err))?;
-    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > max_frame {
-        return Err(MaloError::Ipc(
-            "trame stdin pop-up trop volumineuse".to_owned(),
-        ));
-    }
-    let mut cursor = std::io::Cursor::new(&raw);
-    let msg = read_frame(&mut cursor)?;
-    if usize::try_from(cursor.position()).unwrap_or(usize::MAX) != raw.len() {
-        return Err(MaloError::Ipc(
-            "octets résiduels après la trame ApprovalRequest".to_owned(),
-        ));
-    }
-    let IpcMessage::ApprovalRequest(req) = msg else {
+    let IpcMessage::ApprovalRequest(req) = read_single_stdio_frame("pop-up")? else {
         return Err(MaloError::Ipc(
             "message ApprovalRequest attendu sur stdin".to_owned(),
         ));
     };
     let resp = run_popup_request(&req, has_gui_session);
-    let frame = encode_frame(&IpcMessage::ApprovalResponse(resp))?;
+    let frame = Zeroizing::new(encode_frame(&IpcMessage::ApprovalResponse(resp))?);
     let mut stdout = std::io::stdout().lock();
     stdout
         .write_all(&frame)

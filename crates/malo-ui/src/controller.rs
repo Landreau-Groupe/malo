@@ -12,20 +12,24 @@ use malo_core::config::{
 };
 use malo_core::error::{MaloError, Result};
 use malo_core::init::{InitProfile, TargetKind, apply_init_with, plan_init};
-use malo_core::ipc_proto::ApprovalDecision;
+use malo_core::ipc_proto::{ApprovalDecision, SecretPromptDecision};
 use malo_core::levels::{SecurityLevel, preview_transition};
 use malo_core::paths::OsPathFlavor;
 use malo_core::policy::{GuardPolicy, PolicyDecision};
 use malo_core::sanitize::strip_unsafe_display_chars;
 use malo_core::ssh::{SshFilterOutcome, evaluate_ssh_request};
+use malo_core::vault::{SecretKind, VaultFile};
 use malo_os::fs_safe::{
     append_audit_entry, read_regular_bounded, verify_audit_files, write_atomic_nofollow,
 };
+use malo_os::vault_fs::{load_or_create_vault_key, load_vault_strict, mutate_vault_locked};
 use malo_os::{AppPaths, PlatformInfo};
 use slint::{ComponentHandle, ModelRc, VecModel};
+use zeroize::Zeroizing;
 
 use crate::popup::ActivePopup;
-use crate::{AuditRow, FindingRow, HostRow, MaloMainWindow, RuleRow};
+use crate::secret_popup::ActiveSecretPopup;
+use crate::{AuditRow, FindingRow, HostRow, MaloMainWindow, RuleRow, SecretRow};
 
 const MAX_DISPLAY_AUDIT_ROWS: usize = 100;
 const MAX_RECENT_OVERVIEW_ROWS: usize = 20;
@@ -38,6 +42,7 @@ fn category_label_fr(cat: AuditCategory) -> &'static str {
     match cat {
         AuditCategory::Guard => "Fichiers",
         AuditCategory::Ssh => "SSH",
+        AuditCategory::Vault => "Secrets",
         AuditCategory::Level => "Niveau",
         AuditCategory::Check => "Intégrité",
         AuditCategory::Init => "Init",
@@ -71,18 +76,33 @@ fn approval_decision_fr(dec: ApprovalDecision) -> &'static str {
     }
 }
 
+fn secret_prompt_decision_fr(dec: SecretPromptDecision) -> &'static str {
+    match dec {
+        SecretPromptDecision::Deny => "Refusé",
+        SecretPromptDecision::UseOnce => "Utilisé une fois (non enregistré)",
+        SecretPromptDecision::SaveAndUse => "Enregistré & prêt à l'injection aveugle",
+    }
+}
+
+enum ActiveModal {
+    Approval { _popup: ActivePopup },
+    SecretPrompt { _popup: ActiveSecretPopup },
+}
+
 struct UiState {
     paths: AppPaths,
     flavor: OsPathFlavor,
     config: MaloConfig,
     /// When set, `malo.toml` existed on disk but failed validation/reading — UI stays read-only!
     config_load_error: Option<String>,
+    vault: VaultFile,
+    vault_load_error: Option<String>,
     audit_filter: String,
     audit_cache: Vec<AuditEntry>,
     audit_ok: bool,
     audit_status_detail: String,
     has_gui_session: bool,
-    active_popup: Option<ActivePopup>,
+    active_popup: Option<ActiveModal>,
 }
 
 /// Loads `malo.toml` strictly: ONLY `ErrorKind::NotFound` falls back to `MaloConfig::default()`.
@@ -132,14 +152,16 @@ impl UiState {
                 detail,
             },
         ) {
-            Ok(_) => None,
+            Ok(_) => {
+                self.reload_audit_cache();
+                None
+            }
             Err(err) => {
                 self.audit_ok = false;
                 self.audit_status_detail = format!("Échec écriture audit : {}", safe_err(&err));
                 Some(self.audit_status_detail.clone())
             }
         };
-        self.reload_audit_cache();
         Ok(audit_warn)
     }
 
@@ -190,18 +212,16 @@ impl UiState {
             .collect();
     }
 
-    fn build_snapshot(&self) -> ViewSnapshot {
-        let level = self.config.security_level;
-        let rules_count = self
+    fn build_rule_rows(&self) -> Vec<RuleRow> {
+        let cap = self
             .config
             .guard
             .protected_dirs
             .len()
             .saturating_add(self.config.guard.protected_files.len());
-
-        let mut rule_rows = Vec::with_capacity(rules_count);
+        let mut rows = Vec::with_capacity(cap);
         for (idx, d) in self.config.guard.protected_dirs.iter().enumerate() {
-            rule_rows.push(RuleRow {
+            rows.push(RuleRow {
                 index: i32::try_from(idx).unwrap_or(0),
                 kind: "dossier".into(),
                 pattern: strip_unsafe_display_chars(&d.path).into(),
@@ -210,7 +230,7 @@ impl UiState {
             });
         }
         for (idx, f) in self.config.guard.protected_files.iter().enumerate() {
-            rule_rows.push(RuleRow {
+            rows.push(RuleRow {
                 index: i32::try_from(idx).unwrap_or(0),
                 kind: "glob".into(),
                 pattern: strip_unsafe_display_chars(&f.glob).into(),
@@ -218,6 +238,13 @@ impl UiState {
                 strict: f.strict,
             });
         }
+        rows
+    }
+
+    fn build_snapshot(&self) -> ViewSnapshot {
+        let level = self.config.security_level;
+        let rule_rows = self.build_rule_rows();
+        let rules_count = rule_rows.len();
 
         let host_rows: Vec<HostRow> = self
             .config
@@ -261,7 +288,25 @@ impl UiState {
             .map(to_audit_row)
             .collect();
 
-        let mascot_state = if !self.audit_ok || self.config_load_error.is_some() {
+        let secret_rows: Vec<SecretRow> = self
+            .vault
+            .list_metadata()
+            .into_iter()
+            .map(|m| SecretRow {
+                name: strip_unsafe_display_chars(&m.name).into(),
+                kind: m.kind.label_fr().into(),
+                env_var: strip_unsafe_display_chars(&m.env_var_default).into(),
+                description: strip_unsafe_display_chars(&m.description).into(),
+                fingerprint: strip_unsafe_display_chars(&m.fingerprint).into(),
+                use_count: i32::try_from(m.use_count).unwrap_or(i32::MAX),
+            })
+            .collect();
+        let vault_count = i32::try_from(secret_rows.len()).unwrap_or(0);
+
+        let mascot_state = if !self.audit_ok
+            || self.config_load_error.is_some()
+            || self.vault_load_error.is_some()
+        {
             "alert"
         } else if level == SecurityLevel::Portable {
             "calm"
@@ -275,8 +320,10 @@ impl UiState {
             portable: self.paths.portable,
             timeout_str: self.config.guard.timeout_seconds.to_string(),
             rules_count: i32::try_from(rules_count).unwrap_or(0),
+            vault_count,
             rule_rows,
             host_rows,
+            secret_rows,
             audit_ok: self.audit_ok,
             audit_status_label: if self.audit_ok {
                 "Chaîne vérifiée"
@@ -296,8 +343,10 @@ struct ViewSnapshot {
     portable: bool,
     timeout_str: String,
     rules_count: i32,
+    vault_count: i32,
     rule_rows: Vec<RuleRow>,
     host_rows: Vec<HostRow>,
+    secret_rows: Vec<SecretRow>,
     audit_ok: bool,
     audit_status_label: &'static str,
     mascot_state: &'static str,
@@ -318,8 +367,10 @@ fn apply_snapshot(ui: &MaloMainWindow, snap: ViewSnapshot) {
     );
     ui.set_timeout_input(snap.timeout_str.into());
     ui.set_rules_count(snap.rules_count);
+    ui.set_vault_count(snap.vault_count);
     ui.set_guard_rules(ModelRc::new(VecModel::from(snap.rule_rows)));
     ui.set_ssh_hosts(ModelRc::new(VecModel::from(snap.host_rows)));
+    ui.set_vault_secrets(ModelRc::new(VecModel::from(snap.secret_rows)));
     ui.set_audit_ok(snap.audit_ok);
     ui.set_audit_status_label(snap.audit_status_label.into());
     ui.set_mascot_state(snap.mascot_state.into());
@@ -357,7 +408,7 @@ fn format_level_preview(from: SecurityLevel, to: SecurityLevel) -> String {
     lines.join("\n")
 }
 
-/// Wires all 6 views of `MaloMainWindow` directly to `malo-core` and `malo-os`.
+/// Wires all 7 views of `MaloMainWindow` directly to `malo-core` and `malo-os`.
 ///
 /// # Errors
 /// Returns an error only if critical initialization fails.
@@ -370,12 +421,18 @@ pub fn wire_main_window(
         Ok(cfg) => (cfg, None),
         Err(err) => (MaloConfig::default(), Some(safe_err(&err))),
     };
+    let (vault, vault_load_error) = match load_vault_strict(&paths.vault_file) {
+        Ok(v) => (v, None),
+        Err(err) => (VaultFile::default(), Some(safe_err(&err))),
+    };
     let initial_level = config.security_level;
     let mut ui_state = UiState {
         paths: paths.clone(),
         flavor: platform.flavor,
         config,
         config_load_error: config_load_error.clone(),
+        vault,
+        vault_load_error: vault_load_error.clone(),
         audit_filter: "all".to_owned(),
         audit_cache: Vec::new(),
         audit_ok: true,
@@ -404,14 +461,214 @@ pub fn wire_main_window(
             format!("ALERTE : malo.toml existant invalide (mode lecture seule activé) : {err_msg}")
                 .into(),
         );
+    } else if let Some(err_msg) = vault_load_error {
+        ui.set_status_banner(
+            format!("ALERTE : coffre secrets existant invalide (lecture seule) : {err_msg}").into(),
+        );
     }
 
     wire_guard_callbacks(ui, &state);
     wire_ssh_callbacks(ui, &state);
+    wire_vault_callbacks(ui, &state);
     wire_governance_callbacks(ui, &state);
     wire_audit_callbacks(ui, &state);
     wire_settings_callbacks(ui, &state);
     Ok(())
+}
+
+fn wire_vault_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    wire_vault_save_callback(ui, state);
+    wire_vault_remove_callback(ui, state);
+    wire_vault_prompt_demo_callback(ui, state);
+}
+
+fn wire_vault_save_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_save_vault_secret(move |name, kind_s, env_var, desc, raw_value| {
+        let secret_val = Zeroizing::new(raw_value.to_string());
+        let kind = match kind_s.trim() {
+            "token" => SecretKind::Token,
+            "password" => SecretKind::Password,
+            "generic" => SecretKind::Generic,
+            _ => SecretKind::ApiKey,
+        };
+        let (msg, ok, snap) = {
+            let mut s = st.borrow_mut();
+            let res: Result<(String, String)> = (|| {
+                if let Some(ref err_msg) = s.vault_load_error {
+                    return Err(MaloError::Vault(format!(
+                        "coffre en lecture seule (fichier existant invalide : {err_msg})"
+                    )));
+                }
+                let key = load_or_create_vault_key(&s.paths.vault_key_file)?;
+                let nonce = malo_os::generate_random_bytes::<12>()?;
+                let (meta, updated_vault) = mutate_vault_locked(&s.paths.vault_file, |v| {
+                    let meta = v.upsert_secret(
+                        &key,
+                        &nonce,
+                        name.trim(),
+                        kind,
+                        Some(env_var.trim()),
+                        desc.trim(),
+                        &secret_val,
+                    )?;
+                    Ok(((meta, v.clone()), true))
+                })?;
+                s.vault = updated_vault;
+                Ok((meta.name, meta.fingerprint))
+            })();
+            let (msg, ok) = match res {
+                Ok((saved_name, fp)) => {
+                    match append_audit_entry(
+                        &s.paths.audit_file,
+                        &s.paths.audit_anchor_file,
+                        &AuditEventInput {
+                            category: AuditCategory::Vault,
+                            action: "vault_set",
+                            decision: AuditDecision::Info,
+                            target: &saved_name,
+                            actor: "gui",
+                            risk: AuditRisk::Medium,
+                            detail: &format!("secret enregistré ({fp})"),
+                        },
+                    ) {
+                        Ok(_) => {
+                            s.reload_audit_cache();
+                            (
+                                format!(
+                                    "Secret '{}' chiffré et enregistré ({fp}).",
+                                    strip_unsafe_display_chars(&saved_name)
+                                ),
+                                true,
+                            )
+                        }
+                        Err(err) => {
+                            s.audit_ok = false;
+                            (
+                                format!("Secret enregistré — ALERTE audit : {}", safe_err(&err)),
+                                true,
+                            )
+                        }
+                    }
+                }
+                Err(err) => (format!("Refus coffre : {}", safe_err(&err)), false),
+            };
+            (msg, ok, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_new_secret_value("".into());
+            if ok {
+                w.set_new_secret_name("".into());
+                w.set_new_secret_env_var("".into());
+                w.set_new_secret_desc("".into());
+            }
+            w.set_status_banner(msg.into());
+            apply_snapshot(&w, snap);
+        }
+    });
+}
+
+fn wire_vault_remove_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_remove_vault_secret(move |name| {
+        let trimmed = name.trim().to_owned();
+        let (msg, snap) = {
+            let mut s = st.borrow_mut();
+            let msg = if let Some(ref err_msg) = s.vault_load_error {
+                format!("Coffre en lecture seule : {err_msg}")
+            } else {
+                match mutate_vault_locked(&s.paths.vault_file, |v| {
+                    let removed = v.remove(&trimmed);
+                    Ok(((removed, v.clone()), removed))
+                }) {
+                    Ok((true, updated_vault)) => {
+                        s.vault = updated_vault;
+                        match append_audit_entry(
+                            &s.paths.audit_file,
+                            &s.paths.audit_anchor_file,
+                            &AuditEventInput {
+                                category: AuditCategory::Vault,
+                                action: "vault_remove",
+                                decision: AuditDecision::Info,
+                                target: &trimmed,
+                                actor: "gui",
+                                risk: AuditRisk::Medium,
+                                detail: "secret supprimé du coffre",
+                            },
+                        ) {
+                            Ok(_) => {
+                                s.reload_audit_cache();
+                                format!(
+                                    "Secret '{}' retiré du coffre.",
+                                    strip_unsafe_display_chars(&trimmed)
+                                )
+                            }
+                            Err(err) => {
+                                s.audit_ok = false;
+                                format!("Secret retiré — ALERTE audit : {}", safe_err(&err))
+                            }
+                        }
+                    }
+                    Ok((false, _)) => "Secret introuvable.".to_owned(),
+                    Err(err) => format!("Erreur suppression (annulé) : {}", safe_err(&err)),
+                }
+            };
+            (msg, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(msg.into());
+            apply_snapshot(&w, snap);
+        }
+    });
+}
+
+fn wire_vault_prompt_demo_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_trigger_secret_prompt_demo(move || {
+        let has_gui = st.borrow().has_gui_session;
+        let req = match crate::secret_popup::demo_secret_prompt_request() {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(w) = weak.upgrade() {
+                    w.set_status_banner(
+                        format!("Erreur pop-up secret : {}", safe_err(&err)).into(),
+                    );
+                }
+                return;
+            }
+        };
+        let weak_done = weak.clone();
+        let st_done = Rc::clone(&st);
+        match crate::secret_popup::show_secret_prompt_nonblocking(&req, has_gui, move |resp| {
+            let reason = if resp.human_reason.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", strip_unsafe_display_chars(&resp.human_reason))
+            };
+            let msg = format!(
+                "Simulation demande de secret : {}{reason}",
+                secret_prompt_decision_fr(resp.decision)
+            );
+            st_done.borrow_mut().active_popup = None;
+            if let Some(w) = weak_done.upgrade() {
+                w.set_status_banner(msg.into());
+            }
+        }) {
+            Ok(handle) => {
+                st.borrow_mut().active_popup = Some(ActiveModal::SecretPrompt { _popup: handle });
+            }
+            Err(err) => {
+                if let Some(w) = weak.upgrade() {
+                    w.set_status_banner(
+                        format!("Pop-up secret impossible : {}", safe_err(&err)).into(),
+                    );
+                }
+            }
+        }
+    });
 }
 
 fn wire_guard_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
@@ -850,6 +1107,7 @@ fn wire_audit_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                 .and_then(|data| write_atomic_nofollow(&export_path, &data, false))
             {
                 Ok(()) => {
+                    let exported_count = s.audit_cache.len();
                     let log_res = append_audit_entry(
                         &s.paths.audit_file,
                         &s.paths.audit_anchor_file,
@@ -863,13 +1121,18 @@ fn wire_audit_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                             detail: integrity_note,
                         },
                     );
-                    s.reload_audit_cache();
-                    let warn = log_res.err().map_or_else(String::new, |e| {
-                        format!(" — ALERTE audit : {}", safe_err(&e))
-                    });
+                    let warn = match log_res {
+                        Ok(_) => {
+                            s.reload_audit_cache();
+                            String::new()
+                        }
+                        Err(e) => {
+                            s.audit_ok = false;
+                            format!(" — ALERTE audit : {}", safe_err(&e))
+                        }
+                    };
                     format!(
-                        "Exporté ({} entrée(s), {integrity_note}) : {}{warn}",
-                        s.audit_cache.len(),
+                        "Exporté ({exported_count} entrée(s), {integrity_note}) : {}{warn}",
                         strip_unsafe_display_chars(&export_path.display().to_string())
                     )
                 }
@@ -1019,7 +1282,7 @@ fn wire_settings_popup_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>
             }
         }) {
             Ok(handle) => {
-                st.borrow_mut().active_popup = Some(handle);
+                st.borrow_mut().active_popup = Some(ActiveModal::Approval { _popup: handle });
             }
             Err(err) => {
                 if let Some(w) = weak.upgrade() {
@@ -1046,6 +1309,8 @@ mod tests {
             audit_file: dir.join("audit.jsonl"),
             audit_state_file: dir.join("audit.state"),
             audit_anchor_file: dir.join("audit.head"),
+            vault_file: dir.join("vault.enc.json"),
+            vault_key_file: dir.join("vault.key"),
             socket_file: dir.join("runtime/malo.sock"),
         }
     }
@@ -1086,6 +1351,8 @@ mod tests {
             flavor: OsPathFlavor::Linux,
             config: MaloConfig::default(),
             config_load_error: Some("TOML corrompu".to_owned()),
+            vault: VaultFile::default(),
+            vault_load_error: None,
             audit_filter: "ssh".to_owned(),
             audit_cache: Vec::new(),
             audit_ok: true,
@@ -1139,5 +1406,51 @@ mod tests {
         let text = format_level_preview(SecurityLevel::Portable, SecurityLevel::SystemShield);
         assert!(text.contains("LaunchDaemon"));
         assert!(text.contains("fail-closed"));
+    }
+
+    #[test]
+    fn vault_snapshot_exposes_metadata_only_and_alert_mascot_on_vault_error() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let paths = test_paths(tmp.path());
+        let mut vault = VaultFile::default();
+        let key = [0x55_u8; 32];
+        let nonce = [0x12_u8; 12];
+        vault.upsert_secret(
+            &key,
+            &nonce,
+            "api-demo",
+            SecretKind::ApiKey,
+            None,
+            "Clé démo",
+            "sk_never_displayed_in_ui",
+        )?;
+        let ok_state = UiState {
+            paths: paths.clone(),
+            flavor: OsPathFlavor::Linux,
+            config: MaloConfig::default(),
+            config_load_error: None,
+            vault,
+            vault_load_error: None,
+            audit_filter: "all".to_owned(),
+            audit_cache: Vec::new(),
+            audit_ok: true,
+            audit_status_detail: String::new(),
+            has_gui_session: false,
+            active_popup: None,
+        };
+        let snap = ok_state.build_snapshot();
+        assert_eq!(snap.vault_count, 1);
+        assert_eq!(snap.mascot_state, "calm");
+        assert_eq!(
+            snap.secret_rows.first().map(|r| r.env_var.as_str()),
+            Some("API_DEMO")
+        );
+
+        let err_state = UiState {
+            vault_load_error: Some("vault.enc.json corrompu".to_owned()),
+            ..ok_state
+        };
+        assert_eq!(err_state.build_snapshot().mascot_state, "alert");
+        Ok(())
     }
 }

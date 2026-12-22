@@ -17,6 +17,7 @@ malo-core.workspace = true
 malo-ipc.workspace = true
 malo-os.workspace = true
 malo-ui.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

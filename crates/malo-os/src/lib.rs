@@ -3,6 +3,7 @@
 
 pub mod fs_safe;
 pub mod level3;
+pub mod vault_fs;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -77,8 +78,79 @@ pub struct AppPaths {
     pub audit_file: PathBuf,
     pub audit_state_file: PathBuf,
     pub audit_anchor_file: PathBuf,
+    pub vault_file: PathBuf,
+    pub vault_key_file: PathBuf,
     /// Unix socket path on Unix; empty/unused on Windows (which uses `\\.\pipe\malo-<SID>`).
     pub socket_file: PathBuf,
+}
+
+/// Resolves the authoritative user home directory directly from the OS account database
+/// (`getpwuid_r(geteuid())` on Unix, never trusting caller-supplied `$HOME`), validating that it
+/// is an absolute non-symlink secure directory outside `/tmp`/`/var/tmp`/`/dev/shm`.
+#[must_use]
+pub fn authoritative_user_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        let euid = current_euid();
+        let mut buf_len = 4_096_usize;
+        while buf_len <= 65_536 {
+            let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+            let mut buf = vec![0_u8; buf_len];
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            // SAFETY: `pwd` and `result` are valid aligned out-pointers and `buf` provides
+            // `buf_len` writable bytes owned exclusively for the duration of `getpwuid_r`.
+            let rc = unsafe {
+                libc::getpwuid_r(
+                    euid,
+                    pwd.as_mut_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf_len,
+                    &raw mut result,
+                )
+            };
+            if rc == libc::ERANGE {
+                buf_len = buf_len.saturating_mul(2);
+                continue;
+            }
+            if rc != 0 || result.is_null() {
+                return None;
+            }
+            // SAFETY: `rc == 0` and `result` is non-null, so `pwd` was initialized by `getpwuid_r`
+            // and its `pw_dir` string lives inside `buf` until the end of this scope.
+            let pwd = unsafe { pwd.assume_init() };
+            if pwd.pw_dir.is_null() {
+                return None;
+            }
+            // SAFETY: `pw_dir` is a valid NUL-terminated C string inside `buf`.
+            let dir_str = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_str().ok()?;
+            let flavor = current_platform_info().flavor;
+            if malo_core::paths::validate_xdg_abs_path(dir_str, flavor).is_err() {
+                return None;
+            }
+            let path = PathBuf::from(dir_str);
+            if fs_safe::validate_secure_dir(&path).is_ok() {
+                return Some(path);
+            }
+            return None;
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Generates `N` cryptographically secure random bytes from the OS CSPRNG.
+///
+/// # Errors
+/// Returns an error if the OS CSPRNG fails.
+pub fn generate_random_bytes<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = [0_u8; N];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| MaloError::Policy(format!("échec CSPRNG OS : {err}")))?;
+    Ok(bytes)
 }
 
 /// Generates a 32-char lowercase hex CSPRNG nonce (128 bits of entropy).
@@ -86,9 +158,7 @@ pub struct AppPaths {
 /// # Errors
 /// Returns an error if the OS CSPRNG fails.
 pub fn generate_nonce_hex() -> Result<String> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|err| MaloError::Policy(format!("échec CSPRNG OS : {err}")))?;
+    let bytes = generate_random_bytes::<16>()?;
     Ok(encode_lower(&bytes))
 }
 
@@ -234,6 +304,8 @@ pub fn resolve_level3_system_paths() -> Result<AppPaths> {
             audit_file: state_dir.join("audit.jsonl"),
             audit_state_file: state_dir.join("audit.state"),
             audit_anchor_file: state_dir.join("audit.head"),
+            vault_file: state_dir.join("vault.enc.json"),
+            vault_key_file: state_dir.join("vault.key"),
             socket_file: runtime_dir.join("malo.sock"),
             config_dir,
             state_dir,
@@ -250,6 +322,8 @@ pub fn resolve_level3_system_paths() -> Result<AppPaths> {
             audit_file: base.join("audit.jsonl"),
             audit_state_file: base.join("audit.state"),
             audit_anchor_file: base.join("audit.head"),
+            vault_file: base.join("vault.enc.json"),
+            vault_key_file: base.join("vault.key"),
             socket_file: runtime_dir.join("malo.sock"),
             config_dir: base.clone(),
             state_dir: base,
@@ -265,6 +339,8 @@ pub fn resolve_level3_system_paths() -> Result<AppPaths> {
             audit_file: base.join("audit.jsonl"),
             audit_state_file: base.join("audit.state"),
             audit_anchor_file: base.join("audit.head"),
+            vault_file: base.join("vault.enc.json"),
+            vault_key_file: base.join("vault.key"),
             socket_file: PathBuf::new(),
             config_dir: base.clone(),
             state_dir: base.clone(),
@@ -331,6 +407,8 @@ pub fn resolve_app_paths(portable_flag: bool, level: SecurityLevel) -> Result<Ap
             audit_file: dir.join("audit.jsonl"),
             audit_state_file: dir.join("audit.state"),
             audit_anchor_file: dir.join("audit.head"),
+            vault_file: dir.join("vault.enc.json"),
+            vault_key_file: dir.join("vault.key"),
             socket_file,
             runtime_dir,
         });
@@ -373,6 +451,8 @@ pub fn resolve_standard_os_paths() -> Result<AppPaths> {
             audit_file: state_dir.join("audit.jsonl"),
             audit_state_file: state_dir.join("audit.state"),
             audit_anchor_file: state_dir.join("audit.head"),
+            vault_file: state_dir.join("vault.enc.json"),
+            vault_key_file: state_dir.join("vault.key"),
             socket_file: runtime_dir.join("malo.sock"),
             config_dir,
             state_dir,
@@ -397,6 +477,8 @@ pub fn resolve_standard_os_paths() -> Result<AppPaths> {
             audit_file: base.join("audit.jsonl"),
             audit_state_file: base.join("audit.state"),
             audit_anchor_file: base.join("audit.head"),
+            vault_file: base.join("vault.enc.json"),
+            vault_key_file: base.join("vault.key"),
             socket_file: runtime_dir.join("m.sock"),
             config_dir: base.clone(),
             state_dir: base,
@@ -420,6 +502,8 @@ pub fn resolve_standard_os_paths() -> Result<AppPaths> {
             audit_file: state_dir.join("audit.jsonl"),
             audit_state_file: state_dir.join("audit.state"),
             audit_anchor_file: state_dir.join("audit.head"),
+            vault_file: state_dir.join("vault.enc.json"),
+            vault_key_file: state_dir.join("vault.key"),
             socket_file: PathBuf::new(),
             config_dir,
             state_dir,

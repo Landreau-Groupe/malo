@@ -18,6 +18,7 @@ const MAX_DETAIL_BYTES: usize = 1_024;
 pub enum AuditCategory {
     Guard,
     Ssh,
+    Vault,
     Level,
     Check,
     Init,
@@ -30,6 +31,7 @@ impl AuditCategory {
         match self {
             Self::Guard => "guard",
             Self::Ssh => "ssh",
+            Self::Vault => "vault",
             Self::Level => "level",
             Self::Check => "check",
             Self::Init => "init",

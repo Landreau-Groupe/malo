@@ -38,7 +38,7 @@ malo (workspace Cargo — édition 2024)
 ├── crates/malo-core   [#![forbid(unsafe_code)]]  Domaine pur, zéro dépendance OS/GUI
 ├── crates/malo-os     [unsafe minimal // SAFETY:] Intégrations Linux (fanotify, SO_PEERCRED), macOS, Windows
 ├── crates/malo-ipc    [#![forbid(unsafe_code)]]  IPC local authentifié, 0 port TCP
-├── crates/malo-ui     [#![forbid(unsafe_code)]]  Slint logiciel natif + mascotte SVG 4 états (init paresseuse)
+├── crates/malo-ui     [#![forbid(unsafe_code)]]  Slint logiciel natif + 11 rendus 3D pré-calculés embarqués (init paresseuse)
 └── crates/malo-cli    [#![forbid(unsafe_code)]]  Point d'entrée unique : [[bin]] name = "malo"
 ```
 
@@ -220,13 +220,39 @@ Avant tout affichage de pop-up (fail-closed) :
 | `0` | Succès / aucune alerte / décision autorisée |
 | `1` | Alerte de sécurité (`check`, `audit verify`), règle refusée (`guard test-rule`) ou blocage pré-pop-up (`ssh`) |
 | `2` | Erreur de configuration, d'arguments, de permission, de schéma ou d'environnement |
-| `3` | Refus explicite de l'opérateur humain (ou timeout) dans `malo ssh exec` |
+| `3` | Refus explicite de l'opérateur humain (ou timeout) dans `malo ssh exec`, `malo vault exec` ou `malo vault request` |
 
 ---
 
-## 9. Identité visuelle `malo gui` & `malo popup`
+## 9. Coffre à secrets chiffré & injection aveugle (`malo vault`)
 
-- Mascotte vectorielle SVG géométrique « Malo » embarquée statiquement (`@image-url`, zéro lecture disque à l'exécution) en 4 états : `calm`, `question`, `shield`, `alert`.
-- Thème clair et sombre adaptatif + bascule manuelle, typographie système native, espacements généreux, zéro gadget.
-- **6 vues complètes câblées à `malo-core`** : Accueil, Protection Fichiers & Dossiers, Garde SSH, Gouvernance Dépôts, Journal d'Audit, Paramètres & Niveaux.
-- **`malo popup`** : compact, centré, toujours au premier plan, focus clavier initial sur **Refuser**, délai de grâce anti-validation réflexe (~500 ms) avant activation de **Autoriser**, barre de compte à rebours fluide, `reason_unverified` assaini et tronqué, motif optionnel de refus, refus automatique si `DISPLAY`/`WAYLAND_DISPLAY` absent (Linux) ou session non interactive sans serveur graphique (macOS/Windows).
+`malo vault` permet de stocker des mots de passe, clés API et jetons chiffrés au repos et de les faire utiliser par un agent IA **sans que l'agent ne puisse jamais en lire la valeur en clair**, tout en offrant une fenêtre de saisie à la volée lorsqu'un secret manque.
+
+- **Chiffrement au repos (`malo-core::vault` + `malo-os::vault_fs`)** :
+  - Algorithme authentifié **ChaCha20-Poly1305** (AEAD, `chacha20poly1305` pur Rust, `zeroize` sur les clés, secrets, buffers IPC et flux capturés).
+  - Clé locale CSPRNG 256 bits (`vault.key`, création atomique `create_new` en `0600`, ouverture `O_NOFOLLOW` + `fstat` vérifiant `S_ISREG`/`uid`/`nlink == 1`/`mode & 0o077 == 0` — zéro TOCTOU ni écrasement concurrent).
+  - Stockage `vault.enc.json` protégé par verrou exclusif `.vault.lock` (`flock`), `#[serde(deny_unknown_fields)]`, écriture atomique `0600`, `O_NOFOLLOW`, plafond 256 entrées / 4 Mio / 16 Kio par secret. Chaque entrée utilise un nonce aléatoire 96 bits unique (unicité vérifiée), un AAD lié à `(name, kind, env_var_default)` et une empreinte à clé (`keyed:<12 hex>`) empêchant toute attaque hors-ligne par dictionnaire.
+  - Aucune commande CLI n'affiche ni ne reçoit un secret en argument (`malo vault set` exige une suppression vérifiée de l'écho terminal `termios` sur Unix ou `--from-stdin` borné sans `BufReader` intermédiaire ; `malo vault list` n'expose que métadonnées et empreinte à clé).
+- **Injection aveugle (`malo vault exec`)** :
+  - Exécution directe `argv` (zéro shell) avec `env_clear()` + `PATH` système fixe non inscriptible utilisateur + liste blanche minimale de variables d'environnement sûres (`HOME`, `USER`, `LANG`, `TERM`, `TZ`…). L'exécutable est résolu canoniquement (suivi de symlinks, rejet world-writable) **avant** validation anti-exfiltration et affiché intégralement (plafond dur `1 000` octets, zéro troncature silencieuse).
+  - Filtre préalable fail-closed bloquant les variables d'environnement dangereuses (`PATH`, `LD_*`, `DYLD_*`, `PYTHON*`, `NODE_*`, `GIT_SSH*`/`GIT_CONFIG_*`/`GIT_ASKPASS`/`GIT_DIR`, `HTTP_PROXY`, `SSLKEYLOGFILE`, `CURL_HOME`, `NETRC`, `DOCKER_HOST`, `KUBECONFIG`, `MALO_*`, etc.), les extensions/scripts Windows (`.bat`/`.cmd`/`.ps1`…), les wrappers (`nohup`, `timeout`, `find`, `tar`, `jq`, `openssl`, `gpg`, LOLBins Windows…), les binaires versionnés (`perl5*`, `ruby*`, `bash*`…) et les drapeaux inline/combinés (`-uc`, `-m`, `-pe`, `--require`, `--preload`, `eval`, `repl`, `git -c`/`--config-env`…).
+  - **Double contrôle humain (zéro déchiffrement avant accord)** :
+    - `--mock-decision allow|deny` ne déchiffre **jamais** aucun secret et n'exécute **jamais** aucune commande.
+    - Si un secret demandé manque : déclenche automatiquement la fenêtre native masquée `SecretPromptWindow` (`malo popup --stdio-secret-prompt`, pipe anonyme + nonce CSPRNG + validation stricte `DISPLAY`/`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`) où l'humain colle le secret (`Ctrl+V`) et choisit **Refuser (défaut)**, **Utiliser une fois** ou **Enregistrer & utiliser**.
+    - Si un secret existe déjà dans le coffre : déclenche `ApprovalPopupWindow` (`ApprovalKind::VaultExec`) **avant** de charger `vault.key` et de déchiffrer le moindre secret.
+  - **Nettoyage multi-encodages des sorties (`stdout`/`stderr`, borné 16 Mio, chemin rapide zéro allocation)** : masque automatiquement toute fuite du secret sous forme brute, Base64 (standard, sans padding, URL-safe), URL percent-encoded (majuscule et minuscule), échappée JSON, hexadécimal (minuscule/majuscule) et chaîne inversée → `[MALO-SECRET-MASQUÉ:<nom>]`, avec événement d'audit `secret_output_redacted` (`Alert`, `High`).
+  - **Limite résiduelle assumée** : si un programme autorisé exfiltre un secret vers le réseau ou le chiffre avec un algorithme personnalisé hors encodages usuels, le nettoyage de sortie seul ne peut le détecter — d'où l'approbation humaine obligatoire de la commande canonique exacte avant chaque exécution.
+- **Demande explicite de secret manquant (`malo vault request`)** : permet à un agent de demander la saisie et l'enregistrement chiffré d'un identifiant absent via `SecretPromptWindow` sans jamais recevoir sa valeur en retour.
+
+---
+
+## 10. Identité visuelle `malo gui` & `malo popup`
+
+- **Rendus 3D studio pré-calculés embarqués (`crates/malo-ui/assets/3d/`)** : 11 modèles `.glb` sélectionnés pré-rendus hors ligne (PBR Cook-Torrance/GGX + éclairage 3 points + suréchantillonnage 2× SSAA) en PNG RGBA transparents (**228 Kio au total** contre 612 Mio bruts, zéro dépendance 3D/GPU à l'exécution, intégrés statiquement via `@image-url`) :
+  - Mascotte « Malo » 3D (`mascot-fox.png`) combinée aux badges d'état 3D (`icon-shield.png`, `icon-timer.png`, `icon-alert.png`) pour les 4 états (`calm`, `question`, `shield`, `alert`).
+  - Icônes 3D contextuelles de navigation, en-têtes, niveaux de sécurité et pop-ups : `icon-folder.png`, `icon-ssh.png`, `icon-git.png`, `icon-vault.png`, `icon-key.png`, `icon-timer.png`, `icon-admin.png`, `icon-hazard.png`.
+- Thème clair et sombre adaptatif + bascule manuelle, typographie système native, espacements généreux, contraste WCAG AA, zéro gadget.
+- **7 vues complètes câblées à `malo-core`** : Accueil, Protection Fichiers & Dossiers, Garde SSH, **Coffre Secrets**, Gouvernance Dépôts, Journal d'Audit (avec filtre *Secrets*), Paramètres & Niveaux.
+- **`malo popup`** :
+  - `ApprovalPopupWindow` : compact, centré, toujours au premier plan, focus clavier initial sur **Refuser**, délai de grâce anti-validation réflexe (~500 ms) avant activation de **Autoriser**, barre de compte à rebours fluide, `reason_unverified` assaini et tronqué, motif optionnel de refus, refus automatique si `DISPLAY`/`WAYLAND_DISPLAY` absent (Linux) ou session non interactive sans serveur graphique (macOS/Windows).
+  - `SecretPromptWindow` (`--stdio-secret-prompt` / `--demo-secret`) : champ masqué (`input-type: password`), focus initial sur **Refuser**, délai anti-réflexe 500 ms, compte à rebours, choix `Utiliser une fois` / `Enregistrer & utiliser` / `Refuser`, effacement systématique du champ et des timers à la fermeture (`Drop`).
