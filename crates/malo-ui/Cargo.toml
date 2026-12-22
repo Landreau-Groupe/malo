@@ -1,0 +1,16 @@
+[package]
+name = "malo-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+malo-core.workspace = true
+malo-ipc.workspace = true
+malo-os.workspace = true
+
+[lints]
+workspace = true

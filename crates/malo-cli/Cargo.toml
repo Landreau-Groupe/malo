@@ -1,0 +1,25 @@
+[package]
+name = "malo-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "malo"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+malo-core.workspace = true
+malo-ipc.workspace = true
+malo-os.workspace = true
+malo-ui.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

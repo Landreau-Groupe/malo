@@ -1,0 +1,232 @@
+# Spécification d'architecture — Suite SI `malo`
+
+> **Statut** : Jalon 0 révisé (Fondations) · **Cible** : Binaire unique `malo` (Rust 2024 + Slint)  
+> **Posture** : 100 % déterministe, zéro IA/LLM, zéro appel réseau sortant, zéro télémétrie, zéro pilote noyau tiers.  
+> **Licence** : Code original sous `MIT OR Apache-2.0`. L'exécutable lié à Slint est distribuable selon la licence `LicenseRef-Slint-Royalty-free-2.0` (attribution requise dans les notices de distribution).
+
+---
+
+## 1. Principes directeurs et conformité
+
+`malo` applique les 7 principes de sécurité ANSSI v1.0 et répond aux catégories STRIDE du cadre ENISA v0.4 :
+
+1. **Défense en profondeur** : filtre lexical déterministe avant pop-up, canonisation `realpath` + contrôle `fstat`/`O_NOFOLLOW`, journal d'audit chaîné SHA-256, `manifest.sha256` sur les instructions IA et `malo.toml`.
+2. **Moindre privilège** : Niveau 1 portable sans élévation ; permissions `0700`/`0600` sur répertoires, sockets et journaux ; au Niveau 3, confinement systemd (`NoNewPrivileges`, `ProtectSystem`) et abandon de toutes les capabilities hors `CAP_SYS_ADMIN` requis par `fanotify`.
+3. **Échec sécurisé (fail-closed)** : timeout pop-up → refus, erreur de règle ou chemin non-UTF-8 → refus, absence de `DISPLAY`/`WAYLAND_DISPLAY` (Linux) ou session non interactive sans serveur graphique (macOS/Windows) pour `malo popup` → refus, `security_level = 3` sans backend actif → refus de démarrage (zéro rétrogradation silencieuse), profil SSH `prod` bloqué par défaut, focus clavier initial sur **Refuser**.
+4. **Séparation des privilèges** : seul `crates/malo-os` autorise des blocs `unsafe` minimaux documentés par `// SAFETY:`. Les crates `malo-core`, `malo-ipc`, `malo-ui` et `malo-cli` imposent `#![forbid(unsafe_code)]` et interdisent `print_stdout`/`print_stderr` (hors `malo-cli`).
+5. **Traçabilité inaltérable** : journal JSONL append-only chaîné par SHA-256 avec verrouillage concurrent (`flock` / `LockFileEx`), `O_APPEND | O_NOFOLLOW`, `0600`, `fsync` et rotation bornée.
+6. **Sobriété & transparence** : binaire unique `malo`, zéro dépendance réseau/WebView/IA (bloqué par `deny.toml`), zéro port TCP ouvert, renderer logiciel Slint unique (zéro dépendance OpenGL/GPU requise), initialisation paresseuse de la couche graphique uniquement pour `gui` et `popup`.
+7. **Vérification déterministe** : aucune heuristique probabiliste ; toutes les décisions de filtrage, de gouvernance et de politique sont reproductibles et testables.
+
+### Matrice STRIDE (ENISA v0.4) et limites résiduelles assumées
+
+| Catégorie | Menace ciblée | Parade implémentée | Limite résiduelle documentée |
+|---|---|---|---|
+| **S — Spoofing** | Usurpation IPC ou faux appelant dans le pop-up | Socket Unix `SO_PEERCRED` (Linux) / `getpeereid` (macOS) / Named Pipe `malo-<SID>` + `PIPE_REJECT_REMOTE_CLIENTS` + `FILE_FLAG_FIRST_PIPE_INSTANCE` + `GetNamedPipeClientProcessId` (Windows). **Les réponses `ApprovalResponse` ne transitent jamais par un socket filesystem** : uniquement via `socketpair` anonyme hérité par `malo popup` avec nonce CSPRNG. | Aux Niveaux 1/2 (même UID), un agent malveillant partageant l'UID utilisateur peut injecter des événements X11 ou modifier des fichiers utilisateur ; seul le Niveau 3 sépare les privilèges. `caller_cmd` (`argv[0]`/`PR_SET_NAME`) est affiché comme **non fiable**. |
+| **T — Tampering** | Altération de `AGENTS.md`/`CLAUDE.md`/`malo.toml`, d'`audit.jsonl`, ou contournement par symlink/`..`/hard link | `.malo/manifest.sha256` vérifié par `malo check` (LF/`/` normalisés, `O_NOFOLLOW`, rejet de symlinks parents) ; chaîne SHA-256 vérifiée par `malo audit verify` ; canonisation stricte + `O_NOFOLLOW` + écriture atomique. | Sans ancre externe (`audit_head` root-owned Niveau 3), une réécriture intégrale d'`audit.jsonl` ou du manifeste par un attaquant de même UID ne peut être détectée aux Niveaux 1/2. |
+| **R — Repudiation** | Contestation d'une lecture, écriture ou commande SSH | Journalisation UTC RFC 3339 chaînée SHA-256 (`seq`, acteur, cible, risque, décision, motif humain), verrouillée et synchronisée (`fsync`). | Si le disque est plein au Niveau 3, l'événement critique reste signalé sur `stderr` et en mémoire (`degraded_audit = true`). |
+| **I — Information Disclosure** | Fuite de secrets vers dépôt, logs ou sorties CI | Scanner `malo check` (aucune valeur brute de secret dans `text`/`json`/`sarif` : localisation, règle et empreinte SHA-256 tronquée uniquement) ; `malo guard` `read`/`write` ; assainissement des logs et erreurs. | Les fichiers lisibles via `/proc/<pid>/root`, `/proc/<pid>/fd/<n>`, `/proc/<pid>/environ`, `io_uring`, bind mounts ou hard links déjà créés hors chemin surveillé restent une limite connue documentée de `fanotify`. |
+| **D — Denial of Service** | Deadlock `fanotify`, saturation mémoire/FD/disque, avalanche SSH | Exclusions immuables OS + `(dev, ino)` binaire `malo` + PID démon/`popup` ; RAII `OwnedFd` sur `event.fd` ; kill-switch figé non configurable Niveau 3 ; plafond IPC 64 Kio + cap de connexions ; plafond SSH (5 commandes / 1 000 caractères) ; rotation d'audit. | `FAN_Q_OVERFLOW` arrive avec `fd == FAN_NOFD (-1)` (aucune réponse `FAN_DENY` possible) : déclenche alerte critique + mode dégradé documenté. |
+| **E — Elevation of Privilege** | Commandes obfusquées (`base64 -d \| sh`, `eval`, `-EncodedCommand`), écriture sur `prod` | Tokenizer lexical SSH POSIX fail-closed (ASCII strict, liste blanche de tokens sûrs, rejet de toute redirection/séparateur/substitution/pipe interpréteur), profil `prod` bloqué par défaut, règles Niveau 3 `root`/Admin lecture seule. | **Crash noyau `fanotify`** : en cas de mort brutale du démon (`SIGKILL`, OOM ou `panic = "abort"`), le noyau Linux libère les événements en attente en **fail-open** (limitation structurelle de `fanotify`). |
+
+---
+
+## 2. Architecture du workspace (binaire unique)
+
+```text
+malo (workspace Cargo — édition 2024)
+├── crates/malo-core   [#![forbid(unsafe_code)]]  Domaine pur, zéro dépendance OS/GUI
+├── crates/malo-os     [unsafe minimal // SAFETY:] Intégrations Linux (fanotify, SO_PEERCRED), macOS, Windows
+├── crates/malo-ipc    [#![forbid(unsafe_code)]]  IPC local authentifié, 0 port TCP
+├── crates/malo-ui     [#![forbid(unsafe_code)]]  Slint logiciel natif + mascotte SVG 4 états (init paresseuse)
+└── crates/malo-cli    [#![forbid(unsafe_code)]]  Point d'entrée unique : [[bin]] name = "malo"
+```
+
+### Graphe de dépendances interne (strictement acyclique)
+
+- `malo-core` → *(aucune dépendance workspace)*
+- `malo-os` → `malo-core` *(types d'erreurs et modèle de chemins uniquement)*
+- `malo-ipc` → `malo-core`, `malo-os` *(authentification pair OS, sécurité filesystem)*
+- `malo-ui` → `malo-core`, `malo-ipc`, `malo-os`, `slint`
+- `malo-cli` → `malo-core`, `malo-ipc`, `malo-os`, `malo-ui`, `clap`
+
+### Choix du renderer graphique & chargement CLI
+
+- `malo-ui` utilise uniquement `renderer-software` (avec `backend-default`, `accessibility`, `compat-1-2`) afin d'éviter la double empreinte `femtovg` + `software` et tout besoin de pilote OpenGL/EGL (fonctionnement garanti sous WSL2/VM sans GPU).
+- La couche Slint n'est instanciée que par `malo gui` et `malo popup` ; les sous-commandes CLI n'ouvrent aucune connexion display.
+- Le Jalon 5 vérifie explicitement `ldd target/release/malo` pour confirmer la compatibilité headless et mesure la taille binaire finale ainsi que la latence CLI.
+
+### Mode portable vs répertoires standards OS (anti-détournement)
+
+1. **Niveau 3** : l'auto-détection du mode portable est **interdite** (refus fail-closed si un `.malo-portable` ou `malo.toml` adjacent tente de prendre le pas).
+2. **Niveaux 1/2** : le mode portable est activé par `--portable` explicite, ou si `.malo-portable` ou `malo.toml` existe à côté de l'exécutable `malo`, **uniquement après validation** :
+   - chemin du dossier exécutable absolu, non symlink, détenu par `geteuid()` ou `root`, non group/world-writable (`mode & 0o022 == 0` sur Unix) ;
+   - idem pour `.malo-portable` et `malo.toml` ;
+   - dossier inscriptible (erreur actionnable explicite sinon).
+3. **Répertoires standards OS** (si non portable) :
+   - Linux : `$XDG_CONFIG_HOME/malo` (`~/.config/malo`), `$XDG_STATE_HOME/malo` (`~/.local/state/malo`), runtime `$XDG_RUNTIME_DIR/malo` avec repli sûr `$XDG_STATE_HOME/malo/runtime` (`0700`) si absent. Toute variable XDG doit être un chemin absolu, sans symlink, détenu par `geteuid()`/`root`, mode non group/world-writable — **zéro repli vers `/tmp`**.
+   - macOS : `~/Library/Application Support/Malo` (runtime : `.../Malo/runtime`, `0700`).
+   - Windows : `%APPDATA%\Malo` (runtime : `%LOCALAPPDATA%\Malo\runtime`).
+
+### Profil release optimisé taille & durcissement
+
+`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`, `overflow-checks = true`.  
+Note : `panic = "abort"` supprime l'unwinding (et les `Drop` sur panic) ; couplé à l'absence de `unwrap`/`expect`/`panic!` en production, il réduit la taille binaire et l'exposition à un état partiellement corrompu.
+
+---
+
+## 3. Les 3 niveaux de sécurité progressifs
+
+| Niveau | Nom | Privilèges | Effet OS | Capacités actives |
+|---|---|---|---|---|
+| **1** *(défaut)* | Portable | Utilisateur | Aucune modification système | `init`, `check`, `ssh`, `guard test-rule/dry-run`, `audit`, `gui`, `doctor` |
+| **2** | Renforcé | Utilisateur (opt-in) | Socket IPC `0600` dans dossier `0700`, hook `pre-commit` assisté, `chmod 700` sur dossiers protégés utilisateur | Niveau 1 + démon IPC local, pop-ups instantanés, audit chaîné continu |
+| **3** | Bouclier Système | Élévation explicite documentée | Scripts manuels générés (`docs/INSTALL_LEVEL3.md` / `malo level script`, **jamais exécutés par `malo`**, zéro `curl \| sh`/`eval`/`-EncodedCommand`) | Niveau 2 + interception réelle `read`/`write` (`fanotify` `FAN_OPEN_PERM` Linux/WSL2, broker ACL NTFS Windows, broker + Touch ID macOS), règles lecture seule `root`/Admin, kill-switch OS figé |
+
+Si `security_level = 3` est demandé sans backend OS actif, `malo` refuse de démarrer (fail-closed, aucune rétrogradation silencieuse vers Niveau 1/2).
+
+---
+
+## 4. Configuration (`malo.toml`, schéma strict `deny_unknown_fields`)
+
+```toml
+schema_version = 1   # Doit valoir exactement 1 (sinon rejet fail-closed)
+security_level = 1   # Borné à 1 | 2 | 3
+
+[guard]
+enabled = true
+timeout_seconds = 30     # Borné à 5..=120
+allow_ttl_seconds = 300  # Borné à 0..=900 (strictement en mémoire)
+exclusions = []          # Interdit : "/", "~", "**", chevauchement avec protected_dirs
+
+[[guard.protected_dirs]]
+path = "./tests/fixtures/protected" # Chemin relatif ancré au dossier de malo.toml (jamais CWD)
+actions = ["read", "write"]
+strict = true            # Défaut true si omis ; désactive allow_ttl_seconds
+label = "Dossier sensible"
+
+[[guard.protected_files]]
+glob = "**/.env"
+actions = ["read", "write"]
+strict = true
+label = "Fichiers d'environnement"
+
+[[guard.protected_files]]
+glob = "**/site_config.json"
+actions = ["read", "write"]
+strict = true
+label = "Configuration site"
+
+[ssh]
+max_commands = 5         # Plafond dur : 1..=5
+max_total_chars = 1000   # Plafond dur : 1..=1000
+allow_prod_readonly = false
+prod_readonly_allowlist = ["uptime", "df -h", "uname -a"]
+
+[[ssh.hosts]]
+alias = "dev-local"
+environment = "dev"      # Enum fermé : "dev" | "staging" | "prod" (inconnu -> rejet)
+target = "dev.example.invalid" # Sans "-" initial, sans espace, sans contrôle ni métacaractère shell
+```
+
+Le champ `killswitch_path` n'est **jamais** configurable par `malo.toml` afin d'interdire tout contournement fail-open par modification de configuration. Le mode portable est déterminé uniquement par `--portable` / sentinelle validée (aucun champ redondant `portable`).
+
+### Règles de résolution `malo guard`
+
+1. Rejet immédiat (fail-closed) si chemin vide, contient `\0`, dépasse `4 096` octets ou est non-UTF-8.
+2. Normalisation OS : sur Windows, retrait du préfixe verbatim `\\?\` standard renvoyé par `canonicalize` (rejet de `\\?\UNC\` et `\\.\`), résolution des noms courts 8.3 via `GetFinalPathNameByHandleW`, conversion `\` → `/`, rejet des flux ADS (`:` hors lettre de lecteur) et des points/espaces finaux ; matching `globset` **insensible à la casse** sur Windows et macOS, sensible à la casse sur Linux.
+3. Ancrage des chemins relatifs de `protected_dirs` sur le répertoire parent de `malo.toml`.
+4. Canonisation stricte (`realpath` + repli lexical sûr résolvant l'ancêtre existant le plus profond pour bloquer symlink parent + `..`). Sous `fanotify`, résolution depuis `event.fd` (`/proc/self/fd/<fd>`) + `fstat` ; distinction `read` vs `write` via `fcntl(event.fd, F_GETFL)` (`O_WRONLY | O_RDWR | O_TRUNC | O_APPEND`).
+5. **Exclusions immuables** (toujours fusionnées en interne, non surchargeables) :
+   - Linux : `(dev, ino)` du binaire `malo`, PID du démon et de ses enfants `malo popup`, `/usr/lib`, `/usr/lib64`, `/lib`, `/lib64`, `/usr/libexec`, `/usr/share`, `/etc/ld.so.cache`, `/etc/nsswitch.conf`, `/sys`, `/dev`, `/run/dbus`, socket Wayland/X11 du démon, et les chemins propres au démon (`audit.jsonl`, `malo.toml`, socket IPC). **Ne jamais poser `FAN_MARK_MOUNT` sur `procfs`** (la lecture de `/proc/self/fd/<fd>` par le démon reste couverte par l'exclusion de son propre PID).
+   - macOS : `/System`, `/Library/Frameworks`, `/usr/lib`, `/dev`, binaire `malo`, PID démon/`popup`, runtime propre.
+   - Windows : `C:\Windows`, `C:\Windows\System32`, binaire `malo`, PID démon/`popup`, runtime propre.
+6. **Kill-switch d'urgence (Niveau 3 uniquement, borné à `fanotify`)** — ne désactive **jamais** `malo ssh` ni `malo check` :
+   - Linux : `/run/malo/disable` (constante immuable). Ouverture `O_NOFOLLOW | O_RDONLY`, `fstat` (`S_ISREG`, `st_uid == 0`, `st_nlink == 1`, `mode & 0o022 == 0`), contrôle de chaque répertoire parent (aucun symlink, `st_uid == 0`, non group/world-writable).
+   - macOS : `/private/var/run/malo/disable` (`root:wheel`, `0644`/`0600`, parents `root`-owned `0755`).
+   - Windows : `%ProgramData%\Malo\disable` (DACL Administrateurs/SYSTEM uniquement, zéro droit d'écriture utilisateur).
+   - Journalisation `KILLSWITCH_ACTIVE` anti-flood (1 événement critique par transition/période).
+7. Évaluation `protected_dirs` (correspondance par composantes de chemin, jamais par préfixe texte brut : `/tmp/foo` ≠ `/tmp/foobar`) puis `protected_files` (`globset`). La règle la plus stricte l'emporte (`strict = true` prévaut).
+8. Cache temporaire `allow_ttl_seconds` : **uniquement en mémoire**, indexé par `(caller_identity, canonical_path, action)`, invalidé sur rechargement de configuration ou transition kill-switch, désactivé dès que `strict = true`.
+
+---
+
+## 5. Protocole IPC local & inspection du processus appelant (`malo-ipc` / `malo-os`)
+
+- **Direction client/serveur** :
+  - **Niveaux 1/2** : le démon utilisateur est serveur sur socket Unix `0600` (dans dossier `0700` sans symlink, créé sous `umask(0o177)`) ou Named Pipe Windows `\\.\pipe\malo-<SID>`.
+  - **Niveau 3** : le démon privilégié (`root`/Admin) possède le handle `fanotify`/broker et écoute sur un socket/pipe dédié aux seules requêtes de statut/rechargement. Pour toute approbation humaine, **le démon pose `O_CLOEXEC` sur tous ses descripteurs privilégiés, abaisse les privilèges (UID/GID utilisateur cible) et spawn `malo popup` avec uniquement l'extrémité d'un `socketpair` anonyme `AF_UNIX` (ou pipe anonyme Windows) et un nonce CSPRNG unique**. `malo popup` ne s'exécute jamais en `root`, et aucun `ApprovalResponse` n'est jamais accepté sur un socket exposé dans le système de fichiers.
+- **Durcissement transport (zéro port TCP)** :
+  - Linux : `getsockopt(SO_PEERCRED)` (`peer.uid == geteuid()`) + `pidfd_open` pour limiter la race de réutilisation de PID.
+  - macOS : `getpeereid()` (`peer_uid == geteuid()`).
+  - Windows : `\\.\pipe\malo-<SID>`, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, DACL SDDL explicite, `GetNamedPipeClientProcessId`.
+- **Trame** : préfixe `u32` big-endian + JSON UTF-8 compact (`#[serde(deny_unknown_fields)]`), `1 <= len <= 65_536`, profondeur JSON bornée (≤ 8), plafond de connexions concurrentes (8), rate limiting et timeouts stricts (`5` s contrôle, `timeout_seconds + 5` approbation).
+- **Inspection processus appelant** :
+  - Linux : `/proc/<pid>/cmdline` et `/proc/<pid>/status` (`PPid`, `Uid`, `Name`) + `pidfd_open` si disponible.
+  - macOS : `proc_pidinfo` / `sysctl` (abstraction dédiée dans `malo-os/src/macos.rs`).
+  - Windows : `OpenProcess` / `QueryFullProcessImageNameW` (abstraction dédiée dans `malo-os/src/windows.rs`).
+  - **Toute ligne de commande affichée est étiquetée non fiable** (modifiable par l'appelant via `argv[0]`/`PR_SET_NAME`).
+
+---
+
+## 6. Filtre SSH déterministe (`malo ssh`)
+
+`malo ssh` **ne lance jamais de shell local** et n'exécute jamais le binaire système `ssh` en mode `--dry-run` / `--mock-decision`. Lors d'une exécution réelle explicite ultérieure (hors tests automatisés), les arguments passeraient strictement avec les options avant `--` : `-o ClearAllForwardings=yes -o BatchMode=no -- <target>`.
+
+Avant tout affichage de pop-up (fail-closed) :
+1. Validation hôte : alias présent, `enum Environment { Dev, Staging, Prod }`, `target` valide (pas de `-` initial, espaces, `@` malformé, ni métacaractères).
+2. Limites dures : `1..=max_commands` (≤ 5), total cumulé `<= max_total_chars` (≤ 1 000).
+3. **ASCII imprimable strict** (`0x20..=0x7E`) : rejette octets NUL, contrôles C0/C1 (`0x80..=0x9F`), séquences ANSI, bidirectionnels Unicode (Trojan Source), zero-width (`\u{200B}..=\u{200D}`, `\u{FEFF}`, `\u{00AD}`), espaces Unicode (`\u{00A0}`, `\u{2028}`), homoglyphes et sauts de ligne.
+4. **Tokenizer lexical POSIX fail-closed** (et non simple liste noire texte) :
+   - rejette tout métacaractère ou construction shell : `;`, `&&`, `||`, `&`, `|&`, `>`, `>>`, `<`, `<<`, `<<<`, `$` (nu ou `$(`/`$'`/`${`), `` ` ``, `\`, `*`, `?`, `(`, `)`, `{`, `}`, `~`, `#`, `<(`, `>(`, quotes non fermées ;
+   - décompose chaque commande (et chaque segment séparé par `|` autorisé) en tokens bruts, **rejette toute quote (`'` ou `"`) présente dans un token de commande** avant normalisation `rsplit('/')` (interdit `"sh"`, `'s''h'`), et rejette tout basename correspondant à :
+     - interpréteurs / encodage / réseau : `base64`, `base32`, `xxd`, `eval`, `exec`, `source`, `.`, `sh`, `bash`, `zsh`, `dash`, `ash`, `fish`, `ksh`, `csh`, `pwsh`, `powershell`, `python*`, `perl*`, `ruby*`, `node`, `php*`, `lua*`, `tclsh`, `awk`, `gawk`, `mawk`, `busybox`, `openssl`, `gzip`, `gunzip`, `curl`, `wget`, `nc`, `netcat`, `socat`, `xargs` ;
+     - wrappers (rejet direct) : `command`, `builtin`, `nohup`, `setsid`, `timeout`, `nice`, `stdbuf`, `env`, `sudo`, `su`, `pkexec`, `doas`, `ssh`, `scp`, `sshm`, `watch` ;
+     - options dangereuses contextuelles : `printf` (si séquence `\x`/`\u`/`%b`), `find` (si `-exec`/`-execdir`/`-ok`/`-okdir`/`-delete`), `sed` (si drapeau ou commande `e`), `tar` (si `--checkpoint-action`).
+   - *(Note : `docker exec` ou `cat source.txt` ne sont pas bloqués à tort car seul le token de commande initial ou après pipe est vérifié contre les noms interdits.)*
+5. Classification du risque : `LECTURE`, `ÉCRITURE`, `DANGEREUX` (maximum du lot). Toute commande `LECTURE` visant des secrets (`.ssh`, `.env`, `site_config.json`, `*.pem`, `*.key`, `env`, `printenv`, `/proc/*/environ`) est **promue `DANGEREUX`**.
+6. Politique `prod` : refus systématique par défaut ; autorisable uniquement si `allow_prod_readonly = true`, que chaque commande figure exactement dans `prod_readonly_allowlist`, est classée `LECTURE` (non promue `DANGEREUX`).
+7. Présentation pop-up : commandes brutes numérotées en premier plan ; motif de l'agent isolé dans un encart secondaire libellé *« Déclaration de l'appelant — non vérifiée »*.
+
+---
+
+## 7. Journal d'audit chaîné SHA-256 (`malo audit`)
+
+- **Formule canonique exacte** :
+  ```text
+  entry_hash = hex_lower(SHA-256(prev_hash_hex || "\n" || compact_ordered_json_without_entry_hash))
+  ```
+  Ordre fixe des champs JSON (sérialisation struct compacte sans espaces) : `seq`, `timestamp`, `category`, `action`, `decision`, `target`, `actor`, `risk`, `detail`, `prev_hash`. Genèse : 64 caractères `'0'`.
+- **Intégrité I/O** : ouverture `O_APPEND | O_NOFOLLOW | O_CREAT` (`0600`), verrouillage exclusif multi-processus (`flock` Unix / `LockFileEx` Windows), `fsync` après chaque écriture, rotation bornée (défaut `10 Mio`, conservation de la tête `audit_head` scellée ; ancre root-owned recommandée au Niveau 3).
+- **Assainissement** : suppression des caractères de contrôle, ANSI et bidi, masquage de motifs secrets, troncature bornée (`target` ≤ 1 024, `actor` ≤ 256, `detail` ≤ 1 024 octets).
+- **Export CSV** : RFC 4180 + neutralisation des formules tableur en préfixant par `'` toute valeur commençant (après espaces initiaux éventuels) par `=`, `+`, `-`, `@`, `\t`, `\r`, `\n` ou `|`.
+
+---
+
+## 8. Gouvernance multi-IA (`malo init`), contrôle (`malo check`) et diagnostic (`malo doctor`)
+
+- **Détection déterministe** : `Cargo.toml`, `package.json`, `pyproject.toml`, `hooks.py` (Frappe), `docker-compose*.yml`, `go.mod`, `.github/workflows/`.
+- **Source canonique** : `.malo/rules.md`. Adaptateurs gérés par balises `<!-- malo:begin -->` … `<!-- malo:end -->` (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/malo.mdc`, `.github/copilot-instructions.md`).
+- **Intégrité des balises** : balises dupliquées, inversées ou non fermées → erreur explicite sans écrasement destructeur ; présence éventuelle de directives contradictoires hors balises signalée en avertissement par `malo check`.
+- **Sécurité des écritures** : rejet des symlinks (fichiers et répertoires parents), ouverture `O_NOFOLLOW`, écriture atomique (`create_new` + `fsync` + `rename`).
+- **`.malo/manifest.sha256`** : chemins relatifs normalisés `/`, contenu normalisé `LF` (compatibilité Windows `core.autocrlf`), scellant `.malo/rules.md`, tous les adaptateurs générés, et `malo.toml` s'il existe dans le dépôt.
+- **`malo check`** : vérifie le manifeste, les secrets (clés privées, tokens, `.env` non ignoré, haute entropie — **zéro valeur brute dans les sorties `text`/`json`/`sarif`**, uniquement fichier, ligne, règle et empreinte SHA-256 tronquée), les commandes obfusquées et les symlinks sortants.
+- **`malo doctor`** : vérifie permissions des dossiers protégés, clés prod exposées en clair, support `fanotify` et `CONFIG_FANOTIFY_ACCESS_PERMISSIONS` sur Linux/WSL2, état du niveau actif, intégrité de l'audit et disponibilité de l'affichage graphique.
+
+### Tableau unique des codes de retour CLI
+
+| Code | Signification |
+|---|---|
+| `0` | Succès / aucune alerte / décision autorisée |
+| `1` | Alerte de sécurité (`check`, `audit verify`), règle refusée (`guard test-rule`) ou blocage pré-pop-up (`ssh`) |
+| `2` | Erreur de configuration, d'arguments, de permission, de schéma ou d'environnement |
+| `3` | Refus explicite de l'opérateur humain (ou timeout) dans `malo ssh exec` |
+
+---
+
+## 9. Identité visuelle `malo gui` & `malo popup`
+
+- Mascotte vectorielle SVG géométrique « Malo » embarquée statiquement (`@image-url`, zéro lecture disque à l'exécution) en 4 états : `calm`, `question`, `shield`, `alert`.
+- Thème clair et sombre adaptatif + bascule manuelle, typographie système native, espacements généreux, zéro gadget.
+- **6 vues complètes câblées à `malo-core`** : Accueil, Protection Fichiers & Dossiers, Garde SSH, Gouvernance Dépôts, Journal d'Audit, Paramètres & Niveaux.
+- **`malo popup`** : compact, centré, toujours au premier plan, focus clavier initial sur **Refuser**, délai de grâce anti-validation réflexe (~500 ms) avant activation de **Autoriser**, barre de compte à rebours fluide, `reason_unverified` assaini et tronqué, motif optionnel de refus, refus automatique si `DISPLAY`/`WAYLAND_DISPLAY` absent (Linux) ou session non interactive sans serveur graphique (macOS/Windows).
