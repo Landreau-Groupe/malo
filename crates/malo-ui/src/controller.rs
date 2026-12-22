@@ -1,0 +1,1136 @@
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+
+use malo_core::audit::{
+    AuditCategory, AuditDecision, AuditEntry, AuditEventInput, AuditRisk, export_csv, export_json,
+};
+use malo_core::check::{Severity, run_check};
+use malo_core::config::{
+    AccessKind, DirRule, Environment, FileRule, MAX_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS,
+    MaloConfig, SshHost,
+};
+use malo_core::error::{MaloError, Result};
+use malo_core::init::{InitProfile, TargetKind, apply_init_with, plan_init};
+use malo_core::ipc_proto::ApprovalDecision;
+use malo_core::levels::{SecurityLevel, preview_transition};
+use malo_core::paths::OsPathFlavor;
+use malo_core::policy::{GuardPolicy, PolicyDecision};
+use malo_core::sanitize::strip_unsafe_display_chars;
+use malo_core::ssh::{SshFilterOutcome, evaluate_ssh_request};
+use malo_os::fs_safe::{
+    append_audit_entry, read_regular_bounded, verify_audit_files, write_atomic_nofollow,
+};
+use malo_os::{AppPaths, PlatformInfo};
+use slint::{ComponentHandle, ModelRc, VecModel};
+
+use crate::popup::ActivePopup;
+use crate::{AuditRow, FindingRow, HostRow, MaloMainWindow, RuleRow};
+
+const MAX_DISPLAY_AUDIT_ROWS: usize = 100;
+const MAX_RECENT_OVERVIEW_ROWS: usize = 20;
+
+fn safe_err(err: &MaloError) -> String {
+    strip_unsafe_display_chars(&err.to_string())
+}
+
+fn category_label_fr(cat: AuditCategory) -> &'static str {
+    match cat {
+        AuditCategory::Guard => "Fichiers",
+        AuditCategory::Ssh => "SSH",
+        AuditCategory::Level => "Niveau",
+        AuditCategory::Check => "Intégrité",
+        AuditCategory::Init => "Init",
+        AuditCategory::System => "Système",
+    }
+}
+
+fn decision_label_fr(dec: AuditDecision) -> &'static str {
+    match dec {
+        AuditDecision::Allow => "Autorisé",
+        AuditDecision::Deny => "Refus",
+        AuditDecision::Alert => "Alerte",
+        AuditDecision::Info => "Info",
+    }
+}
+
+fn severity_label_fr(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Critical => "Critique",
+        Severity::High => "Élevé",
+        Severity::Medium => "Moyen",
+        Severity::Low => "Faible",
+    }
+}
+
+fn approval_decision_fr(dec: ApprovalDecision) -> &'static str {
+    match dec {
+        ApprovalDecision::Deny => "Refusé",
+        ApprovalDecision::AllowOnce => "Autorisé une fois",
+        ApprovalDecision::AllowTtl => "Autorisé temporairement",
+    }
+}
+
+struct UiState {
+    paths: AppPaths,
+    flavor: OsPathFlavor,
+    config: MaloConfig,
+    /// When set, `malo.toml` existed on disk but failed validation/reading — UI stays read-only!
+    config_load_error: Option<String>,
+    audit_filter: String,
+    audit_cache: Vec<AuditEntry>,
+    audit_ok: bool,
+    audit_status_detail: String,
+    has_gui_session: bool,
+    active_popup: Option<ActivePopup>,
+}
+
+/// Loads `malo.toml` strictly: ONLY `ErrorKind::NotFound` falls back to `MaloConfig::default()`.
+/// Any symlink, permission error, oversize file, or invalid TOML returns `Err` (never silently
+/// overwritten by defaults!).
+fn load_config_strict(paths: &AppPaths) -> Result<MaloConfig> {
+    match std::fs::symlink_metadata(&paths.config_file) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(MaloConfig::default()),
+        Err(err) => {
+            return Err(MaloError::io(
+                format!(
+                    "stat de {}",
+                    strip_unsafe_display_chars(&paths.config_file.display().to_string())
+                ),
+                err,
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(MaloError::SymlinkRejected(paths.config_file.clone()));
+        }
+        Ok(_) => {}
+    }
+    let text = read_regular_bounded(
+        &paths.config_file,
+        malo_core::config::MAX_CONFIG_FILE_BYTES,
+    )?;
+    MaloConfig::from_toml_str(&text)
+}
+
+impl UiState {
+    fn save_config(&mut self, action: &str, detail: &str) -> Result<Option<String>> {
+        if let Some(ref err_msg) = self.config_load_error {
+            return Err(MaloError::Config(format!(
+                "configuration en lecture seule (fichier existant invalide : {err_msg})"
+            )));
+        }
+        self.config.validate(self.flavor)?;
+        let toml = self.config.to_toml_string()?;
+        write_atomic_nofollow(&self.paths.config_file, &toml, false)?;
+        let audit_warn = match append_audit_entry(
+            &self.paths.audit_file,
+            &self.paths.audit_anchor_file,
+            &AuditEventInput {
+                category: AuditCategory::System,
+                action,
+                decision: AuditDecision::Info,
+                target: &self.paths.config_file.display().to_string(),
+                actor: "gui",
+                risk: AuditRisk::Low,
+                detail,
+            },
+        ) {
+            Ok(_) => None,
+            Err(err) => {
+                self.audit_ok = false;
+                self.audit_status_detail = format!("Échec écriture audit : {}", safe_err(&err));
+                Some(self.audit_status_detail.clone())
+            }
+        };
+        self.reload_audit_cache();
+        Ok(audit_warn)
+    }
+
+    fn reload_audit_cache(&mut self) {
+        match verify_audit_files(
+            &self.paths.audit_file,
+            &self.paths.audit_state_file,
+            &self.paths.audit_anchor_file,
+        ) {
+            Ok(rep) => {
+                self.audit_ok = rep.ok;
+                self.audit_status_detail = if rep.ok {
+                    format!(
+                        "Chaîne vérifiée ({} entrée(s), tête {})",
+                        rep.entries_checked,
+                        rep.head_hash.get(..12).unwrap_or(&rep.head_hash)
+                    )
+                } else {
+                    format!(
+                        "ALTÉRATION DÉTECTÉE : {}",
+                        strip_unsafe_display_chars(
+                            rep.reason.as_deref().unwrap_or("chaîne invalide")
+                        )
+                    )
+                };
+            }
+            Err(err) => {
+                self.audit_ok = false;
+                self.audit_status_detail = format!("Erreur lecture audit : {}", safe_err(&err));
+            }
+        }
+
+        let content = read_regular_bounded(
+            &self.paths.audit_file,
+            malo_core::audit::MAX_AUDIT_FILE_BYTES.saturating_mul(2),
+        )
+        .unwrap_or_default();
+        self.audit_cache = content
+            .lines()
+            .filter_map(|l| {
+                let t = l.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    malo_core::audit::deserialize_entry_jsonl(t).ok()
+                }
+            })
+            .collect();
+    }
+
+    fn build_snapshot(&self) -> ViewSnapshot {
+        let level = self.config.security_level;
+        let rules_count = self
+            .config
+            .guard
+            .protected_dirs
+            .len()
+            .saturating_add(self.config.guard.protected_files.len());
+
+        let mut rule_rows = Vec::with_capacity(rules_count);
+        for (idx, d) in self.config.guard.protected_dirs.iter().enumerate() {
+            rule_rows.push(RuleRow {
+                index: i32::try_from(idx).unwrap_or(0),
+                kind: "dossier".into(),
+                pattern: strip_unsafe_display_chars(&d.path).into(),
+                label: strip_unsafe_display_chars(&d.label).into(),
+                strict: d.strict,
+            });
+        }
+        for (idx, f) in self.config.guard.protected_files.iter().enumerate() {
+            rule_rows.push(RuleRow {
+                index: i32::try_from(idx).unwrap_or(0),
+                kind: "glob".into(),
+                pattern: strip_unsafe_display_chars(&f.glob).into(),
+                label: strip_unsafe_display_chars(&f.label).into(),
+                strict: f.strict,
+            });
+        }
+
+        let host_rows: Vec<HostRow> = self
+            .config
+            .ssh
+            .hosts
+            .iter()
+            .enumerate()
+            .map(|(idx, h)| HostRow {
+                index: i32::try_from(idx).unwrap_or(0),
+                alias: strip_unsafe_display_chars(&h.alias).into(),
+                environment: h.environment.as_str().into(),
+                target: strip_unsafe_display_chars(&h.target).into(),
+            })
+            .collect();
+
+        let to_audit_row = |e: &AuditEntry| AuditRow {
+            seq: e.seq.to_string().into(),
+            time: strip_unsafe_display_chars(&e.timestamp).into(),
+            category: category_label_fr(e.category).into(),
+            decision: decision_label_fr(e.decision).into(),
+            risk: e.risk.as_str().into(),
+            target: strip_unsafe_display_chars(&e.target).into(),
+            detail: strip_unsafe_display_chars(&e.detail).into(),
+        };
+
+        let recent_rows: Vec<AuditRow> = self
+            .audit_cache
+            .iter()
+            .rev()
+            .take(MAX_RECENT_OVERVIEW_ROWS)
+            .map(to_audit_row)
+            .collect();
+
+        // Filter BEFORE truncating to 100 rows so older SSH/Check events remain visible!
+        let filtered_rows: Vec<AuditRow> = self
+            .audit_cache
+            .iter()
+            .rev()
+            .filter(|e| self.audit_filter == "all" || e.category.as_str() == self.audit_filter)
+            .take(MAX_DISPLAY_AUDIT_ROWS)
+            .map(to_audit_row)
+            .collect();
+
+        let mascot_state = if !self.audit_ok || self.config_load_error.is_some() {
+            "alert"
+        } else if level == SecurityLevel::Portable {
+            "calm"
+        } else {
+            "shield"
+        };
+
+        ViewSnapshot {
+            security_level: i32::from(level.as_u8()),
+            level_label: level.label_fr(),
+            portable: self.paths.portable,
+            timeout_str: self.config.guard.timeout_seconds.to_string(),
+            rules_count: i32::try_from(rules_count).unwrap_or(0),
+            rule_rows,
+            host_rows,
+            audit_ok: self.audit_ok,
+            audit_status_label: if self.audit_ok {
+                "Chaîne vérifiée"
+            } else {
+                "Altération détectée"
+            },
+            mascot_state,
+            recent_rows,
+            filtered_rows,
+        }
+    }
+}
+
+struct ViewSnapshot {
+    security_level: i32,
+    level_label: &'static str,
+    portable: bool,
+    timeout_str: String,
+    rules_count: i32,
+    rule_rows: Vec<RuleRow>,
+    host_rows: Vec<HostRow>,
+    audit_ok: bool,
+    audit_status_label: &'static str,
+    mascot_state: &'static str,
+    recent_rows: Vec<AuditRow>,
+    filtered_rows: Vec<AuditRow>,
+}
+
+fn apply_snapshot(ui: &MaloMainWindow, snap: ViewSnapshot) {
+    ui.set_security_level(snap.security_level);
+    ui.set_level_label(snap.level_label.into());
+    ui.set_mode_label(
+        if snap.portable {
+            "Mode portable (local)"
+        } else {
+            "Mode standard OS"
+        }
+        .into(),
+    );
+    ui.set_timeout_input(snap.timeout_str.into());
+    ui.set_rules_count(snap.rules_count);
+    ui.set_guard_rules(ModelRc::new(VecModel::from(snap.rule_rows)));
+    ui.set_ssh_hosts(ModelRc::new(VecModel::from(snap.host_rows)));
+    ui.set_audit_ok(snap.audit_ok);
+    ui.set_audit_status_label(snap.audit_status_label.into());
+    ui.set_mascot_state(snap.mascot_state.into());
+    ui.set_recent_audit_rows(ModelRc::new(VecModel::from(snap.recent_rows)));
+    ui.set_audit_rows(ModelRc::new(VecModel::from(snap.filtered_rows)));
+}
+
+fn format_level_preview(from: SecurityLevel, to: SecurityLevel) -> String {
+    let preview = preview_transition(from, to);
+    let mut lines = vec![format!(
+        "Transition : Niveau {} ({}) → Niveau {} ({})",
+        from.as_u8(),
+        from.label_fr(),
+        to.as_u8(),
+        to.label_fr()
+    )];
+    if !preview.automatic_changes.is_empty() {
+        lines.push("\nChangements automatiques :".to_owned());
+        for c in preview.automatic_changes {
+            lines.push(format!("  • {c}"));
+        }
+    }
+    if !preview.manual_steps.is_empty() {
+        lines.push("\nÉtapes manuelles requises (aucune élévation auto) :".to_owned());
+        for s in preview.manual_steps {
+            lines.push(format!("  • {s}"));
+        }
+    }
+    if !preview.warnings.is_empty() {
+        lines.push("\nAvertissements :".to_owned());
+        for w in preview.warnings {
+            lines.push(format!("  ⚠ {w}"));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Wires all 6 views of `MaloMainWindow` directly to `malo-core` and `malo-os`.
+///
+/// # Errors
+/// Returns an error only if critical initialization fails.
+pub fn wire_main_window(
+    ui: &MaloMainWindow,
+    paths: &AppPaths,
+    platform: &PlatformInfo,
+) -> Result<()> {
+    let (config, config_load_error) = match load_config_strict(paths) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => (MaloConfig::default(), Some(safe_err(&err))),
+    };
+    let initial_level = config.security_level;
+    let mut ui_state = UiState {
+        paths: paths.clone(),
+        flavor: platform.flavor,
+        config,
+        config_load_error: config_load_error.clone(),
+        audit_filter: "all".to_owned(),
+        audit_cache: Vec::new(),
+        audit_ok: true,
+        audit_status_detail: String::new(),
+        has_gui_session: platform.has_gui_session,
+        active_popup: None,
+    };
+    ui_state.reload_audit_cache();
+    let initial_snap = ui_state.build_snapshot();
+    let state = Rc::new(RefCell::new(ui_state));
+
+    let wsl_tag = if platform.is_wsl2 { " (WSL2)" } else { "" };
+    ui.set_platform_summary(
+        format!(
+            "Système : {}{wsl_tag} · Dossier config : {}",
+            platform.os_name,
+            strip_unsafe_display_chars(&paths.config_dir.display().to_string())
+        )
+        .into(),
+    );
+    ui.set_selected_preview_level(i32::from(initial_level.as_u8()));
+    ui.set_level_preview_text(format_level_preview(initial_level, initial_level).into());
+    apply_snapshot(ui, initial_snap);
+    if let Some(err_msg) = config_load_error {
+        ui.set_status_banner(
+            format!("ALERTE : malo.toml existant invalide (mode lecture seule activé) : {err_msg}")
+                .into(),
+        );
+    }
+
+    wire_guard_callbacks(ui, &state);
+    wire_ssh_callbacks(ui, &state);
+    wire_governance_callbacks(ui, &state);
+    wire_audit_callbacks(ui, &state);
+    wire_settings_callbacks(ui, &state);
+    Ok(())
+}
+
+fn wire_guard_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    wire_guard_add_callback(ui, state);
+    wire_guard_remove_callback(ui, state);
+    wire_guard_test_callback(ui, state);
+}
+
+fn wire_guard_add_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_add_guard_rule(move |value, label, is_glob, strict| {
+        let val = value.trim().to_owned();
+        let lbl = label.trim().to_owned();
+        let (msg, clear_inputs, snap) = {
+            let mut s = st.borrow_mut();
+            let detail = format!("ajout règle {} '{}'", if is_glob { "glob" } else { "dossier" }, val);
+            if is_glob {
+                s.config.guard.protected_files.push(FileRule {
+                    glob: val,
+                    actions: vec![AccessKind::Read, AccessKind::Write],
+                    strict,
+                    label: lbl,
+                });
+            } else {
+                s.config.guard.protected_dirs.push(DirRule {
+                    path: val,
+                    actions: vec![AccessKind::Read, AccessKind::Write],
+                    strict,
+                    label: lbl,
+                });
+            }
+            let (msg, ok) = match s.save_config("guard_rule_add", &detail) {
+                Ok(None) => ("Règle enregistrée.".to_owned(), true),
+                Ok(Some(warn)) => (format!("Règle enregistrée — ALERTE {warn}"), true),
+                Err(err) => {
+                    if is_glob {
+                        let _ = s.config.guard.protected_files.pop();
+                    } else {
+                        let _ = s.config.guard.protected_dirs.pop();
+                    }
+                    (format!("Refus : {}", safe_err(&err)), false)
+                }
+            };
+            (msg, ok, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(msg.into());
+            if clear_inputs {
+                w.set_new_rule_value("".into());
+                w.set_new_rule_label("".into());
+            }
+            apply_snapshot(&w, snap);
+        }
+    });
+}
+
+fn wire_guard_remove_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_remove_guard_rule(move |kind, index| {
+        let result = {
+            let mut s = st.borrow_mut();
+            let Ok(idx) = usize::try_from(index) else {
+                return;
+            };
+            let msg = if kind == "dossier" && idx < s.config.guard.protected_dirs.len() {
+                let removed = s.config.guard.protected_dirs.remove(idx);
+                let detail = format!("retrait dossier '{}'", removed.path);
+                match s.save_config("guard_rule_remove", &detail) {
+                    Ok(None) => "Règle dossier retirée.".to_owned(),
+                    Ok(Some(warn)) => format!("Règle dossier retirée — ALERTE {warn}"),
+                    Err(err) => {
+                        s.config.guard.protected_dirs.insert(idx, removed);
+                        format!("Erreur (annulé) : {}", safe_err(&err))
+                    }
+                }
+            } else if kind == "glob" && idx < s.config.guard.protected_files.len() {
+                let removed = s.config.guard.protected_files.remove(idx);
+                let detail = format!("retrait glob '{}'", removed.glob);
+                match s.save_config("guard_rule_remove", &detail) {
+                    Ok(None) => "Règle glob retirée.".to_owned(),
+                    Ok(Some(warn)) => format!("Règle glob retirée — ALERTE {warn}"),
+                    Err(err) => {
+                        s.config.guard.protected_files.insert(idx, removed);
+                        format!("Erreur (annulé) : {}", safe_err(&err))
+                    }
+                }
+            } else {
+                return;
+            };
+            (msg, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(result.0.into());
+            apply_snapshot(&w, result.1);
+        }
+    });
+}
+
+fn wire_guard_test_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_test_guard_rule(move |raw_path, is_write| {
+        let (verdict, is_protected) = {
+            let s = st.borrow();
+            let action = if is_write {
+                AccessKind::Write
+            } else {
+                AccessKind::Read
+            };
+            match GuardPolicy::compile(&s.config, &s.paths.config_dir, &[], s.flavor) {
+                Err(err) => (format!("Erreur config : {}", safe_err(&err)), true),
+                Ok(policy) => match policy.evaluate(Path::new(raw_path.trim()), action) {
+                    PolicyDecision::Protected {
+                        rule_label, strict, ..
+                    } => (
+                        format!(
+                            "PROTÉGÉ ({}) · règle : {}",
+                            if strict { "strict" } else { "TTL" },
+                            strip_unsafe_display_chars(&rule_label)
+                        ),
+                        true,
+                    ),
+                    PolicyDecision::DenyError { reason } => {
+                        (format!("REFUS : {}", strip_unsafe_display_chars(&reason)), true)
+                    }
+                    PolicyDecision::Excluded { reason } => {
+                        (format!("EXCLU : {}", strip_unsafe_display_chars(&reason)), false)
+                    }
+                    PolicyDecision::Allow { reason } => {
+                        (format!("AUTORISÉ : {}", strip_unsafe_display_chars(&reason)), false)
+                    }
+                },
+            }
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_rule_test_verdict(verdict.into());
+            w.set_rule_test_protected(is_protected);
+        }
+    });
+}
+
+fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_add_ssh_host(move |alias, env_s, target| {
+        let env = match env_s.trim().to_ascii_lowercase().as_str() {
+            "dev" => Environment::Dev,
+            "staging" => Environment::Staging,
+            "prod" => Environment::Prod,
+            _ => {
+                if let Some(w) = weak.upgrade() {
+                    w.set_status_banner(
+                        "Environnement invalide : attendu dev, staging ou prod.".into(),
+                    );
+                }
+                return;
+            }
+        };
+        let (msg, clear_inputs, snap) = {
+            let mut s = st.borrow_mut();
+            let detail = format!("ajout hôte SSH '{}' ({})", alias.trim(), env.as_str());
+            s.config.ssh.hosts.push(SshHost {
+                alias: alias.trim().to_owned(),
+                environment: env,
+                target: target.trim().to_owned(),
+            });
+            let (msg, ok) = match s.save_config("ssh_host_add", &detail) {
+                Ok(None) => ("Hôte SSH enregistré.".to_owned(), true),
+                Ok(Some(warn)) => (format!("Hôte SSH enregistré — ALERTE {warn}"), true),
+                Err(err) => {
+                    let _ = s.config.ssh.hosts.pop();
+                    (format!("Refus : {}", safe_err(&err)), false)
+                }
+            };
+            (msg, ok, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(msg.into());
+            if clear_inputs {
+                w.set_new_host_alias("".into());
+                w.set_new_host_target("".into());
+            }
+            apply_snapshot(&w, snap);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_remove_ssh_host(move |index| {
+        let result = {
+            let mut s = st.borrow_mut();
+            let Ok(idx) = usize::try_from(index) else {
+                return;
+            };
+            if idx >= s.config.ssh.hosts.len() {
+                return;
+            }
+            let removed = s.config.ssh.hosts.remove(idx);
+            let detail = format!("retrait hôte SSH '{}'", removed.alias);
+            let msg = match s.save_config("ssh_host_remove", &detail) {
+                Ok(None) => "Hôte SSH retiré.".to_owned(),
+                Ok(Some(warn)) => format!("Hôte SSH retiré — ALERTE {warn}"),
+                Err(err) => {
+                    s.config.ssh.hosts.insert(idx, removed);
+                    format!("Erreur (annulé) : {}", safe_err(&err))
+                }
+            };
+            (msg, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(result.0.into());
+            apply_snapshot(&w, result.1);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_simulate_ssh(move |alias, command| {
+        let (msg, blocked) = {
+            let s = st.borrow();
+            let cmds = vec![command.to_string()];
+            match evaluate_ssh_request(&s.config.ssh, alias.trim(), "simulation UI", &cmds) {
+                SshFilterOutcome::Blocked { reason } => {
+                    (format!("BLOQUÉ : {}", strip_unsafe_display_chars(&reason)), true)
+                }
+                SshFilterOutcome::AllowedForApproval(req) => (
+                    format!(
+                        "ÉLIGIBLE AU POP-UP · risque : {} · env : {}",
+                        req.overall_risk.label_fr(),
+                        req.environment.as_str()
+                    ),
+                    false,
+                ),
+            }
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_sim_result(msg.into());
+            w.set_sim_blocked(blocked);
+        }
+    });
+}
+
+fn wire_governance_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    wire_gov_preview_callback(ui);
+    wire_gov_apply_callback(ui, state);
+    wire_gov_check_callback(ui, state);
+}
+
+fn wire_gov_preview_callback(ui: &MaloMainWindow) {
+    let weak = ui.as_weak();
+    ui.on_preview_init(move |repo, strict| {
+        let profile = if strict {
+            InitProfile::Strict
+        } else {
+            InitProfile::Standard
+        };
+        let msg = match plan_init(Path::new(repo.trim()), &TargetKind::all(), profile, false) {
+            Ok(plan) => {
+                let files: Vec<String> = plan.writes.iter().map(|w| w.rel_path.clone()).collect();
+                format!(
+                    "Dry-run : {} stack(s), {} fichier(s) planifié(s) : {}",
+                    plan.stacks.len(),
+                    files.len(),
+                    files.join(", ")
+                )
+            }
+            Err(err) => format!("Erreur prévisualisation : {}", safe_err(&err)),
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_gov_summary(msg.into());
+        }
+    });
+}
+
+fn wire_gov_apply_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_apply_init(move |repo, strict| {
+        let profile = if strict {
+            InitProfile::Strict
+        } else {
+            InitProfile::Standard
+        };
+        let (msg, snap) = {
+            let mut s = st.borrow_mut();
+            let msg = match plan_init(Path::new(repo.trim()), &TargetKind::all(), profile, false)
+                .and_then(|plan| {
+                    let count = plan.writes.len();
+                    apply_init_with(&plan, write_atomic_nofollow)?;
+                    Ok(count)
+                }) {
+                Ok(count) => {
+                    let audit_res = append_audit_entry(
+                        &s.paths.audit_file,
+                        &s.paths.audit_anchor_file,
+                        &AuditEventInput {
+                            category: AuditCategory::Init,
+                            action: "init_sync",
+                            decision: AuditDecision::Info,
+                            target: repo.trim(),
+                            actor: "gui",
+                            risk: AuditRisk::Low,
+                            detail: "synchronisation gouvernance multi-IA",
+                        },
+                    );
+                    s.reload_audit_cache();
+                    match audit_res {
+                        Ok(_) => format!(
+                            "{count} fichier(s) de gouvernance synchronisé(s) et scellé(s)."
+                        ),
+                        Err(err) => format!(
+                            "{count} fichier(s) synchronisé(s) — ALERTE audit : {}",
+                            safe_err(&err)
+                        ),
+                    }
+                }
+                Err(err) => format!("Échec init : {}", safe_err(&err)),
+            };
+            (msg, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_gov_summary(msg.into());
+            apply_snapshot(&w, snap);
+        }
+    });
+}
+
+fn wire_gov_check_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_run_check(move |repo| {
+        let res = run_check(Path::new(repo.trim()), None);
+        let fallback_mascot = st.borrow().build_snapshot().mascot_state;
+        match res {
+            Ok(report) => {
+                let rows: Vec<FindingRow> = report
+                    .findings
+                    .iter()
+                    .map(|f| FindingRow {
+                        severity: severity_label_fr(f.severity).into(),
+                        rule_id: f.rule_id.clone().into(),
+                        location: format!("{}:{}", strip_unsafe_display_chars(&f.path), f.line).into(),
+                        message: strip_unsafe_display_chars(&f.message).into(),
+                        fingerprint: f.fingerprint.clone().into(),
+                    })
+                    .collect();
+                let summary = format!(
+                    "Check : {} fichier(s) analysé(s), manifeste = {}, {} alerte(s).",
+                    report.scanned_files,
+                    if report.manifest_checked { "oui" } else { "non" },
+                    report.findings.len()
+                );
+                let next_mascot = if report.findings.is_empty() {
+                    fallback_mascot
+                } else {
+                    "alert"
+                };
+                if let Some(w) = weak.upgrade() {
+                    w.set_gov_summary(summary.into());
+                    w.set_check_findings(ModelRc::new(VecModel::from(rows)));
+                    w.set_mascot_state(next_mascot.into());
+                }
+            }
+            Err(err) => {
+                if let Some(w) = weak.upgrade() {
+                    w.set_gov_summary(format!("Erreur check : {}", safe_err(&err)).into());
+                }
+            }
+        }
+    });
+}
+
+fn wire_audit_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_filter_audit(move |cat| {
+        let snap = {
+            let mut s = st.borrow_mut();
+            s.audit_filter = cat.to_string();
+            s.build_snapshot()
+        };
+        if let Some(w) = weak.upgrade() {
+            apply_snapshot(&w, snap);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_verify_audit(move || {
+        let (msg, snap) = {
+            let mut s = st.borrow_mut();
+            s.reload_audit_cache();
+            (s.audit_status_detail.clone(), s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(msg.into());
+            apply_snapshot(&w, snap);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_export_audit(move |fmt| {
+        let (msg, snap) = {
+            let mut s = st.borrow_mut();
+            s.reload_audit_cache();
+            let ext = if fmt == "csv" { "csv" } else { "json" };
+            let ts = malo_core::time::now_epoch_secs();
+            let export_path = s
+                .paths
+                .state_dir
+                .join(format!("audit-export-{ts}.{ext}"));
+            let content_res = if ext == "csv" {
+                Ok(export_csv(&s.audit_cache))
+            } else {
+                export_json(&s.audit_cache)
+            };
+            let integrity_note = if s.audit_ok {
+                "chaîne vérifiée"
+            } else {
+                "ATTENTION : chaîne altérée/invalide"
+            };
+            let msg = match content_res
+                .and_then(|data| write_atomic_nofollow(&export_path, &data, false))
+            {
+                Ok(()) => {
+                    let log_res = append_audit_entry(
+                        &s.paths.audit_file,
+                        &s.paths.audit_anchor_file,
+                        &AuditEventInput {
+                            category: AuditCategory::System,
+                            action: "audit_export",
+                            decision: AuditDecision::Info,
+                            target: &export_path.display().to_string(),
+                            actor: "gui",
+                            risk: AuditRisk::Low,
+                            detail: integrity_note,
+                        },
+                    );
+                    s.reload_audit_cache();
+                    let warn = log_res
+                        .err()
+                        .map_or_else(String::new, |e| format!(" — ALERTE audit : {}", safe_err(&e)));
+                    format!(
+                        "Exporté ({} entrée(s), {integrity_note}) : {}{warn}",
+                        s.audit_cache.len(),
+                        strip_unsafe_display_chars(&export_path.display().to_string())
+                    )
+                }
+                Err(err) => format!("Erreur export : {}", safe_err(&err)),
+            };
+            (msg, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_audit_export_msg(msg.into());
+            apply_snapshot(&w, snap);
+        }
+    });
+}
+
+fn wire_settings_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    wire_settings_level_callbacks(ui, state);
+    wire_settings_timeout_callback(ui, state);
+    wire_settings_popup_callback(ui, state);
+}
+
+fn wire_settings_level_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_preview_level(move |lvl| {
+        let preview_opt = {
+            let s = st.borrow();
+            u8::try_from(lvl)
+                .ok()
+                .and_then(|v| SecurityLevel::from_u8(v).ok())
+                .map(|target| format_level_preview(s.config.security_level, target))
+        };
+        if let Some(text) = preview_opt
+            && let Some(w) = weak.upgrade()
+        {
+            w.set_selected_preview_level(lvl);
+            w.set_level_preview_text(text.into());
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_apply_level(move |lvl| {
+        let (msg, snap) = {
+            let mut s = st.borrow_mut();
+            let Some(target) = u8::try_from(lvl)
+                .ok()
+                .and_then(|v| SecurityLevel::from_u8(v).ok())
+            else {
+                return;
+            };
+            let prev = s.config.security_level;
+            let msg = if target == SecurityLevel::SystemShield {
+                "Niveau 3 requiert élévation manuelle : exécutez `malo level script` (cf. docs/INSTALL_LEVEL3.md). Aucune élévation silencieuse.".to_owned()
+            } else if prev == SecurityLevel::SystemShield {
+                "Rétrogradation depuis le Niveau 3 refusée dans l'UI : suivez la procédure de retour arrière de docs/INSTALL_LEVEL3.md.".to_owned()
+            } else {
+                s.config.security_level = target;
+                let detail = format!("transition niveau {} -> {}", prev.as_u8(), target.as_u8());
+                match s.save_config("level_change", &detail) {
+                    Ok(None) => format!("Niveau {} ({}) activé.", target.as_u8(), target.label_fr()),
+                    Ok(Some(warn)) => format!(
+                        "Niveau {} ({}) activé — ALERTE {warn}",
+                        target.as_u8(),
+                        target.label_fr()
+                    ),
+                    Err(err) => {
+                        s.config.security_level = prev;
+                        format!("Erreur : {}", safe_err(&err))
+                    }
+                }
+            };
+            (msg, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(msg.into());
+            apply_snapshot(&w, snap);
+        }
+    });
+}
+
+fn wire_settings_timeout_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_save_timeout(move |raw| {
+        let Ok(val) = raw.trim().parse::<u64>() else {
+            if let Some(w) = weak.upgrade() {
+                w.set_status_banner(
+                    format!(
+                        "Timeout invalide : entier entre {MIN_TIMEOUT_SECONDS} et {MAX_TIMEOUT_SECONDS} attendu."
+                    )
+                    .into(),
+                );
+            }
+            return;
+        };
+        let (msg, snap) = {
+            let mut s = st.borrow_mut();
+            let prev = s.config.guard.timeout_seconds;
+            s.config.guard.timeout_seconds = val;
+            let detail = format!("timeout {prev}s -> {val}s");
+            let msg = match s.save_config("timeout_change", &detail) {
+                Ok(None) => format!("Timeout mis à jour : {val} s."),
+                Ok(Some(warn)) => format!("Timeout mis à jour ({val} s) — ALERTE {warn}"),
+                Err(err) => {
+                    s.config.guard.timeout_seconds = prev;
+                    format!("Refus : {}", safe_err(&err))
+                }
+            };
+            (msg, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(msg.into());
+            apply_snapshot(&w, snap);
+        }
+    });
+}
+
+fn wire_settings_popup_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_trigger_popup_demo(move || {
+        let has_gui = st.borrow().has_gui_session;
+        let req = match crate::popup::demo_popup_request() {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(w) = weak.upgrade() {
+                    w.set_status_banner(format!("Erreur pop-up : {}", safe_err(&err)).into());
+                }
+                return;
+            }
+        };
+        let weak_done = weak.clone();
+        let st_done = Rc::clone(&st);
+        match crate::popup::show_popup_nonblocking(&req, has_gui, move |resp| {
+            let reason = if resp.human_reason.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", strip_unsafe_display_chars(&resp.human_reason))
+            };
+            let msg = format!(
+                "Simulation pop-up terminée : {}{reason}",
+                approval_decision_fr(resp.decision)
+            );
+            st_done.borrow_mut().active_popup = None;
+            if let Some(w) = weak_done.upgrade() {
+                w.set_status_banner(msg.into());
+            }
+        }) {
+            Ok(handle) => {
+                st.borrow_mut().active_popup = Some(handle);
+            }
+            Err(err) => {
+                if let Some(w) = weak.upgrade() {
+                    w.set_status_banner(format!("Pop-up impossible : {}", safe_err(&err)).into());
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    fn test_paths(dir: &Path) -> AppPaths {
+        AppPaths {
+            portable: true,
+            config_dir: dir.to_path_buf(),
+            state_dir: dir.to_path_buf(),
+            runtime_dir: dir.join("runtime"),
+            config_file: dir.join("malo.toml"),
+            audit_file: dir.join("audit.jsonl"),
+            audit_state_file: dir.join("audit.state"),
+            audit_anchor_file: dir.join("audit.head"),
+            socket_file: dir.join("runtime/malo.sock"),
+        }
+    }
+
+    #[test]
+    fn load_config_strict_never_silently_replaces_corrupt_or_symlink_file() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let paths = test_paths(tmp.path());
+
+        // Missing file -> default allowed
+        assert_eq!(
+            load_config_strict(&paths)?.security_level,
+            SecurityLevel::Portable
+        );
+
+        // Corrupt existing file -> MUST return Err!
+        std::fs::write(&paths.config_file, "invalid = [toml")?;
+        assert!(load_config_strict(&paths).is_err());
+
+        // Symlink config -> MUST return Err!
+        #[cfg(unix)]
+        {
+            let real = tmp.path().join("other.toml");
+            std::fs::write(&real, "schema_version = 1\n")?;
+            std::fs::remove_file(&paths.config_file)?;
+            std::os::unix::fs::symlink(&real, &paths.config_file)?;
+            assert!(load_config_strict(&paths).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_state_blocks_save_and_filters_audit_before_truncation() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let paths = test_paths(tmp.path());
+        let mut state = UiState {
+            paths: paths.clone(),
+            flavor: OsPathFlavor::Linux,
+            config: MaloConfig::default(),
+            config_load_error: Some("TOML corrompu".to_owned()),
+            audit_filter: "ssh".to_owned(),
+            audit_cache: Vec::new(),
+            audit_ok: true,
+            audit_status_detail: String::new(),
+            has_gui_session: false,
+            active_popup: None,
+        };
+        assert!(state.save_config("test", "blocked").is_err());
+
+        // Push 1 old SSH entry followed by 120 guard entries (> MAX_DISPLAY_AUDIT_ROWS = 100)
+        append_audit_entry(
+            &paths.audit_file,
+            &paths.audit_anchor_file,
+            &AuditEventInput {
+                category: AuditCategory::Ssh,
+                action: "ssh_exec",
+                decision: AuditDecision::Deny,
+                target: "old-ssh-host",
+                actor: "cli",
+                risk: AuditRisk::High,
+                detail: "old",
+            },
+        )?;
+        for i in 0..120 {
+            append_audit_entry(
+                &paths.audit_file,
+                &paths.audit_anchor_file,
+                &AuditEventInput {
+                    category: AuditCategory::Guard,
+                    action: "read",
+                    decision: AuditDecision::Deny,
+                    target: &format!("/vault/{i}"),
+                    actor: "pid:1",
+                    risk: AuditRisk::Medium,
+                    detail: "newer",
+                },
+            )?;
+        }
+        state.reload_audit_cache();
+        let snap = state.build_snapshot();
+        assert_eq!(snap.filtered_rows.len(), 1);
+        assert_eq!(
+            snap.filtered_rows.first().map(|r| r.target.as_str()),
+            Some("old-ssh-host")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn level_preview_uses_launchdaemon_for_macos_and_warns_no_elevation() {
+        let text = format_level_preview(SecurityLevel::Portable, SecurityLevel::SystemShield);
+        assert!(text.contains("LaunchDaemon"));
+        assert!(text.contains("fail-closed"));
+    }
+}

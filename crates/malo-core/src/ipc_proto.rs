@@ -309,6 +309,48 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
                     "trop de commandes dans ApprovalRequest".to_owned(),
                 ));
             }
+            if req.target.is_empty()
+                || req.target.len() > 4_096
+                || req.action.is_empty()
+                || req.action.len() > 128
+            {
+                return Err(MaloError::Ipc(
+                    "target ou action hors bornes dans ApprovalRequest".to_owned(),
+                ));
+            }
+            // Reject ANSI/control/bidi characters in authoritative approval fields so display
+            // sanitization can never silently truncate what the operator thinks they approve.
+            for field in [req.target.as_str(), req.action.as_str()] {
+                if field.chars().any(|c| {
+                    c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c)
+                }) {
+                    return Err(MaloError::Ipc(
+                        "caractère de contrôle/ANSI/Unicode invisible interdit dans target/action"
+                            .to_owned(),
+                    ));
+                }
+            }
+            for cmd in &req.commands {
+                if cmd.is_empty()
+                    || cmd.len() > 1_000
+                    || cmd.chars().any(|c| {
+                        c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c)
+                    })
+                {
+                    return Err(MaloError::Ipc(
+                        "commande invalide ou contenant des caractères cachés dans ApprovalRequest"
+                            .to_owned(),
+                    ));
+                }
+                if req.kind == ApprovalKind::SshExec
+                    && !crate::sanitize::is_strict_printable_ascii(cmd)
+                {
+                    return Err(MaloError::Ipc(
+                        "commande SSH non ASCII imprimable refusée dans ApprovalRequest"
+                            .to_owned(),
+                    ));
+                }
+            }
             Ok(())
         }
         IpcMessage::ApprovalResponse(resp) => {

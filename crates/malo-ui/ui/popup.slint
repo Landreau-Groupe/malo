@@ -1,0 +1,218 @@
+import { LineEdit, ScrollView, Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { MaloMascot } from "mascot.slint";
+import { Badge, Card, DangerButton, SecondaryButton } from "components.slint";
+
+export component ApprovalPopupWindow inherits Window {
+    in property <string> title-text: "Demande d'approbation";
+    in property <string> target-text: "";
+    in property <string> action-text: "";
+    in property <string> risk-label: "DANGEREUX";
+    in property <string> caller-meta: "";
+    in property <string> caller-cmd: "";
+    in property <string> commands-text: "";
+    in property <string> reason-unverified: "";
+    in property <float> remaining-ratio: 1.0;
+    in property <int> remaining-seconds: 30;
+    in property <bool> allow-enabled: false;
+    in property <bool> can-allow-ttl: false;
+    in property <string> allow-ttl-label: "Autoriser temporairement";
+    in-out property <string> refusal-reason: "";
+
+    callback decide-deny(string);
+    callback decide-allow-once();
+    callback decide-allow-ttl();
+
+    title: "Malo — Approbation requise";
+    preferred-width: 540px;
+    preferred-height: 480px;
+    min-width: 500px;
+    min-height: 440px;
+    always-on-top: true;
+    background: Theme.bg;
+    forward-focus: deny-focus;
+
+    init => {
+        Theme.dark-mode = Palette.color-scheme == ColorScheme.dark;
+        deny-focus.focus();
+    }
+
+    deny-focus := FocusScope {
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.decide-deny(root.refusal-reason);
+                return accept;
+            }
+            return reject;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Return) {
+                root.decide-deny(root.refusal-reason);
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            // Header with mascot in question state + risk badge
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                MaloMascot {
+                    state: "question";
+                    icon-size: 56px;
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: root.title-text;
+                            color: Theme.text;
+                            font-size: 16px;
+                            font-weight: 700;
+                        }
+                        Badge {
+                            text: root.risk-label;
+                            fg: root.risk-label == "LECTURE" ? Theme.success : root.risk-label == "ÉCRITURE" ? Theme.warning : Theme.danger;
+                            bg: root.risk-label == "LECTURE" ? Theme.success-soft : root.risk-label == "ÉCRITURE" ? Theme.warning-soft : Theme.danger-soft;
+                        }
+                    }
+                    Text {
+                        text: root.caller-meta;
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                    }
+                }
+            }
+
+            // Countdown bar (fail-closed -> Deny at 0)
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.surface-alt;
+                clip: true;
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    height: 100%;
+                    width: parent.width * Math.clamp(root.remaining-ratio, 0.0, 1.0);
+                    border-radius: 3px;
+                    background: root.remaining-seconds <= 7 ? Theme.danger-bg : Theme.warning;
+                }
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 10px;
+
+                    Card {
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text {
+                                text: "Cible exacte (" + root.action-text + ")";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: root.target-text;
+                                color: Theme.text;
+                                font-size: 13px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                            if root.caller-cmd != "": Text {
+                                text: "Commande appelante (non fiable) : " + root.caller-cmd;
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            if root.commands-text != "": Rectangle {
+                                background: Theme.surface-alt;
+                                border-radius: 8px;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    Text {
+                                        text: root.commands-text;
+                                        color: Theme.text;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Quarantined caller declaration (secondary box)
+                    Card {
+                        background: Theme.warning-soft;
+                        border-color: Theme.warning;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 4px;
+                            Text {
+                                text: "Déclaration de l'appelant — non vérifiée";
+                                color: Theme.warning;
+                                font-size: 11px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: root.reason-unverified == "" ? "(Aucun motif fourni)" : root.reason-unverified;
+                                color: Theme.text;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Optional human refusal reason (Enter submits Deny immediately)
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: root.allow-enabled
+                        ? "Motif de refus (optionnel) · refus automatique dans " + root.remaining-seconds + " s"
+                        : "Vérification anti-réflexe en cours… · refus automatique dans " + root.remaining-seconds + " s";
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                }
+                LineEdit {
+                    text <=> root.refusal-reason;
+                    placeholder-text: "Ex. : opération non demandée";
+                    accepted => { root.decide-deny(root.refusal-reason); }
+                }
+            }
+
+            // Actions — fixed widths avoid layout shift when anti-reflex delay ends
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                if root.can-allow-ttl: SecondaryButton {
+                    text: root.allow-ttl-label;
+                    enabled: root.allow-enabled;
+                    clicked => { root.decide-allow-ttl(); }
+                }
+                SecondaryButton {
+                    text: "Autoriser une fois";
+                    enabled: root.allow-enabled;
+                    clicked => { root.decide-allow-once(); }
+                }
+                DangerButton {
+                    text: "Refuser (défaut)";
+                    emphasized: true;
+                    clicked => { root.decide-deny(root.refusal-reason); }
+                }
+            }
+        }
+    }
+}

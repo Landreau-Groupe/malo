@@ -129,7 +129,7 @@ pub fn preview_transition(from: SecurityLevel, to: SecurityLevel) -> LevelPrevie
                     .to_owned(),
             );
             manual_steps.push(
-                "macOS : installer le LaunchAgent/broker et le kill-switch /private/var/run/malo/disable."
+                "macOS : installer le LaunchDaemon/broker et le kill-switch /private/var/run/malo/disable."
                     .to_owned(),
             );
             manual_steps.push(

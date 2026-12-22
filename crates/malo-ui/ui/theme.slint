@@ -1,0 +1,28 @@
+export global Theme {
+    in-out property <bool> dark-mode: false;
+
+    out property <color> bg: dark-mode ? #0F1115 : #F5F5F7;
+    out property <color> sidebar-bg: dark-mode ? #15181F : #ECEEF2;
+    out property <color> surface: dark-mode ? #1B1F27 : #FFFFFF;
+    out property <color> surface-alt: dark-mode ? #232833 : #EEF1F5;
+    out property <color> border: dark-mode ? #343B4A : #D5DAE2;
+    out property <color> text: dark-mode ? #F3F4F6 : #1D1D1F;
+    out property <color> text-muted: dark-mode ? #B0B7C3 : #525866;
+
+    // WCAG AA >= 4.5:1 tuned semantic foreground/background pairs
+    out property <color> accent: dark-mode ? #FB923C : #C2410C;
+    out property <color> accent-bg: #C2410C;
+    out property <color> accent-soft: dark-mode ? #3B1E10 : #FFEDD5;
+    out property <color> teal: dark-mode ? #5EEAD4 : #0F766E;
+    out property <color> teal-soft: dark-mode ? #13312E : #CCFBF1;
+    out property <color> success: dark-mode ? #86EFAC : #15803D;
+    out property <color> success-soft: dark-mode ? #12301F : #DCFCE7;
+    out property <color> warning: dark-mode ? #FCD34D : #92400E;
+    out property <color> warning-soft: dark-mode ? #36250B : #FEF3C7;
+    out property <color> danger: dark-mode ? #FCA5A5 : #B91C1C;
+    out property <color> danger-bg: #B91C1C;
+    out property <color> danger-soft: dark-mode ? #3B1212 : #FEE2E2;
+
+    out property <length> radius-card: 14px;
+    out property <length> radius-ctrl: 9px;
+}

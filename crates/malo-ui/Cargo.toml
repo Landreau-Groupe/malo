@@ -11,6 +11,13 @@ publish = false
 malo-core.workspace = true
 malo-ipc.workspace = true
 malo-os.workspace = true
+slint.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

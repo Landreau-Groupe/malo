@@ -1,0 +1,246 @@
+import { Theme } from "theme.slint";
+
+export component Card inherits Rectangle {
+    background: Theme.surface;
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.border;
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <color> fg: Theme.text;
+    in property <color> bg: Theme.surface-alt;
+
+    height: 24px;
+    border-radius: 12px;
+    background: root.bg;
+    horizontal-stretch: 0;
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.fg;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 36px;
+    border-radius: Theme.radius-ctrl;
+    background: !root.enabled
+        ? Theme.surface-alt
+        : ta.pressed
+            ? #9A3412
+            : (ta.has-hover || fs.has-focus)
+                ? #EA580C
+                : Theme.accent-bg;
+    border-width: fs.has-focus ? 2px : 0px;
+    border-color: Theme.text;
+    opacity: root.enabled ? 1.0 : 0.6;
+    forward-focus: fs;
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        accessible-role: button;
+        accessible-label: root.text;
+        accessible-action-default => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+
+        ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => { root.clicked(); }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.enabled ? #FFFFFF : Theme.text-muted;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SecondaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: Theme.radius-ctrl;
+    background: root.active
+        ? Theme.accent-soft
+        : ta.pressed
+            ? Theme.border
+            : ta.has-hover
+                ? Theme.surface-alt
+                : Theme.surface;
+    border-width: fs.has-focus ? 2px : 1px;
+    border-color: root.active ? Theme.accent : fs.has-focus ? Theme.accent : Theme.border;
+    opacity: root.enabled ? 1.0 : 0.55;
+    forward-focus: fs;
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        accessible-role: button;
+        accessible-label: root.text;
+        accessible-action-default => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+
+        ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => { root.clicked(); }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.active ? Theme.accent : Theme.text;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component DangerButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> emphasized: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: Theme.radius-ctrl;
+    background: ta.pressed
+        ? #7F1D1D
+        : ta.has-hover
+            ? #991B1B
+            : Theme.danger-bg;
+    border-width: (root.emphasized || fs.has-focus) ? 2px : 0px;
+    border-color: Theme.text;
+    forward-focus: fs;
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        accessible-role: button;
+        accessible-label: root.text;
+        accessible-action-default => { root.clicked(); }
+
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: #FFFFFF;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 38px;
+    border-radius: Theme.radius-ctrl;
+    background: root.active
+        ? Theme.accent-soft
+        : ta.has-hover
+            ? Theme.surface-alt
+            : transparent;
+    border-width: fs.has-focus ? 1px : 0px;
+    border-color: Theme.accent;
+    forward-focus: fs;
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-action-default => { root.clicked(); }
+
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: start;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.accent : Theme.text;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
