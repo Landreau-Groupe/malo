@@ -158,11 +158,11 @@ export component DangerButton inherits Rectangle {
     border-radius: Theme.radius-ctrl;
     background: ta.pressed
         ? #7F1D1D
-        : ta.has-hover
+        : (ta.has-hover || fs.has-focus)
             ? #991B1B
             : Theme.danger-bg;
-    border-width: (root.emphasized || fs.has-focus) ? 2px : 0px;
-    border-color: Theme.text;
+    border-width: fs.has-focus ? 3px : root.emphasized ? 2px : 0px;
+    border-color: fs.has-focus ? Theme.accent : Theme.text;
     forward-focus: fs;
 
     fs := FocusScope {
@@ -210,7 +210,8 @@ export component NavItem inherits Rectangle {
         : ta.has-hover
             ? Theme.surface-alt
             : transparent;
-    border-width: fs.has-focus ? 1px : 0px;
+    animate background { duration: 150ms; easing: ease-out; }
+    border-width: fs.has-focus ? 2px : 0px;
     border-color: Theme.accent;
     forward-focus: fs;
 
@@ -241,7 +242,8 @@ export component NavItem inherits Rectangle {
             alignment: center;
             MaloIcon3D {
                 kind: root.icon-kind;
-                icon-size: 22px;
+                icon-size: 24px;
+                animated: root.active || ta.has-hover;
             }
         }
         Text {

@@ -374,9 +374,13 @@ pub fn decode_payload(payload: &[u8]) -> Result<IpcMessage> {
 
 fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
     match msg {
-        IpcMessage::StatusResponse { audit_head, .. } if !is_valid_sha256_hex(audit_head) => Err(
-            MaloError::Ipc("audit_head invalide dans StatusResponse".to_owned()),
-        ),
+        IpcMessage::StatusResponse { audit_head, .. }
+            if !audit_head.is_empty() && !is_valid_sha256_hex(audit_head) =>
+        {
+            Err(MaloError::Ipc(
+                "audit_head invalide dans StatusResponse".to_owned(),
+            ))
+        }
         IpcMessage::ApprovalRequest(req) => validate_approval_request(req),
         IpcMessage::ApprovalResponse(resp) => {
             if resp.id.is_empty() || resp.id.len() > 128 {
@@ -422,6 +426,11 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
 /// # Errors
 /// Returns `MaloError::Ipc` if any field violates bounds or contains control/ANSI/bidi chars.
 pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
+    if req.version != IPC_PROTOCOL_VERSION {
+        return Err(MaloError::Ipc(
+            "version ApprovalRequest invalide".to_owned(),
+        ));
+    }
     if req.id.is_empty() || req.id.len() > 128 {
         return Err(MaloError::Ipc("id ApprovalRequest invalide".to_owned()));
     }

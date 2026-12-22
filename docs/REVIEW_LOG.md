@@ -147,3 +147,23 @@ Critère bloquant : verdict `DOUBLE-PASS` exigé (0 `BLOQUANT`, 0 `MAJEUR` sur l
   - `cargo deny check` : exit `0` (`advisories ok, bans ok, licenses ok, sources ok`)
   - `cargo build --release --locked` : exit `0` (`target/release/malo` = **16 359 280 octets**, binaire unique, zéro `malo-gui`, zéro dépendance GPU dans `ldd`, latence CLI `4–15 ms`)
 - **Verdict final** : `DOUBLE-PASS`.
+
+
+## Audit Massif Multi-Agents (43 agents `run_workflow`), Animations 3D, Documentation & Nettoyage
+
+- **Architecture d'audit** :
+  - **Phase 1** : 15 auditeurs par module (tous les fichiers des 5 crates).
+  - **Phase 2** : 16 snipers adversariaux « 2 agents sur une seule ligne de code critique » (8 lignes sensibles : `ssh.rs` tokenisation, `vault.rs` scrubber, `vault.rs` AEAD nonce, `policy.rs` évaluation, `linux.rs` `fanotify`/`drop_privileges`, `vault_fs.rs` création clé, `mascot.slint` horloge animation, `commands/guard.rs` boucle N3).
+  - **Phase 3** : 4 auditeurs transverses (Tests & couverture, Performance/CPU Slint, Multi-OS & CI, Documentation & Hygiène dépôt) → **236 constats bruts**.
+  - **Phase 4** : 3 Arbitres de vérification croisée (Sécurité/Core/IPC, OS/CLI/CI, UI/3D/Perf/Docs) → **15 faux positifs rejetés**, **45 correctifs vérifiés** retenus.
+  - **Phase 5** : 3 vérificateurs post-corrections + 2 re-vérificateurs ciblés (total **43 agents indépendants**).
+- **Principaux correctifs P0 / P1 / P2 appliqués** :
+  - **Sécurité `malo-core`** : blocage `VAR=/path cmd` avant `command_basename`, blocage builtins `trap`/`export`/`enable`/`rg --pre` et clusters `sed`/`tar`/`rsync`/`git`/`docker`/`.exe`/`C:`/`^` ; interdiction réutilisation nonce AEAD sur même nom ; réécriture `scrub_secrets_from_bytes` en moteur 1-passe non-chevauchant leftmost-longest (zéro amplification OOM sur 1 octet, variantes JSON `/` et `\/`, `Zeroizing` capacité exacte) ; `#[serde(default = "default_file_rules")]` sur `GuardConfig::protected_files` et `default_prod_readonly_allowlist` ; canonisation Windows 8.3/root-relative/`//?/` + `/private/tmp` macOS ; exemption `/dev/shm` de `/dev` ; `MALO-SCAN-003` sur NUL/non-UTF-8 + clés JSON ; redaction PuTTY sans `BEGIN ` ; validation `version` IPC.
+  - **Sécurité `malo-os` & `malo-cli`** : séparation `is_self` vs `is_popup` (jamais de contournement `FAN_OPEN_PERM` pour un pop-up sur chemin `Protected`), worker d'audit asynchrone `sync_channel` Niveau 3 (suppression auto-deadlock `/` sur `FAN_MARK_MOUNT`), `runtime_exclusions` limitées aux fichiers opérationnels, `std::thread::Builder::new().spawn` (pas d'abort `fanotify`), serveur statut IPC Niveau 3, `PR_SET_NO_NEW_PRIVS` + `PR_SET_DUMPABLE=0`, `setpgid(0, 0)` + `-pgid` sur pop-ups et enfants blind-exec (timeout 120 s + refus fail-closed > 16 Mio), re-vérification `(dev, ino)` avant `spawn`, `.vault.key.lock` + `0o7177` + `libc::read(STDIN_FILENO)`, `ssh.exe` Windows fixe sans `%SystemRoot%`, `PrivateTmp=yes` retiré de l'unité systemd et `XAUTHORITY` validé, `doctor.rs` tolérant aux erreurs d'audit sans abort.
+  - **Animations 3D, UI Slint & Performance (`malo-ui`)** : 11 spritesheets 3D animés multi-angles (**230 765 o / 225 Kio**, 11 PNG statiques redondants supprimés `-208 Kio`), remplacement d'`animation-tick()` 60 Hz par `Timer` Slint borné (`140–145 ms`, `0..239`, zéro saturation `i32`, 0 % CPU au repos), fusion d'`Image` dans `MaloIcon3D`, contraste `Theme.border` WCAG, focus clavier `DangerButton`, ordre Tab `SecretPromptWindow`, propagation `dark-mode` aux pop-ups, `width: parent.visible-width` sur tous les `ScrollView`, correction débordement Page 3 *Coffre Secrets*, `validate_secure_regular_file` + rollback/audit obligatoire N2/N3 dans `controller.rs`, zéro clone de `SecretPromptResponse` et arrêt `Weak<Timer>`.
+  - **Documentation, CI & Nettoyage dépôt** : création de `README.md` (5 visuels/GIFs dont 3 captures authentiques Slint `SoftwareRenderer`), mise à jour `docs/SPEC.md` et `LICENSE` (MIT intégral + Apache-2.0), `cargo clippy` sur les 3 OS + `libxkbcommon-x11-0` dans `.github/workflows/ci.yml`, suppression des **15 `.glb` inutilisés** (~370 Mio libérés) et archivage des 11 `.glb` sources dans `assets-src/glb/` (ignoré par `.gitignore`).
+- **Verdict post-corrections (Passe 1 → Passe 2)** :
+  - Auditeur Sécurité : **`APPROUVÉ`** (`26/26`, 0 issue).
+  - Auditeur UI/3D/Perf/CI : Passe 1 `REFUSÉ` (clé `with:` dupliquée `ci.yml`, `ScrollView` Page 4) → corrigé → Passe 2 **`APPROUVÉ`** (0 issue).
+  - Auditeur Docs/Hygiène : Passe 1 `REFUSÉ` (`rustc >= 1.95`, `malo-sbom.json` racine, `#![deny(unsafe_code)]` `malo-ui`) → corrigé → Passe 2 **`APPROUVÉ`** (0 issue).
+- **Verdict final** : `MULTI-AGENT-PASS (43 agents, 0 anomalie bloquante ou majeure)`.

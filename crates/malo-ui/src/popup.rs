@@ -26,7 +26,7 @@ const MAX_UI_CALLER_CMD_BYTES: usize = 256;
 pub struct ActivePopup {
     window: ApprovalPopupWindow,
     grace_timer: Timer,
-    countdown_timer: Timer,
+    countdown_timer: Rc<Timer>,
 }
 
 impl Drop for ActivePopup {
@@ -76,8 +76,7 @@ fn validate_popup_request(req: &ApprovalRequest) -> Result<()> {
 struct BuiltPopup {
     win: ApprovalPopupWindow,
     grace_timer: Timer,
-    countdown_timer: Timer,
-    result_cell: Rc<RefCell<ApprovalResponse>>,
+    countdown_timer: Rc<Timer>,
 }
 
 /// Builds and configures a non-blocking `ApprovalPopupWindow` wired to `on_complete`.
@@ -102,10 +101,6 @@ where
     win.set_can_allow_ttl(req.allow_ttl_seconds > 0);
     win.set_allow_ttl_label(format_ttl_label(req.allow_ttl_seconds).into());
 
-    let result_cell = Rc::new(RefCell::new(make_deny_response(
-        req,
-        "fenêtre fermée sans autorisation (fail-closed)",
-    )));
     let completed = Rc::new(Cell::new(false));
     let allow_unlocked = Rc::new(Cell::new(false));
     let cb = Rc::new(on_complete);
@@ -113,7 +108,6 @@ where
     let grace_timer = start_anti_reflex_timer(&win, &allow_unlocked);
     let countdown_timer = start_countdown_timer(
         &win,
-        &result_cell,
         &completed,
         &cb,
         &req.id,
@@ -122,20 +116,11 @@ where
         total_dur,
         timeout_secs,
     );
-    wire_popup_callbacks(
-        &win,
-        &result_cell,
-        &completed,
-        &cb,
-        &allow_unlocked,
-        started_at,
-        req,
-    );
+    wire_popup_callbacks(&win, &completed, &cb, &allow_unlocked, started_at, req);
     Ok(BuiltPopup {
         win,
         grace_timer,
         countdown_timer,
-        result_cell,
     })
 }
 
@@ -146,6 +131,7 @@ where
 pub fn show_popup_nonblocking<F>(
     req: &ApprovalRequest,
     has_gui_session: bool,
+    dark_mode: Option<bool>,
     on_complete: F,
 ) -> Result<ActivePopup>
 where
@@ -158,6 +144,9 @@ where
     }
     validate_popup_request(req)?;
     let built = build_popup_window(req, on_complete).map_err(MaloError::LevelUnavailable)?;
+    if let Some(dm) = dark_mode {
+        built.win.set_dark_mode(dm);
+    }
     built
         .win
         .show()
@@ -182,7 +171,11 @@ pub fn run_popup_request(req: &ApprovalRequest, has_gui_session: bool) -> Approv
         );
     }
 
-    let built = match build_popup_window(req, |_| {}) {
+    let result_cell: Rc<RefCell<Option<ApprovalResponse>>> = Rc::new(RefCell::new(None));
+    let result_cb = Rc::clone(&result_cell);
+    let built = match build_popup_window(req, move |resp| {
+        *result_cb.borrow_mut() = Some(resp);
+    }) {
         Ok(b) => b,
         Err(err) => return make_deny_response(req, &err),
     };
@@ -197,7 +190,9 @@ pub fn run_popup_request(req: &ApprovalRequest, has_gui_session: bool) -> Approv
     }
     built.grace_timer.stop();
     built.countdown_timer.stop();
-    built.result_cell.borrow().clone()
+    result_cell.borrow_mut().take().unwrap_or_else(|| {
+        make_deny_response(req, "fenêtre fermée sans autorisation (fail-closed)")
+    })
 }
 
 fn populate_popup_window(win: &ApprovalPopupWindow, req: &ApprovalRequest) {
@@ -265,7 +260,6 @@ fn start_anti_reflex_timer(win: &ApprovalPopupWindow, allow_unlocked: &Rc<Cell<b
 )]
 fn start_countdown_timer<F>(
     win: &ApprovalPopupWindow,
-    result_cell: &Rc<RefCell<ApprovalResponse>>,
     completed: &Rc<Cell<bool>>,
     on_complete: &Rc<F>,
     req_id: &str,
@@ -273,13 +267,13 @@ fn start_countdown_timer<F>(
     started_at: Instant,
     total_dur: Duration,
     timeout_secs: u64,
-) -> Timer
+) -> Rc<Timer>
 where
     F: Fn(ApprovalResponse) + 'static,
 {
-    let timer = Timer::default();
+    let timer = Rc::new(Timer::default());
+    let timer_weak = Rc::downgrade(&timer);
     let win_weak = win.as_weak();
-    let result = Rc::clone(result_cell);
     let done = Rc::clone(completed);
     let cb = Rc::clone(on_complete);
     let id = req_id.to_owned();
@@ -289,10 +283,16 @@ where
         Duration::from_millis(COUNTDOWN_TICK_MS),
         move || {
             if done.get() {
+                if let Some(t) = timer_weak.upgrade() {
+                    t.stop();
+                }
                 return;
             }
             let elapsed = started_at.elapsed();
             if elapsed >= total_dur {
+                if let Some(t) = timer_weak.upgrade() {
+                    t.stop();
+                }
                 let resp = ApprovalResponse {
                     version: IPC_PROTOCOL_VERSION,
                     id: id.clone(),
@@ -300,7 +300,6 @@ where
                     decision: ApprovalDecision::Deny,
                     human_reason: "timeout dépassé : refus automatique (fail-closed)".to_owned(),
                 };
-                *result.borrow_mut() = resp.clone();
                 done.set(true);
                 if let Some(w) = win_weak.upgrade() {
                     let _ = w.hide();
@@ -322,7 +321,6 @@ where
 
 fn wire_popup_callbacks<F>(
     win: &ApprovalPopupWindow,
-    result_cell: &Rc<RefCell<ApprovalResponse>>,
     completed: &Rc<Cell<bool>>,
     on_complete: &Rc<F>,
     allow_unlocked: &Rc<Cell<bool>>,
@@ -335,7 +333,6 @@ fn wire_popup_callbacks<F>(
     let grace_dur = Duration::from_millis(ANTI_REFLEX_DELAY_MS);
 
     let win_weak_deny = win.as_weak();
-    let result_deny = Rc::clone(result_cell);
     let done_deny = Rc::clone(completed);
     let cb_deny = Rc::clone(on_complete);
     let id_deny = req.id.clone();
@@ -359,7 +356,6 @@ fn wire_popup_callbacks<F>(
                 cleaned
             },
         };
-        *result_deny.borrow_mut() = resp.clone();
         done_deny.set(true);
         if let Some(w) = win_weak_deny.upgrade() {
             let _ = w.hide();
@@ -368,7 +364,6 @@ fn wire_popup_callbacks<F>(
     });
 
     let win_weak_once = win.as_weak();
-    let result_once = Rc::clone(result_cell);
     let done_once = Rc::clone(completed);
     let cb_once = Rc::clone(on_complete);
     let unlocked_once = Rc::clone(allow_unlocked);
@@ -385,7 +380,6 @@ fn wire_popup_callbacks<F>(
             decision: ApprovalDecision::AllowOnce,
             human_reason: String::new(),
         };
-        *result_once.borrow_mut() = resp.clone();
         done_once.set(true);
         if let Some(w) = win_weak_once.upgrade() {
             let _ = w.hide();
@@ -394,7 +388,6 @@ fn wire_popup_callbacks<F>(
     });
 
     let win_weak_ttl = win.as_weak();
-    let result_ttl = Rc::clone(result_cell);
     let done_ttl = Rc::clone(completed);
     let cb_ttl = Rc::clone(on_complete);
     let unlocked_ttl = Rc::clone(allow_unlocked);
@@ -411,7 +404,6 @@ fn wire_popup_callbacks<F>(
             decision: ApprovalDecision::AllowTtl,
             human_reason: String::new(),
         };
-        *result_ttl.borrow_mut() = resp.clone();
         done_ttl.set(true);
         if let Some(w) = win_weak_ttl.upgrade() {
             let _ = w.hide();
@@ -419,19 +411,17 @@ fn wire_popup_callbacks<F>(
         cb_ttl(resp);
     });
 
-    wire_popup_close_requested(win, result_cell, completed, on_complete, req);
+    wire_popup_close_requested(win, completed, on_complete, req);
 }
 
 fn wire_popup_close_requested<F>(
     win: &ApprovalPopupWindow,
-    result_cell: &Rc<RefCell<ApprovalResponse>>,
     completed: &Rc<Cell<bool>>,
     on_complete: &Rc<F>,
     req: &ApprovalRequest,
 ) where
     F: Fn(ApprovalResponse) + 'static,
 {
-    let result_close = Rc::clone(result_cell);
     let done_close = Rc::clone(completed);
     let cb_close = Rc::clone(on_complete);
     let id_close = req.id.clone();
@@ -445,7 +435,6 @@ fn wire_popup_close_requested<F>(
                 decision: ApprovalDecision::Deny,
                 human_reason: "fenêtre fermée sans autorisation (fail-closed)".to_owned(),
             };
-            *result_close.borrow_mut() = resp.clone();
             done_close.set(true);
             cb_close(resp);
         }

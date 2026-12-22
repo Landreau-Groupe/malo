@@ -27,21 +27,21 @@ use crate::context::{AppContext, EXIT_ALERT, EXIT_HUMAN_DENIED, EXIT_OK, safe_er
 
 /// Maximum bytes captured per child stream (`stdout` / `stderr`) for secret scrubbing (16 MiB).
 const MAX_CHILD_STREAM_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum runtime before terminating a blind-exec child process group (fail-closed).
+const BLIND_CHILD_TIMEOUT_SECS: u64 = 120;
 
 #[cfg(unix)]
 const SAFE_SYSTEM_DIRS_UNIX: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
 #[cfg(unix)]
 const SAFE_SYSTEM_PATH_UNIX: &str = "/usr/local/bin:/usr/bin:/bin";
-/// Safe non-security-sensitive passthrough vars (`HOME` is NEVER copied from caller env;
-/// it is resolved authoritatively via `malo_os::authoritative_user_home()`).
+/// Safe non-security-sensitive passthrough vars (`HOME` is resolved authoritatively via
+/// `malo_os::authoritative_user_home()`; `USER`/`LOGNAME`/`TZ` are omitted intentionally).
 #[cfg(unix)]
-const SAFE_PASSTHROUGH_ENV: &[&str] = &[
-    "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
-];
+const SAFE_PASSTHROUGH_ENV: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "TERM"];
 #[cfg(not(unix))]
 const SAFE_WINDOWS_ROOT: &str = r"C:\Windows";
 #[cfg(not(unix))]
-const SAFE_PASSTHROUGH_ENV: &[&str] = &["TEMP", "TMP"];
+const SAFE_PASSTHROUGH_ENV: &[&str] = &[];
 
 const fn to_secret_kind(arg: SecretKindArg) -> SecretKind {
     match arg {
@@ -416,14 +416,64 @@ fn parse_secret_specs(raw: &[String]) -> Result<Vec<SecretSpec>> {
     Ok(specs)
 }
 
+struct ResolvedExecutable {
+    path: PathBuf,
+    utf8: String,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn is_windows_drive_relative(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && !matches!(bytes.get(2), Some(b'\\' | b'/'))
+}
+
+#[cfg(unix)]
+fn check_unix_executable_metadata(meta: &std::fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !meta.file_type().is_file() {
+        return Err(MaloError::Vault(
+            "la cible exécutable n'est pas un fichier régulier".to_owned(),
+        ));
+    }
+    if meta.mode() & 0o6022 != 0 {
+        return Err(MaloError::Vault(
+            "exécutable SUID/SGID ou inscriptible groupe/tous refusé (fail-closed)".to_owned(),
+        ));
+    }
+    if meta.mode() & 0o111 == 0 {
+        return Err(MaloError::Vault(
+            "fichier cible non exécutable refusé".to_owned(),
+        ));
+    }
+    let euid = malo_os::current_effective_uid();
+    if meta.uid() != 0 && Some(meta.uid()) != euid {
+        return Err(MaloError::Vault(
+            "exécutable détenu par un autre utilisateur refusé (fail-closed)".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolves `bin` strictly without consulting the caller's untrusted `PATH` (uses fixed system
-/// directories for bare names, canonicalizes symlinks, rejects world-writable binaries and non-UTF-8
-/// canonical paths in fail-closed mode).
+/// directories for bare names, canonicalizes symlinks, rejects SUID/SGID/group/world-writable or
+/// third-party-owned binaries and non-UTF-8 canonical paths in fail-closed mode).
 fn resolve_canonical_executable(
     bin: &str,
     flavor: malo_core::paths::OsPathFlavor,
-) -> Result<Option<(PathBuf, String)>> {
-    let candidate = if bin.contains('/') || bin.contains('\\') {
+) -> Result<Option<ResolvedExecutable>> {
+    if cfg!(windows) && is_windows_drive_relative(bin) {
+        return Err(MaloError::Vault(
+            "chemin exécutable relatif au lecteur Windows (`C:...`) refusé".to_owned(),
+        ));
+    }
+    let has_sep = bin.contains('/') || (cfg!(windows) && bin.contains('\\'));
+    let candidate = if has_sep {
         let p = PathBuf::from(bin);
         if p.exists() { Some(p) } else { None }
     } else {
@@ -440,28 +490,49 @@ fn resolve_canonical_executable(
             "chemin canonique de l'exécutable non ASCII imprimable refusé (fail-closed)".to_owned(),
         ));
     }
-    let meta = std::fs::metadata(&canonical)
+    let meta = std::fs::symlink_metadata(&canonical)
         .map_err(|err| MaloError::io("stat exécutable canonique", err))?;
-    if !meta.is_file() {
+    if !meta.file_type().is_file() {
         return Err(MaloError::Vault(
             "la cible exécutable n'est pas un fichier régulier".to_owned(),
         ));
     }
     #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        check_unix_executable_metadata(&meta)?;
+        (meta.dev(), meta.ino())
+    };
+    Ok(Some(ResolvedExecutable {
+        path: canonical,
+        utf8: canonical_utf8,
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+    }))
+}
+
+fn verify_executable_unchanged(exe: &ResolvedExecutable) -> Result<()> {
+    let meta = std::fs::symlink_metadata(&exe.path)
+        .map_err(|err| MaloError::io("re-vérification exécutable avant lancement", err))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(MaloError::Vault(
+            "altération TOCTOU détectée sur l'exécutable approuvé (fail-closed)".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.mode() & 0o002 != 0 {
+        check_unix_executable_metadata(&meta)?;
+        if meta.dev() != exe.dev || meta.ino() != exe.ino {
             return Err(MaloError::Vault(
-                "exécutable inscriptible par tous (world-writable) refusé".to_owned(),
-            ));
-        }
-        if meta.mode() & 0o111 == 0 {
-            return Err(MaloError::Vault(
-                "fichier cible non exécutable refusé".to_owned(),
+                "l'exécutable approuvé a changé d'inode pendant la confirmation (fail-closed)"
+                    .to_owned(),
             ));
         }
     }
-    Ok(Some((canonical, canonical_utf8)))
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -481,6 +552,9 @@ fn find_in_safe_system_dirs(bin: &str) -> Option<PathBuf> {
 
 #[cfg(not(unix))]
 fn find_in_safe_system_dirs(bin: &str) -> Option<PathBuf> {
+    if is_windows_drive_relative(bin) || bin.contains(':') {
+        return None;
+    }
     // Fixed verified Windows system directory (never trusts caller-supplied `%SystemRoot%`).
     let sys32 = Path::new(SAFE_WINDOWS_ROOT).join("System32");
     for candidate in [sys32.join(bin), sys32.join(format!("{bin}.exe"))] {
@@ -537,7 +611,7 @@ fn run_exec(ctx: &AppContext, args: &VaultExecArgs) -> Result<i32> {
         .first()
         .ok_or_else(|| MaloError::Vault("commande vide".to_owned()))?;
     let canonical_exe = resolve_canonical_executable(first_bin, ctx.flavor)?;
-    let resolved_str = canonical_exe.as_ref().map(|(_, s)| s.as_str());
+    let resolved_str = canonical_exe.as_ref().map(|e| e.utf8.as_str());
 
     if let Err(err) = validate_vault_exec_with_resolved_binary(&args.command, resolved_str) {
         append_audit_warn(
@@ -572,7 +646,7 @@ fn run_exec(ctx: &AppContext, args: &VaultExecArgs) -> Result<i32> {
         return Ok(handle_exec_mock(ctx, &plans, risk, &cmd_preview, mock));
     }
 
-    let Some((exe_path, _)) = canonical_exe else {
+    let Some(exe_info) = canonical_exe else {
         return Err(MaloError::Vault(format!(
             "exécutable '{}' introuvable dans les chemins système sûrs",
             strip_unsafe_display_chars(first_bin)
@@ -603,7 +677,7 @@ fn run_exec(ctx: &AppContext, args: &VaultExecArgs) -> Result<i32> {
     audit_and_increment_before_exec(ctx, &cmd_preview, &injections)?;
 
     let rest = args.command.get(1..).unwrap_or(&[]);
-    execute_blind_and_scrub(ctx, &exe_path, rest, &injections)
+    execute_blind_and_scrub(ctx, &exe_info, rest, &injections)
 }
 
 fn build_canonical_preview(canonical_exe: Option<&str>, argv: &[String]) -> String {
@@ -933,11 +1007,13 @@ struct BlindExecOutput {
 }
 
 fn run_blind_child_and_scrub(
-    canonical_exe: &Path,
+    exe: &ResolvedExecutable,
     args_rest: &[String],
     injections: &[ResolvedInjection],
 ) -> Result<BlindExecOutput> {
-    let mut cmd = Command::new(canonical_exe);
+    verify_executable_unchanged(exe)?;
+
+    let mut cmd = Command::new(&exe.path);
     cmd.args(args_rest)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -971,31 +1047,16 @@ fn run_blind_child_and_scrub(
         cmd.env(&inj.env_var, inj.value.as_str());
     }
 
-    let mut child = cmd
-        .spawn()
+    let mut child = malo_os::spawn_process_group_command(&mut cmd)
         .map_err(|err| MaloError::io("exécution commande avec secret", err))?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_reader = std::thread::spawn(move || read_bounded_pipe(stdout_pipe));
-    let err_reader = std::thread::spawn(move || read_bounded_pipe(stderr_pipe));
-
-    let status = child
-        .wait()
-        .map_err(|err| MaloError::io("attente processus enfant vault", err))?;
-    let raw_stdout = out_reader
-        .join()
-        .map_err(|_| MaloError::Vault("thread lecture stdout paniqué".to_owned()))??;
-    let raw_stderr = err_reader
-        .join()
-        .map_err(|_| MaloError::Vault("thread lecture stderr paniqué".to_owned()))??;
+    let capture = wait_blind_child_with_pipes(&mut child)?;
 
     let pairs: Vec<(&str, &str)> = injections
         .iter()
         .map(|i| (i.name.as_str(), i.value.as_str()))
         .collect();
-    let (clean_stdout, mut redacted_names) = scrub_secrets_from_bytes(&raw_stdout, &pairs);
-    let (clean_stderr, redacted_err) = scrub_secrets_from_bytes(&raw_stderr, &pairs);
+    let (clean_stdout, mut redacted_names) = scrub_secrets_from_bytes(&capture.stdout, &pairs);
+    let (clean_stderr, redacted_err) = scrub_secrets_from_bytes(&capture.stderr, &pairs);
     for name in redacted_err {
         if !redacted_names.contains(&name) {
             redacted_names.push(name);
@@ -1003,21 +1064,103 @@ fn run_blind_child_and_scrub(
     }
 
     Ok(BlindExecOutput {
-        exit_code: status.code().unwrap_or(EXIT_ALERT),
+        exit_code: capture.status.code().unwrap_or(EXIT_ALERT),
         clean_stdout: clean_stdout.into_owned(),
         clean_stderr: clean_stderr.into_owned(),
         redacted_names,
     })
 }
 
+struct RawChildCapture {
+    status: std::process::ExitStatus,
+    stdout: Zeroizing<Vec<u8>>,
+    stderr: Zeroizing<Vec<u8>>,
+}
+
+fn wait_blind_child_with_pipes(child: &mut std::process::Child) -> Result<RawChildCapture> {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let child_pgid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (out_tx, out_rx) = mpsc::sync_channel(1);
+    let (err_tx, err_rx) = mpsc::sync_channel(1);
+    let out_reader = std::thread::spawn(move || {
+        let _ = out_tx.send(read_bounded_pipe(stdout_pipe));
+    });
+    let err_reader = std::thread::spawn(move || {
+        let _ = err_tx.send(read_bounded_pipe(stderr_pipe));
+    });
+
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(BLIND_CHILD_TIMEOUT_SECS))
+        .ok_or_else(|| MaloError::Vault("débordement horloge deadline enfant vault".to_owned()))?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    malo_os::terminate_process_group(child);
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
+                    return Err(MaloError::Vault(format!(
+                        "délai d'exécution dépassé ({BLIND_CHILD_TIMEOUT_SECS} s) : groupe de processus terminé (fail-closed)"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                malo_os::terminate_process_group(child);
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Err(MaloError::io("attente processus enfant vault", err));
+            }
+        }
+    };
+
+    // Wait briefly for pipes to reach EOF; if a detached grandchild keeps stdout/stderr open,
+    // terminate the entire process group so `join()` can never hang indefinitely.
+    let pipe_grace = Duration::from_millis(500);
+    let raw_stdout = if let Ok(res) = out_rx.recv_timeout(pipe_grace) {
+        res?
+    } else {
+        malo_os::kill_process_group_id(child_pgid);
+        let _ = out_reader.join();
+        let _ = err_reader.join();
+        return Err(MaloError::Vault(
+            "un processus descendant a maintenu stdout ouvert après fin de commande : groupe terminé (fail-closed)"
+                .to_owned(),
+        ));
+    };
+    let raw_stderr = if let Ok(res) = err_rx.recv_timeout(pipe_grace) {
+        res?
+    } else {
+        malo_os::kill_process_group_id(child_pgid);
+        let _ = out_reader.join();
+        let _ = err_reader.join();
+        return Err(MaloError::Vault(
+            "un processus descendant a maintenu stderr ouvert après fin de commande : groupe terminé (fail-closed)"
+                .to_owned(),
+        ));
+    };
+    let _ = out_reader.join();
+    let _ = err_reader.join();
+    Ok(RawChildCapture {
+        status,
+        stdout: raw_stdout,
+        stderr: raw_stderr,
+    })
+}
+
 #[allow(clippy::print_stderr, reason = "alerte fuite masquée sur stderr")]
 fn execute_blind_and_scrub(
     ctx: &AppContext,
-    canonical_exe: &Path,
+    exe: &ResolvedExecutable,
     args_rest: &[String],
     injections: &[ResolvedInjection],
 ) -> Result<i32> {
-    let out = run_blind_child_and_scrub(canonical_exe, args_rest, injections)?;
+    let out = run_blind_child_and_scrub(exe, args_rest, injections)?;
 
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(&out.clean_stdout);
@@ -1048,9 +1191,17 @@ fn execute_blind_and_scrub(
 fn read_bounded_pipe<R: Read>(pipe: Option<R>) -> Result<Zeroizing<Vec<u8>>> {
     let mut buf = Zeroizing::new(Vec::new());
     if let Some(r) = pipe {
-        r.take(MAX_CHILD_STREAM_BYTES)
+        r.take(MAX_CHILD_STREAM_BYTES.saturating_add(1))
             .read_to_end(&mut buf)
             .map_err(|err| MaloError::io("lecture flux enfant vault", err))?;
+        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_CHILD_STREAM_BYTES {
+            // Fail-closed: never emit a truncated prefix that could split a secret across the
+            // 16 MiB boundary and bypass scrubbing.
+            return Err(MaloError::Vault(
+                "sortie de la commande enfant supérieure à 16 Mio : abandon fail-closed (aucune sortie émise)"
+                    .to_owned(),
+            ));
+        }
     }
     Ok(buf)
 }
@@ -1111,14 +1262,28 @@ fn request_vault_exec_approval(
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let frame = encode_frame(&IpcMessage::ApprovalRequest(Box::new(req.clone())))?;
-        let reply_bytes = malo_os::linux::spawn_popup_stdio(
+        let reply_bytes = match malo_os::linux::spawn_popup_stdio(
             &exe,
             None,
             &display_refs,
             &frame,
             req.timeout_seconds,
             |_, _| {},
-        )?;
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Ok(ApprovalResponse {
+                    version: IPC_PROTOCOL_VERSION,
+                    id: req.id,
+                    nonce: req.nonce,
+                    decision: ApprovalDecision::Deny,
+                    human_reason: format!(
+                        "pop-up indisponible ou délai dépassé (fail-closed) : {}",
+                        safe_err(&err)
+                    ),
+                });
+            }
+        };
         Ok(malo_ipc::validate_anonymous_approval_reply(
             &req,
             &reply_bytes,
@@ -1177,7 +1342,7 @@ fn prompt_missing_secret(
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let frame = encode_frame(&IpcMessage::SecretPromptRequest(Box::new(req.clone())))?;
-        let reply_bytes = malo_os::linux::spawn_popup_mode_stdio(
+        let reply_bytes = match malo_os::linux::spawn_popup_mode_stdio(
             &exe,
             malo_os::linux::PopupStdioMode::SecretPrompt,
             None,
@@ -1185,7 +1350,22 @@ fn prompt_missing_secret(
             &frame,
             req.timeout_seconds,
             |_, _| {},
-        )?;
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Ok(SecretPromptResponse {
+                    version: IPC_PROTOCOL_VERSION,
+                    id: req.id,
+                    nonce: req.nonce,
+                    decision: SecretPromptDecision::Deny,
+                    secret_value: String::new(),
+                    human_reason: format!(
+                        "pop-up secret indisponible ou délai dépassé (fail-closed) : {}",
+                        safe_err(&err)
+                    ),
+                });
+            }
+        };
         Ok(malo_ipc::validate_anonymous_secret_prompt_reply(
             &req,
             &reply_bytes,
@@ -1210,7 +1390,7 @@ mod tests {
     #[test]
     fn blind_exec_clears_parent_env_injects_secret_and_scrubs_stdout_and_stderr() -> TestResult {
         let flavor = malo_os::current_platform_info().flavor;
-        let Some((python_exe, _)) = resolve_canonical_executable("python3", flavor)? else {
+        let Some(python_exe) = resolve_canonical_executable("python3", flavor)? else {
             return Ok(());
         };
         let tmp = tempfile::tempdir()?;
@@ -1264,12 +1444,12 @@ mod tests {
     #[cfg(unix)]
     fn canonical_resolution_blocks_symlink_to_env() -> TestResult {
         let flavor = malo_os::current_platform_info().flavor;
-        let Some((env_bin, _)) = resolve_canonical_executable("env", flavor)? else {
+        let Some(env_bin) = resolve_canonical_executable("env", flavor)? else {
             return Ok(());
         };
         let tmp = tempfile::tempdir()?;
         let fake_bin = tmp.path().join("monoutil");
-        std::os::unix::fs::symlink(&env_bin, &fake_bin)?;
+        std::os::unix::fs::symlink(&env_bin.path, &fake_bin)?;
         let fake_s = fake_bin
             .to_str()
             .ok_or("chemin symlink non UTF-8")?
@@ -1280,7 +1460,7 @@ mod tests {
         assert!(
             validate_vault_exec_with_resolved_binary(
                 &argv,
-                resolved.as_ref().map(|(_, s)| s.as_str()),
+                resolved.as_ref().map(|e| e.utf8.as_str()),
             )
             .is_err()
         );

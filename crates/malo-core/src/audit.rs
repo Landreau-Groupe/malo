@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{MaloError, Result};
 use crate::hex::{ct_eq_hex, is_valid_sha256_hex, sha256_hex_pair};
-use crate::sanitize::{csv_safe_cell, sanitize_log_field};
+use crate::sanitize::{push_csv_safe_cell, sanitize_log_field};
 use crate::time::now_rfc3339;
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -387,24 +387,34 @@ pub fn export_json(entries: &[AuditEntry]) -> Result<String> {
 
 #[must_use]
 pub fn export_csv(entries: &[AuditEntry]) -> String {
-    let mut out = String::from(
+    use std::fmt::Write;
+    let mut out = String::with_capacity(85_usize.saturating_add(entries.len().saturating_mul(256)));
+    out.push_str(
         "seq,timestamp,category,action,decision,target,actor,risk,detail,prev_hash,entry_hash\n",
     );
+    let mut seq_buf = String::with_capacity(20);
     for e in entries {
-        let cols = [
-            csv_safe_cell(&e.seq.to_string()),
-            csv_safe_cell(&e.timestamp),
-            csv_safe_cell(e.category.as_str()),
-            csv_safe_cell(&e.action),
-            csv_safe_cell(e.decision.as_str()),
-            csv_safe_cell(&e.target),
-            csv_safe_cell(&e.actor),
-            csv_safe_cell(e.risk.as_str()),
-            csv_safe_cell(&e.detail),
-            csv_safe_cell(&e.prev_hash),
-            csv_safe_cell(&e.entry_hash),
+        seq_buf.clear();
+        let _ = write!(&mut seq_buf, "{}", e.seq);
+        let cols: [&str; 11] = [
+            &seq_buf,
+            &e.timestamp,
+            e.category.as_str(),
+            &e.action,
+            e.decision.as_str(),
+            &e.target,
+            &e.actor,
+            e.risk.as_str(),
+            &e.detail,
+            &e.prev_hash,
+            &e.entry_hash,
         ];
-        out.push_str(&cols.join(","));
+        for (i, col) in cols.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_csv_safe_cell(&mut out, col);
+        }
         out.push('\n');
     }
     out

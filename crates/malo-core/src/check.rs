@@ -223,7 +223,7 @@ fn compiled_matchers() -> Result<&'static CompiledMatchers> {
         ];
 
         let assignment_re = build(
-            r#"(?i)(?:secret|token|password|api_?key|private_?key)\s*[:=]\s*["']?([A-Za-z0-9+/=_\-]{24,})["']?"#,
+            r#"(?i)(?:secret|token|password|api_?key|private_?key)["']?\s*[:=]\s*["']?([A-Za-z0-9+/=_\-]{24,})["']?"#,
         )?;
 
         Ok(CompiledMatchers {
@@ -340,6 +340,32 @@ fn gather_scan_targets(
     Ok((collected, hit_limit))
 }
 
+fn looks_like_text_or_config(path: &Path, file_name: &str) -> bool {
+    file_name == ".env"
+        || file_name.starts_with(".env.")
+        || matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some(
+                "json"
+                    | "toml"
+                    | "yaml"
+                    | "yml"
+                    | "py"
+                    | "rs"
+                    | "js"
+                    | "ts"
+                    | "sh"
+                    | "md"
+                    | "txt"
+                    | "conf"
+                    | "cfg"
+                    | "ini"
+                    | "pem"
+                    | "key"
+            )
+        )
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "helper interne de scan fichier évitant une struct d'état superflue"
@@ -409,12 +435,37 @@ fn scan_single_path(
         *skipped_files = skipped_files.saturating_add(1);
         return;
     };
+    let looks_text_config = looks_like_text_or_config(path, file_name);
     let Ok(content) = std::str::from_utf8(&bytes) else {
         *skipped_files = skipped_files.saturating_add(1);
+        if looks_text_config {
+            findings.push(Finding {
+                rule_id: "MALO-SCAN-003".to_owned(),
+                category: CheckCategory::Governance,
+                severity: Severity::Medium,
+                path: rel,
+                line: 1,
+                message:
+                    "Fichier texte/config non UTF-8 ignoré (risque de contournement du scanner)."
+                        .to_owned(),
+                fingerprint: "non-utf8-skip".to_owned(),
+            });
+        }
         return;
     };
     if bytes.iter().take(1_024).any(|&b| b == 0) {
         *skipped_files = skipped_files.saturating_add(1);
+        if looks_text_config {
+            findings.push(Finding {
+                rule_id: "MALO-SCAN-003".to_owned(),
+                category: CheckCategory::Governance,
+                severity: Severity::Medium,
+                path: rel,
+                line: 1,
+                message: "Octet NUL détecté dans un fichier texte/config (risque de contournement du scanner).".to_owned(),
+                fingerprint: "nul-byte-skip".to_owned(),
+            });
+        }
         return;
     }
 

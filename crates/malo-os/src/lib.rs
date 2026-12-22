@@ -84,6 +84,76 @@ pub struct AppPaths {
     pub socket_file: PathBuf,
 }
 
+/// Returns the current effective UID on Unix platforms (`None` on non-Unix).
+#[must_use]
+pub fn current_effective_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid()` is a thread-safe POSIX syscall with no preconditions.
+        Some(unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn isolate_child_pgrp() -> std::io::Result<()> {
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe (POSIX.1-2008) and isolates the child in
+    // its own process group before `execve`.
+    if unsafe { libc::setpgid(0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Spawns `cmd` inside its own process group (`setpgid(0, 0)` on Unix) so that a timeout or
+/// abort can terminate the child AND any grandchildren holding `stdout`/`stderr` pipes open.
+///
+/// # Errors
+/// Returns the underlying OS spawn error.
+pub fn spawn_process_group_command(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `isolate_child_pgrp` invokes only the async-signal-safe `setpgid(0, 0)` syscall.
+        unsafe {
+            cmd.pre_exec(isolate_child_pgrp);
+        }
+    }
+    cmd.spawn()
+}
+
+/// Sends `SIGKILL` to the isolated process group `pgid` on Unix (no-op on non-Unix).
+pub fn kill_process_group_id(pgid: u32) {
+    #[cfg(unix)]
+    {
+        if let Ok(raw_pgid) = i32::try_from(pgid)
+            && raw_pgid > 1
+        {
+            // SAFETY: caller isolated the child in its own process group (`setpgid(0, 0)`).
+            unsafe {
+                let _ = libc::kill(-raw_pgid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+    }
+}
+
+/// Terminates a child spawned via `spawn_process_group_command` along with its entire process
+/// group on Unix (`SIGKILL` to `-pgid`), falling back to `child.kill()` on non-Unix.
+pub fn terminate_process_group(child: &mut std::process::Child) {
+    kill_process_group_id(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Resolves the authoritative user home directory directly from the OS account database
 /// (`getpwuid_r(geteuid())` on Unix, never trusting caller-supplied `$HOME`), validating that it
 /// is an absolute non-symlink secure directory outside `/tmp`/`/var/tmp`/`/dev/shm`.
@@ -124,13 +194,16 @@ pub fn authoritative_user_home() -> Option<PathBuf> {
             }
             // SAFETY: `pw_dir` is a valid NUL-terminated C string inside `buf`.
             let dir_str = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_str().ok()?;
-            let flavor = current_platform_info().flavor;
-            if malo_core::paths::validate_xdg_abs_path(dir_str, flavor).is_err() {
+            let trimmed = dir_str.trim_end_matches('/');
+            if trimmed.is_empty()
+                || std::fs::symlink_metadata(trimmed).is_ok_and(|m| m.file_type().is_symlink())
+            {
                 return None;
             }
-            let path = PathBuf::from(dir_str);
-            if fs_safe::validate_secure_dir(&path).is_ok() {
-                return Some(path);
+            let flavor = OsPathFlavor::current();
+            let canon = malo_core::paths::validate_xdg_abs_path(trimmed, flavor).ok()?;
+            if fs_safe::validate_secure_dir(&canon).is_ok() {
+                return Some(canon);
             }
             return None;
         }

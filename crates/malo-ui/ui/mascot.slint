@@ -1,36 +1,88 @@
+import { Theme } from "theme.slint";
+
+/// 3D studio icon powered by a pre-rendered multi-angle sprite strip (`*-anim.png`) and a bounded
+/// low-CPU Slint `Timer` (`0..239`, zero `i32` overflow, zero 60 Hz idle repaint under software
+/// rendering, single `Image` element with zero conditional churn).
 export component MaloIcon3D inherits Rectangle {
     in property <string> kind: "fox";
     in property <length> icon-size: 32px;
+    in property <bool> animated: false;
+    in property <bool> glow: false;
+
+    private property <int> anim-step: 0;
+    private property <int> frame-count: (root.kind == "shield" || root.kind == "vault" || root.kind == "key" || root.kind == "alert")
+        ? 12
+        : (root.kind == "folder" || root.kind == "ssh" || root.kind == "git" || root.kind == "timer" || root.kind == "admin" || root.kind == "hazard")
+            ? 8
+            : 16;
+    private property <int> frame-px: (root.kind == "shield" || root.kind == "vault" || root.kind == "key" || root.kind == "alert")
+        ? 112
+        : (root.kind == "folder" || root.kind == "ssh" || root.kind == "git" || root.kind == "timer" || root.kind == "admin" || root.kind == "hazard")
+            ? 104
+            : 160;
+    private property <int> frame-idx: root.animated ? Math.mod(root.anim-step, root.frame-count) : 0;
+    private property <float> bob: root.animated ? Math.sin(root.anim-step * 15deg) : 0.0;
+    private property <float> pulse: root.animated ? (0.5 + 0.5 * Math.sin(root.anim-step * 18deg)) : 0.35;
+    private property <color> glow-color: root.kind == "alert" || root.kind == "hazard"
+        ? Theme.danger
+        : (root.kind == "shield" || root.kind == "folder")
+            ? Theme.success
+            : (root.kind == "ssh" || root.kind == "key" || root.kind == "timer")
+                ? Theme.teal
+                : Theme.accent;
 
     width: root.icon-size;
     height: root.icon-size;
     background: transparent;
 
+    Timer {
+        interval: 145ms;
+        running: root.animated;
+        triggered => {
+            root.anim-step = Math.mod(root.anim-step + 1, 240);
+        }
+    }
+
+    if root.glow: Rectangle {
+        width: root.icon-size * (0.82 + 0.08 * root.pulse);
+        height: self.width;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: self.width / 2;
+        background: root.glow-color;
+        opacity: 0.11 + 0.08 * root.pulse;
+    }
+
     Image {
         width: 100%;
         height: 100%;
+        y: root.bob * (root.icon-size * 0.035);
         image-fit: contain;
+        source-clip-x: root.frame-idx * root.frame-px;
+        source-clip-y: 0;
+        source-clip-width: root.frame-px;
+        source-clip-height: root.frame-px;
         source: root.kind == "shield"
-            ? @image-url("../assets/3d/icon-shield.png")
+            ? @image-url("../assets/3d/icon-shield-anim.png")
             : root.kind == "alert"
-                ? @image-url("../assets/3d/icon-alert.png")
+                ? @image-url("../assets/3d/icon-alert-anim.png")
                 : root.kind == "folder"
-                    ? @image-url("../assets/3d/icon-folder.png")
+                    ? @image-url("../assets/3d/icon-folder-anim.png")
                     : root.kind == "ssh"
-                        ? @image-url("../assets/3d/icon-ssh.png")
+                        ? @image-url("../assets/3d/icon-ssh-anim.png")
                         : root.kind == "git"
-                            ? @image-url("../assets/3d/icon-git.png")
+                            ? @image-url("../assets/3d/icon-git-anim.png")
                             : root.kind == "vault"
-                                ? @image-url("../assets/3d/icon-vault.png")
+                                ? @image-url("../assets/3d/icon-vault-anim.png")
                                 : root.kind == "key"
-                                    ? @image-url("../assets/3d/icon-key.png")
+                                    ? @image-url("../assets/3d/icon-key-anim.png")
                                     : root.kind == "timer"
-                                        ? @image-url("../assets/3d/icon-timer.png")
+                                        ? @image-url("../assets/3d/icon-timer-anim.png")
                                         : root.kind == "admin"
-                                            ? @image-url("../assets/3d/icon-admin.png")
+                                            ? @image-url("../assets/3d/icon-admin-anim.png")
                                             : root.kind == "hazard"
-                                                ? @image-url("../assets/3d/icon-hazard.png")
-                                                : @image-url("../assets/3d/mascot-fox.png");
+                                                ? @image-url("../assets/3d/icon-hazard-anim.png")
+                                                : @image-url("../assets/3d/mascot-fox-anim.png");
         accessible-role: image;
         accessible-label: root.kind == "shield"
             ? "Icône 3D bouclier"
@@ -56,40 +108,106 @@ export component MaloIcon3D inherits Rectangle {
     }
 }
 
+/// Animated 3D Fox mascot driven by a bounded `Timer` (`140ms`, `0..239`, zero `i32` overflow,
+/// low CPU under software renderer). Supports 4 states (`calm`, `shield`, `question`, `alert`)
+/// with breathing studio halo, sonar radar pulse ring on `alert`/`question`, and 3D status badge.
 export component MaloMascot inherits Rectangle {
     in property <string> state: "calm";
     in property <length> icon-size: 72px;
+    in property <bool> animated: true;
+
+    private property <int> anim-step: 0;
+    private property <int> fox-frame: root.animated ? Math.mod(root.anim-step, 16) : 0;
+    private property <int> badge-frame: !root.animated
+        ? 0
+        : root.state == "question"
+            ? Math.mod(root.anim-step, 8)
+            : Math.mod(root.anim-step, 12);
+    private property <int> badge-px: root.state == "question" ? 104 : 112;
+    private property <float> bob: root.animated ? Math.sin(root.anim-step * 15deg) : 0.0;
+    private property <float> pulse: root.animated ? (0.5 + 0.5 * Math.sin(root.anim-step * 18deg)) : 0.35;
+    private property <float> sonar: root.animated ? (Math.mod(root.anim-step, 12) / 12.0) : 0.0;
+    private property <color> aura-color: root.state == "alert"
+        ? Theme.danger
+        : root.state == "shield"
+            ? Theme.success
+            : root.state == "question"
+                ? Theme.teal
+                : Theme.accent;
 
     width: root.icon-size;
     height: root.icon-size;
     background: transparent;
 
-    Image {
-        width: 100%;
-        height: 100%;
-        image-fit: contain;
-        source: @image-url("../assets/3d/mascot-fox.png");
-        accessible-role: image;
-        accessible-label: root.state == "question"
-            ? "Mascotte 3D Malo — demande de validation"
-            : root.state == "shield"
-                ? "Mascotte 3D Malo — bouclier actif"
-                : root.state == "alert"
-                    ? "Mascotte 3D Malo — alerte de sécurité"
-                    : "Mascotte 3D Malo — veille sereine";
+    Timer {
+        interval: 140ms;
+        running: root.animated;
+        triggered => {
+            root.anim-step = Math.mod(root.anim-step + 1, 240);
+        }
     }
 
-    // Crisp 3D status emblem in bottom-right corner for shield / question / alert states
+    // Breathing studio halo behind the 3D Fox
+    Rectangle {
+        width: root.icon-size * (0.76 + 0.09 * root.pulse);
+        height: self.width;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: self.width / 2;
+        background: root.aura-color;
+        opacity: 0.12 + 0.09 * root.pulse;
+    }
+
+    // Expanding sonar pulse ring on active question / alert states
+    if root.animated && (root.state == "alert" || root.state == "question"): Rectangle {
+        width: root.icon-size * (0.64 + 0.34 * root.sonar);
+        height: self.width;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: self.width / 2;
+        background: transparent;
+        border-width: 2px;
+        border-color: root.aura-color;
+        opacity: (1.0 - root.sonar) * 0.55;
+    }
+
+    // 16-frame 3D Fox animation + gentle levitation
+    Image {
+        width: 96%;
+        height: 96%;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + root.bob * (root.icon-size * 0.032);
+        image-fit: contain;
+        source-clip-x: root.fox-frame * 160;
+        source-clip-y: 0;
+        source-clip-width: 160;
+        source-clip-height: 160;
+        source: @image-url("../assets/3d/mascot-fox-anim.png");
+        accessible-role: image;
+        accessible-label: root.state == "question"
+            ? "Mascotte 3D Malo animée — demande de validation"
+            : root.state == "shield"
+                ? "Mascotte 3D Malo animée — bouclier actif"
+                : root.state == "alert"
+                    ? "Mascotte 3D Malo animée — alerte de sécurité"
+                    : "Mascotte 3D Malo animée — veille sereine";
+    }
+
+    // Animated 3D status emblem in bottom-right corner bobbing in counter-phase
     if root.state != "calm": Image {
         width: root.icon-size * 0.44;
         height: root.icon-size * 0.44;
         x: root.width - self.width;
-        y: root.height - self.height;
+        y: root.height - self.height - root.bob * (root.icon-size * 0.022);
         image-fit: contain;
+        source-clip-x: root.badge-frame * root.badge-px;
+        source-clip-y: 0;
+        source-clip-width: root.badge-px;
+        source-clip-height: root.badge-px;
         source: root.state == "question"
-            ? @image-url("../assets/3d/icon-timer.png")
+            ? @image-url("../assets/3d/icon-timer-anim.png")
             : root.state == "shield"
-                ? @image-url("../assets/3d/icon-shield.png")
-                : @image-url("../assets/3d/icon-alert.png");
+                ? @image-url("../assets/3d/icon-shield-anim.png")
+                : @image-url("../assets/3d/icon-alert-anim.png");
     }
 }

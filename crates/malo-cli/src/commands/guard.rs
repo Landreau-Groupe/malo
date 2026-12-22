@@ -292,31 +292,12 @@ fn run_level2_ipc_daemon(ctx: &mut AppContext, max_requests: Option<usize>) -> R
                     killswitch_active: ks_active,
                 }
             }
-            IpcMessage::ReloadConfig { .. } => {
-                match AppContext::load(was_portable, reload_override.as_deref()) {
-                    Ok(reloaded)
-                        if reloaded.config.security_level == SecurityLevel::Hardened
-                            && reloaded.paths.socket_file == expected_socket =>
-                    {
-                        new_ctx = Some(reloaded);
-                        IpcMessage::Ack {
-                            version: IPC_PROTOCOL_VERSION,
-                            ok: true,
-                            message: "configuration rechargée".to_owned(),
-                        }
-                    }
-                    Ok(_) => IpcMessage::Ack {
-                        version: IPC_PROTOCOL_VERSION,
-                        ok: false,
-                        message: "rechargement refusé : changement de niveau ou de socket non autorisé à chaud".to_owned(),
-                    },
-                    Err(err) => IpcMessage::Ack {
-                        version: IPC_PROTOCOL_VERSION,
-                        ok: false,
-                        message: format!("échec rechargement : {}", safe_err(&err)),
-                    },
-                }
-            }
+            IpcMessage::ReloadConfig { .. } => handle_level2_reload(
+                was_portable,
+                reload_override.as_deref(),
+                &expected_socket,
+                &mut new_ctx,
+            ),
             _ => IpcMessage::Ack {
                 version: IPC_PROTOCOL_VERSION,
                 ok: false,
@@ -335,12 +316,69 @@ fn run_level2_ipc_daemon(ctx: &mut AppContext, max_requests: Option<usize>) -> R
 }
 
 #[cfg(unix)]
+fn handle_level2_reload(
+    was_portable: bool,
+    reload_override: Option<&std::path::Path>,
+    expected_socket: &std::path::Path,
+    new_ctx: &mut Option<AppContext>,
+) -> malo_core::ipc_proto::IpcMessage {
+    use crate::context::safe_err;
+    use malo_core::ipc_proto::{IPC_PROTOCOL_VERSION, IpcMessage};
+
+    match AppContext::load(was_portable, reload_override) {
+        Ok(reloaded)
+            if reloaded.config.security_level == SecurityLevel::Hardened
+                && reloaded.paths.socket_file == expected_socket =>
+        {
+            match GuardPolicy::compile(
+                &reloaded.config,
+                &reloaded.paths.config_dir,
+                &[],
+                reloaded.flavor,
+            ) {
+                Ok(_) => {
+                    *new_ctx = Some(reloaded);
+                    IpcMessage::Ack {
+                        version: IPC_PROTOCOL_VERSION,
+                        ok: true,
+                        message: "configuration rechargée".to_owned(),
+                    }
+                }
+                Err(err) => IpcMessage::Ack {
+                    version: IPC_PROTOCOL_VERSION,
+                    ok: false,
+                    message: format!(
+                        "rechargement refusé (politique invalide) : {}",
+                        safe_err(&err)
+                    ),
+                },
+            }
+        }
+        Ok(_) => IpcMessage::Ack {
+            version: IPC_PROTOCOL_VERSION,
+            ok: false,
+            message: "rechargement refusé : changement de niveau ou de socket non autorisé à chaud"
+                .to_owned(),
+        },
+        Err(err) => IpcMessage::Ack {
+            version: IPC_PROTOCOL_VERSION,
+            ok: false,
+            message: format!("échec rechargement : {}", safe_err(&err)),
+        },
+    }
+}
+
+#[cfg(unix)]
 fn read_audit_anchor_for_status(anchor_path: &std::path::Path) -> String {
     match std::fs::symlink_metadata(anchor_path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(_) => "ERREUR_ANCRE".to_owned(),
-        Ok(_) => malo_os::fs_safe::read_regular_bounded(anchor_path, 128)
-            .map_or_else(|_| "ERREUR_ANCRE".to_owned(), |s| s.trim().to_owned()),
+        Ok(meta) if meta.file_type().is_file() => {
+            malo_os::fs_safe::read_regular_bounded(anchor_path, 128)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| malo_core::hex::is_valid_sha256_hex(s))
+                .unwrap_or_default()
+        }
+        _ => String::new(),
     }
 }
 
@@ -349,6 +387,118 @@ fn run_level2_ipc_daemon(_ctx: &mut AppContext, _max_requests: Option<usize>) ->
     Err(MaloError::LevelUnavailable(
         "démon IPC Niveau 2 réservé aux plateformes Unix (Named Pipe Windows planifié sous service dédié)".to_owned(),
     ))
+}
+
+#[cfg(target_os = "linux")]
+struct Level3AuditMsg {
+    action: &'static str,
+    decision: malo_core::audit::AuditDecision,
+    target: String,
+    actor: String,
+    risk: malo_core::audit::AuditRisk,
+    detail: String,
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::print_stderr,
+    reason = "worker d'audit asynchrone Niveau 3 évitant tout auto-deadlock FAN_OPEN_PERM"
+)]
+fn spawn_level3_audit_worker(
+    audit_file: std::path::PathBuf,
+    anchor_file: std::path::PathBuf,
+) -> Result<std::sync::mpsc::SyncSender<Level3AuditMsg>> {
+    use malo_core::audit::AuditEventInput;
+    use malo_os::fs_safe::append_audit_entry;
+
+    use crate::context::safe_err;
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Level3AuditMsg>(256);
+    std::thread::Builder::new()
+        .name("malo-l3-audit".to_owned())
+        .spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                if let Err(err) = append_audit_entry(
+                    &audit_file,
+                    &anchor_file,
+                    &AuditEventInput {
+                        category: AuditCategory::Guard,
+                        action: msg.action,
+                        decision: msg.decision,
+                        target: &msg.target,
+                        actor: &msg.actor,
+                        risk: msg.risk,
+                        detail: &msg.detail,
+                    },
+                ) {
+                    eprintln!("ALERTE audit Niveau 3 : {}", safe_err(&err));
+                }
+            }
+        })
+        .map_err(|err| MaloError::io("démarrage worker audit Niveau 3", err))?;
+    Ok(tx)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::print_stderr,
+    reason = "serveur IPC statut lecture seule pour démon Niveau 3"
+)]
+fn spawn_level3_status_server(
+    socket_file: std::path::PathBuf,
+    anchor_file: std::path::PathBuf,
+    rules_count: usize,
+) {
+    use malo_core::ipc_proto::{IPC_PROTOCOL_VERSION, IpcMessage};
+
+    use crate::context::safe_err;
+
+    let _ = std::thread::Builder::new()
+        .name("malo-l3-status".to_owned())
+        .spawn(move || {
+            let server = match malo_ipc::LocalIpcServer::bind(&socket_file) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!(
+                        "INFO : socket statut Niveau 3 indisponible : {}",
+                        safe_err(&err)
+                    );
+                    return;
+                }
+            };
+            loop {
+                let res = server.serve_one(|msg| match msg {
+                    IpcMessage::Ping { .. } => IpcMessage::Pong {
+                        version: IPC_PROTOCOL_VERSION,
+                        security_level: SecurityLevel::SystemShield,
+                        pid: std::process::id(),
+                    },
+                    IpcMessage::StatusRequest { .. } => {
+                        let audit_head = read_audit_anchor_for_status(&anchor_file);
+                        let ks_active = matches!(
+                            malo_os::check_killswitch_level3(),
+                            KillswitchStatus::Active { .. }
+                        );
+                        IpcMessage::StatusResponse {
+                            version: IPC_PROTOCOL_VERSION,
+                            security_level: SecurityLevel::SystemShield,
+                            daemon_running: true,
+                            rules_count,
+                            audit_head,
+                            killswitch_active: ks_active,
+                        }
+                    }
+                    _ => IpcMessage::Ack {
+                        version: IPC_PROTOCOL_VERSION,
+                        ok: false,
+                        message: "opération non autorisée à chaud au Niveau 3".to_owned(),
+                    },
+                });
+                if let Err(err) = res {
+                    eprintln!("Requête IPC Niveau 3 refusée : {}", safe_err(&err));
+                }
+            }
+        });
 }
 
 #[cfg(target_os = "linux")]
@@ -367,8 +517,6 @@ fn run_level3_daemon(ctx: &AppContext) -> Result<i32> {
     use malo_core::policy::TtlCache;
     use malo_os::linux::{FanotifyGuard, PollOutcome, is_root};
 
-    use crate::context::safe_err;
-
     if !is_root() {
         return Err(MaloError::LevelUnavailable(
             "Niveau 3 refuse de démarrer sans privilèges root/CAP_SYS_ADMIN (aucune rétrogradation silencieuse). Voir docs/INSTALL_LEVEL3.md.".to_owned(),
@@ -377,9 +525,13 @@ fn run_level3_daemon(ctx: &AppContext) -> Result<i32> {
 
     let exe =
         std::env::current_exe().map_err(|err| MaloError::io("localisation binaire malo", err))?;
+    // Exclude ONLY Malo's exact operational files (never the whole `config_dir` or `vault.*`,
+    // so relative `protected_dirs` and `vault.key` stay strictly protected!).
     let mut runtime_exclusions: Vec<PathBuf> = vec![
-        ctx.paths.config_dir.clone(),
-        ctx.paths.state_dir.clone(),
+        ctx.paths.config_file.clone(),
+        ctx.paths.audit_file.clone(),
+        ctx.paths.audit_state_file.clone(),
+        ctx.paths.audit_anchor_file.clone(),
         ctx.paths.runtime_dir.clone(),
     ];
     if let Ok(canon_exe) = std::fs::canonicalize(&exe) {
@@ -402,6 +554,22 @@ fn run_level3_daemon(ctx: &AppContext) -> Result<i32> {
         ));
     }
 
+    let audit_tx = spawn_level3_audit_worker(
+        ctx.paths.audit_file.clone(),
+        ctx.paths.audit_anchor_file.clone(),
+    )?;
+    let rules_count = ctx
+        .config
+        .guard
+        .protected_dirs
+        .len()
+        .saturating_add(ctx.config.guard.protected_files.len());
+    spawn_level3_status_server(
+        ctx.paths.socket_file.clone(),
+        ctx.paths.audit_anchor_file.clone(),
+        rules_count,
+    );
+
     let ttl_cache = Arc::new(Mutex::new(TtlCache::default()));
     let active_popups = Arc::new(AtomicUsize::new(0));
     let mut last_ks_log: Option<Instant> = None;
@@ -414,17 +582,15 @@ fn run_level3_daemon(ctx: &AppContext) -> Result<i32> {
         match guard.poll_next(500)? {
             PollOutcome::Timeout => {}
             PollOutcome::QueueOverflow => {
-                if let Err(err) = ctx.append_audit(
-                    AuditCategory::Guard,
-                    "fanotify_overflow",
-                    AuditDecision::Alert,
-                    "kernel_queue",
-                    "fanotify",
-                    AuditRisk::High,
-                    "FAN_Q_OVERFLOW détecté : des événements peuvent avoir été perdus",
-                ) {
-                    eprintln!("ALERTE audit : {}", safe_err(&err));
-                }
+                let _ = audit_tx.try_send(Level3AuditMsg {
+                    action: "fanotify_overflow",
+                    decision: AuditDecision::Alert,
+                    target: "kernel_queue".to_owned(),
+                    actor: "fanotify".to_owned(),
+                    risk: AuditRisk::High,
+                    detail: "FAN_Q_OVERFLOW détecté : des événements peuvent avoir été perdus"
+                        .to_owned(),
+                });
             }
             PollOutcome::Event(event) => {
                 dispatch_fanotify_event(
@@ -433,6 +599,7 @@ fn run_level3_daemon(ctx: &AppContext) -> Result<i32> {
                     &guard,
                     &ttl_cache,
                     &active_popups,
+                    &audit_tx,
                     &exe,
                     &ks,
                     &mut last_ks_log,
@@ -454,6 +621,7 @@ fn dispatch_fanotify_event(
     guard: &std::sync::Arc<malo_os::linux::FanotifyGuard>,
     ttl_cache: &std::sync::Arc<std::sync::Mutex<malo_core::policy::TtlCache>>,
     active_popups: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    audit_tx: &std::sync::mpsc::SyncSender<Level3AuditMsg>,
     exe: &std::path::Path,
     ks: &KillswitchStatus,
     last_ks_log: &mut Option<std::time::Instant>,
@@ -464,15 +632,25 @@ fn dispatch_fanotify_event(
 
     const MAX_ACTIVE_POPUPS: usize = 4;
 
-    if guard.is_self_or_popup(&event) {
+    // ONLY the daemon's own PID bypasses policy evaluation (popup PIDs are untrusted user-space
+    // processes and MUST be evaluated against `Protected` rules!).
+    if guard.is_self(&event) {
         let _ = event.respond(true);
         return;
     }
-    if killswitch_allows_access(ctx, ks, last_ks_log) {
+    if killswitch_allows_access(audit_tx, ks, last_ks_log) {
         let _ = event.respond(true);
         return;
     }
     let Some(ref target_path) = event.resolved_path else {
+        let _ = audit_tx.try_send(Level3AuditMsg {
+            action: "file_access",
+            decision: AuditDecision::Deny,
+            target: "<unresolved-fd>".to_owned(),
+            actor: format!("pid:{}", event.pid),
+            risk: AuditRisk::High,
+            detail: "impossible de résoudre /proc/self/fd (fail-closed)".to_owned(),
+        });
         let _ = event.respond(false);
         return;
     };
@@ -483,15 +661,14 @@ fn dispatch_fanotify_event(
             return;
         }
         PolicyDecision::DenyError { reason } => {
-            let _ = ctx.append_audit(
-                AuditCategory::Guard,
-                "file_access",
-                AuditDecision::Deny,
-                &safe_disp(target_path),
-                &format!("pid:{}", event.pid),
-                AuditRisk::High,
-                &reason,
-            );
+            let _ = audit_tx.try_send(Level3AuditMsg {
+                action: "file_access",
+                decision: AuditDecision::Deny,
+                target: safe_disp(target_path),
+                actor: format!("pid:{}", event.pid),
+                risk: AuditRisk::High,
+                detail: reason,
+            });
             let _ = event.respond(false);
             return;
         }
@@ -503,18 +680,33 @@ fn dispatch_fanotify_event(
         } => (canonical_path, rule_label, strict),
     };
 
+    // Never allow a pop-up helper PID (unprivileged, potentially ptraced under yama=0/WSL2) to
+    // access a Protected path, and never spawn a recursive pop-up for it.
+    if guard.is_popup(&event) {
+        let _ = audit_tx.try_send(Level3AuditMsg {
+            action: "popup_protected_access_denied",
+            decision: AuditDecision::Deny,
+            target: safe_disp(target_path),
+            actor: format!("popup_pid:{}", event.pid),
+            risk: AuditRisk::High,
+            detail: "tentative d'accès à une ressource protégée par un processus pop-up refusée"
+                .to_owned(),
+        });
+        let _ = event.respond(false);
+        return;
+    }
+
     let prev = active_popups.fetch_add(1, Ordering::AcqRel);
     if prev >= MAX_ACTIVE_POPUPS {
         active_popups.fetch_sub(1, Ordering::AcqRel);
-        let _ = ctx.append_audit(
-            AuditCategory::Guard,
-            "popup_limit_reached",
-            AuditDecision::Deny,
-            &safe_disp(target_path),
-            &format!("pid:{}", event.pid),
-            AuditRisk::High,
-            "plafond de pop-ups concurrents atteint (fail-closed)",
-        );
+        let _ = audit_tx.try_send(Level3AuditMsg {
+            action: "popup_limit_reached",
+            decision: AuditDecision::Deny,
+            target: safe_disp(target_path),
+            actor: format!("pid:{}", event.pid),
+            risk: AuditRisk::High,
+            detail: "plafond de pop-ups concurrents atteint (fail-closed)".to_owned(),
+        });
         let _ = event.respond(false);
         return;
     }
@@ -523,6 +715,7 @@ fn dispatch_fanotify_event(
         guard,
         ttl_cache,
         active_popups,
+        audit_tx,
         exe,
         event,
         canonical_key,
@@ -551,12 +744,14 @@ fn spawn_fanotify_worker(
     guard: &std::sync::Arc<malo_os::linux::FanotifyGuard>,
     ttl_cache: &std::sync::Arc<std::sync::Mutex<malo_core::policy::TtlCache>>,
     active_popups: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    audit_tx: &std::sync::mpsc::SyncSender<Level3AuditMsg>,
     exe: &std::path::Path,
     event: malo_os::linux::PendingFanotifyEvent,
     canonical_key: String,
     rule_label: String,
     strict: bool,
 ) {
+    use malo_core::audit::{AuditDecision, AuditRisk};
     use std::sync::Arc;
 
     let worker_guard = Arc::clone(guard);
@@ -567,23 +762,47 @@ fn spawn_fanotify_worker(
     let worker_anchor_file = ctx.paths.audit_anchor_file.clone();
     let worker_timeout = ctx.config.guard.timeout_seconds;
     let worker_ttl = ctx.config.guard.allow_ttl_seconds;
-    // Keep the poll loop non-blocking so self/pop-up accesses are allowed immediately (zero deadlock).
-    std::thread::spawn(move || {
-        let _slot = slot_guard;
-        handle_fanotify_worker(
-            &worker_audit_file,
-            &worker_anchor_file,
-            worker_timeout,
-            worker_ttl,
-            &worker_guard,
-            &worker_cache,
-            &worker_exe,
-            event,
-            &canonical_key,
-            &rule_label,
-            strict,
-        );
-    });
+    let audit_tx_worker = audit_tx.clone();
+    let fallback_target = event
+        .resolved_path
+        .as_deref()
+        .map_or_else(|| "<unresolved-fd>".to_owned(), safe_disp);
+    let fallback_pid = event.pid;
+
+    // Never panic on thread spawn failure (`panic = "abort"` would close fanotify_fd and fail-open!).
+    let spawn_res = std::thread::Builder::new()
+        .name("malo-fanotify-worker".to_owned())
+        .spawn(move || {
+            let _slot = slot_guard;
+            handle_fanotify_worker(
+                &worker_audit_file,
+                &worker_anchor_file,
+                worker_timeout,
+                worker_ttl,
+                &worker_guard,
+                &worker_cache,
+                &audit_tx_worker,
+                &worker_exe,
+                event,
+                &canonical_key,
+                &rule_label,
+                strict,
+            );
+        });
+    if let Err(err) = spawn_res {
+        // `event` was moved into the closure and dropped on `Err`, sending `FAN_DENY` via Drop!
+        let _ = audit_tx.try_send(Level3AuditMsg {
+            action: "worker_spawn_failed",
+            decision: AuditDecision::Deny,
+            target: fallback_target,
+            actor: format!("pid:{fallback_pid}"),
+            risk: AuditRisk::High,
+            detail: format!(
+                "échec création thread worker fanotify (refus fail-closed) : {}",
+                strip_unsafe_display_chars(&err.to_string())
+            ),
+        });
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -628,6 +847,7 @@ fn handle_fanotify_worker(
     allow_ttl_seconds: u64,
     guard: &malo_os::linux::FanotifyGuard,
     ttl_cache: &std::sync::Mutex<malo_core::policy::TtlCache>,
+    audit_tx: &std::sync::mpsc::SyncSender<Level3AuditMsg>,
     exe: &std::path::Path,
     event: malo_os::linux::PendingFanotifyEvent,
     canonical_key: &str,
@@ -649,6 +869,14 @@ fn handle_fanotify_worker(
         proc_info.uid.filter(|&u| u > 0),
         proc_info.gid.filter(|&g| g > 0),
     ) else {
+        let _ = audit_tx.try_send(Level3AuditMsg {
+            action: "file_access",
+            decision: AuditDecision::Deny,
+            target: safe_disp(target_path),
+            actor: format!("pid:{}", proc_info.pid),
+            risk: AuditRisk::High,
+            detail: "processus appelant root ou UID/GID non résolu : refus fail-closed".to_owned(),
+        });
         let _ = event.respond(false);
         return;
     };
@@ -713,7 +941,7 @@ fn handle_fanotify_worker(
 
 #[cfg(target_os = "linux")]
 fn killswitch_allows_access(
-    ctx: &AppContext,
+    audit_tx: &std::sync::mpsc::SyncSender<Level3AuditMsg>,
     ks: &KillswitchStatus,
     last_ks_log: &mut Option<std::time::Instant>,
 ) -> bool {
@@ -726,30 +954,29 @@ fn killswitch_allows_access(
         KillswitchStatus::Active { path } => {
             if last_ks_log.is_none_or(|t| t.elapsed() >= ks_log_interval) {
                 *last_ks_log = Some(Instant::now());
-                let _ = ctx.append_audit(
-                    AuditCategory::Guard,
-                    "killswitch_active",
-                    AuditDecision::Alert,
-                    path,
-                    "system",
-                    AuditRisk::High,
-                    "kill-switch d'urgence actif : accès autorisé temporairement",
-                );
+                let _ = audit_tx.try_send(Level3AuditMsg {
+                    action: "killswitch_active",
+                    decision: AuditDecision::Alert,
+                    target: path.clone(),
+                    actor: "system".to_owned(),
+                    risk: AuditRisk::High,
+                    detail: "kill-switch d'urgence actif : accès autorisé temporairement"
+                        .to_owned(),
+                });
             }
             true
         }
         KillswitchStatus::TamperedOrInvalid { path, reason } => {
             if last_ks_log.is_none_or(|t| t.elapsed() >= ks_log_interval) {
                 *last_ks_log = Some(Instant::now());
-                let _ = ctx.append_audit(
-                    AuditCategory::Guard,
-                    "killswitch_invalid",
-                    AuditDecision::Alert,
-                    path,
-                    "system",
-                    AuditRisk::High,
-                    reason,
-                );
+                let _ = audit_tx.try_send(Level3AuditMsg {
+                    action: "killswitch_invalid",
+                    decision: AuditDecision::Alert,
+                    target: path.clone(),
+                    actor: "system".to_owned(),
+                    risk: AuditRisk::High,
+                    detail: reason.clone(),
+                });
             }
             false
         }

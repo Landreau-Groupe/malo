@@ -38,8 +38,12 @@ pub const fn is_elevated() -> Option<bool> {
 
 #[must_use]
 pub fn has_gui_session() -> bool {
-    std::env::var_os("SESSIONNAME")
-        .is_some_and(|v| !v.to_string_lossy().eq_ignore_ascii_case("Services"))
+    std::env::var_os("SESSIONNAME").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        !s.is_empty() && !s.eq_ignore_ascii_case("Services")
+    }) && std::env::var_os("SSH_TTY").is_none()
+        && std::env::var_os("SSH_CONNECTION").is_none()
+        && std::env::var_os("SSH_CLIENT").is_none()
 }
 
 #[must_use]

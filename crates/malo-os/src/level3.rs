@@ -12,13 +12,19 @@ fn validate_bin_path(raw: &str, windows_style: bool) -> Result<()> {
         });
     }
     if windows_style {
-        if raw.contains([
-            '"', '%', '!', '&', '|', '$', '`', ';', '\'', '\u{2018}', '\u{2019}', '\u{201A}',
-            '\u{201B}',
-        ]) {
+        malo_core::paths::validate_path_str(raw, malo_core::paths::OsPathFlavor::Windows)?;
+        if !malo_core::paths::is_absolute_for_flavor(raw, malo_core::paths::OsPathFlavor::Windows)
+            || raw.starts_with(r"\\")
+            || raw.starts_with("//")
+            || raw.contains([
+                '"', '%', '!', '&', '|', '$', '`', ';', '\'', '\u{2018}', '\u{2019}', '\u{201A}',
+                '\u{201B}',
+            ])
+        {
             return Err(MaloError::InvalidPath {
                 path: "<chemin Windows invalide>".to_owned(),
-                reason: "caractère shell/quote interdit dans le script PowerShell".to_owned(),
+                reason: "chemin absolu Windows local (sans UNC ni caractère shell) requis"
+                    .to_owned(),
             });
         }
     } else if !raw.starts_with('/')
@@ -69,7 +75,7 @@ RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
 LockPersonality=yes
-PrivateTmp=yes
+# Note : PrivateTmp reste désactivé afin que `/tmp/.X11-unix` reste joignable pour `malo popup` X11.
 UMask=0077
 # CAP_SYS_ADMIN requis pour fanotify FAN_OPEN_PERM ; CAP_SETUID/CAP_SETGID uniquement si ce démon
 # spawn directement malo popup avec abaissement de privilèges.

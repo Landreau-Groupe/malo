@@ -1,6 +1,6 @@
 # Spécification d'architecture — Suite SI `malo`
 
-> **Statut** : Jalon 0 révisé (Fondations) · **Cible** : Binaire unique `malo` (Rust 2024 + Slint)  
+> **Statut** : v0.1.0 — Implémentation complète & auditée · **Cible** : Binaire unique `malo` (Rust 2024 + Slint)  
 > **Posture** : 100 % déterministe, zéro IA/LLM, zéro appel réseau sortant, zéro télémétrie, zéro pilote noyau tiers.  
 > **Licence** : Code original sous `MIT OR Apache-2.0`. L'exécutable lié à Slint est distribuable selon la licence `LicenseRef-Slint-Royalty-free-2.0` (attribution requise dans les notices de distribution).
 
@@ -13,7 +13,7 @@
 1. **Défense en profondeur** : filtre lexical déterministe avant pop-up, canonisation `realpath` + contrôle `fstat`/`O_NOFOLLOW`, journal d'audit chaîné SHA-256, `manifest.sha256` sur les instructions IA et `malo.toml`.
 2. **Moindre privilège** : Niveau 1 portable sans élévation ; permissions `0700`/`0600` sur répertoires, sockets et journaux ; au Niveau 3, confinement systemd (`NoNewPrivileges`, `ProtectSystem`) et abandon de toutes les capabilities hors `CAP_SYS_ADMIN` requis par `fanotify`.
 3. **Échec sécurisé (fail-closed)** : timeout pop-up → refus, erreur de règle ou chemin non-UTF-8 → refus, absence de `DISPLAY`/`WAYLAND_DISPLAY` (Linux) ou session non interactive sans serveur graphique (macOS/Windows) pour `malo popup` → refus, `security_level = 3` sans backend actif → refus de démarrage (zéro rétrogradation silencieuse), profil SSH `prod` bloqué par défaut, focus clavier initial sur **Refuser**.
-4. **Séparation des privilèges** : seul `crates/malo-os` autorise des blocs `unsafe` minimaux documentés par `// SAFETY:`. Les crates `malo-core`, `malo-ipc`, `malo-ui` et `malo-cli` imposent `#![forbid(unsafe_code)]` et interdisent `print_stdout`/`print_stderr` (hors `malo-cli`).
+4. **Séparation des privilèges** : seul `crates/malo-os` autorise des blocs `unsafe` minimaux documentés par `// SAFETY:`. Les crates `malo-core`, `malo-ipc` et `malo-cli` imposent `#![forbid(unsafe_code)]` ; `malo-ui` impose `#![deny(unsafe_code)]` à la racine avec `#[forbid(unsafe_code)]` sur chaque module manuscrit (seul `mod generated` isolé pour `slint-build` lève la restriction). Tous interdisent `print_stdout`/`print_stderr` hors `malo-cli`.
 5. **Traçabilité inaltérable** : journal JSONL append-only chaîné par SHA-256 avec verrouillage concurrent (`flock` / `LockFileEx`), `O_APPEND | O_NOFOLLOW`, `0600`, `fsync` et rotation bornée.
 6. **Sobriété & transparence** : binaire unique `malo`, zéro dépendance réseau/WebView/IA (bloqué par `deny.toml`), zéro port TCP ouvert, renderer logiciel Slint unique (zéro dépendance OpenGL/GPU requise), initialisation paresseuse de la couche graphique uniquement pour `gui` et `popup`.
 7. **Vérification déterministe** : aucune heuristique probabiliste ; toutes les décisions de filtrage, de gouvernance et de politique sont reproductibles et testables.
@@ -38,7 +38,7 @@ malo (workspace Cargo — édition 2024)
 ├── crates/malo-core   [#![forbid(unsafe_code)]]  Domaine pur, zéro dépendance OS/GUI
 ├── crates/malo-os     [unsafe minimal // SAFETY:] Intégrations Linux (fanotify, SO_PEERCRED), macOS, Windows
 ├── crates/malo-ipc    [#![forbid(unsafe_code)]]  IPC local authentifié, 0 port TCP
-├── crates/malo-ui     [#![forbid(unsafe_code)]]  Slint logiciel natif + 11 rendus 3D pré-calculés embarqués (init paresseuse)
+├── crates/malo-ui     [#![deny(unsafe_code)] / #[forbid] manuscrit]  Slint logiciel natif + 11 spritesheets 3D animés embarqués (225 Kio, init paresseuse)
 └── crates/malo-cli    [#![forbid(unsafe_code)]]  Point d'entrée unique : [[bin]] name = "malo"
 ```
 
@@ -100,11 +100,15 @@ allow_ttl_seconds = 300  # Borné à 0..=900 (strictement en mémoire)
 exclusions = []          # Interdit : "/", "~", "**", chevauchement avec protected_dirs
 
 [[guard.protected_dirs]]
-path = "./tests/fixtures/protected" # Chemin relatif ancré au dossier de malo.toml (jamais CWD)
+path = "./protege" # Chemin relatif ancré au dossier de malo.toml (jamais CWD)
 actions = ["read", "write"]
 strict = true            # Défaut true si omis ; désactive allow_ttl_seconds
 label = "Dossier sensible"
 
+# Par défaut, 17 règles `[[guard.protected_files]]` sont pré-chargées (et préservées
+# automatiquement par défaut même si `[guard]` est personnalisé) : `.env`, `.env.*`,
+# `site_config.json`, `**/.ssh/id_*`, `**/*.pem`, `**/*.key`, `**/vault.key`,
+# `**/vault.enc.json`, `**/.aws/credentials`, `**/.kube/config`, etc.
 [[guard.protected_files]]
 glob = "**/.env"
 actions = ["read", "write"]
@@ -230,17 +234,17 @@ Avant tout affichage de pop-up (fail-closed) :
 
 - **Chiffrement au repos (`malo-core::vault` + `malo-os::vault_fs`)** :
   - Algorithme authentifié **ChaCha20-Poly1305** (AEAD, `chacha20poly1305` pur Rust, `zeroize` sur les clés, secrets, buffers IPC et flux capturés).
-  - Clé locale CSPRNG 256 bits (`vault.key`, création atomique `create_new` en `0600`, ouverture `O_NOFOLLOW` + `fstat` vérifiant `S_ISREG`/`uid`/`nlink == 1`/`mode & 0o077 == 0` — zéro TOCTOU ni écrasement concurrent).
-  - Stockage `vault.enc.json` protégé par verrou exclusif `.vault.lock` (`flock`), `#[serde(deny_unknown_fields)]`, écriture atomique `0600`, `O_NOFOLLOW`, plafond 256 entrées / 4 Mio / 16 Kio par secret. Chaque entrée utilise un nonce aléatoire 96 bits unique (unicité vérifiée), un AAD lié à `(name, kind, env_var_default)` et une empreinte à clé (`keyed:<12 hex>`) empêchant toute attaque hors-ligne par dictionnaire.
-  - Aucune commande CLI n'affiche ni ne reçoit un secret en argument (`malo vault set` exige une suppression vérifiée de l'écho terminal `termios` sur Unix ou `--from-stdin` borné sans `BufReader` intermédiaire ; `malo vault list` n'expose que métadonnées et empreinte à clé).
+  - Clé locale CSPRNG 256 bits (`vault.key`, création sérialisée sous verrou dédié `.vault.key.lock` + écriture atomique `0600` `write_atomic_nofollow`, ouverture `O_NOFOLLOW` + `fstat` vérifiant `S_ISREG`/`uid`/`nlink == 1`/`mode & 0o7177 == 0` — zéro race concurrente ni TOCTOU).
+  - Stockage `vault.enc.json` protégé par verrou exclusif `.vault.lock` (`flock`), `#[serde(deny_unknown_fields)]`, écriture atomique `0600`, `O_NOFOLLOW`, plafond 256 entrées / 4 Mio / 16 Kio par secret. Chaque entrée utilise un nonce aléatoire 96 bits unique (unicité vérifiée sur toutes les entrées, y compris lors d'une mise à jour du même nom), un AAD lié à `(name, kind, env_var_default)` et une empreinte à clé (`keyed:<12 hex>`) empêchant toute attaque hors-ligne par dictionnaire.
+  - Aucune commande CLI n'affiche ni ne reçoit un secret en argument (`malo vault set` exige une suppression vérifiée de l'écho terminal `termios` sur Unix ou `--from-stdin` lu directement via `libc::read(STDIN_FILENO)` dans `Zeroizing<Vec<u8>>` sans `BufReader` intermédiaire ; `malo vault list` n'expose que métadonnées et empreinte à clé).
 - **Injection aveugle (`malo vault exec`)** :
-  - Exécution directe `argv` (zéro shell) avec `env_clear()` + `PATH` système fixe non inscriptible utilisateur + liste blanche minimale de variables d'environnement sûres (`HOME`, `USER`, `LANG`, `TERM`, `TZ`…). L'exécutable est résolu canoniquement (suivi de symlinks, rejet world-writable) **avant** validation anti-exfiltration et affiché intégralement (plafond dur `1 000` octets, zéro troncature silencieuse).
-  - Filtre préalable fail-closed bloquant les variables d'environnement dangereuses (`PATH`, `LD_*`, `DYLD_*`, `PYTHON*`, `NODE_*`, `GIT_SSH*`/`GIT_CONFIG_*`/`GIT_ASKPASS`/`GIT_DIR`, `HTTP_PROXY`, `SSLKEYLOGFILE`, `CURL_HOME`, `NETRC`, `DOCKER_HOST`, `KUBECONFIG`, `MALO_*`, etc.), les extensions/scripts Windows (`.bat`/`.cmd`/`.ps1`…), les wrappers (`nohup`, `timeout`, `find`, `tar`, `jq`, `openssl`, `gpg`, LOLBins Windows…), les binaires versionnés (`perl5*`, `ruby*`, `bash*`…) et les drapeaux inline/combinés (`-uc`, `-m`, `-pe`, `--require`, `--preload`, `eval`, `repl`, `git -c`/`--config-env`…).
+  - Exécution directe `argv` (zéro shell) dans un groupe de processus isolé (`setpgid(0, 0)` + timeout dur 120 s et terminaison `-pgid` si un descendant maintient `stdout`/`stderr` ouverts) avec `env_clear()`, `PATH` système fixe non inscriptible utilisateur, `HOME` résolu de manière autoritaire via `getpwuid_r(geteuid())` et passthrough minimal (`LANG`, `LC_ALL`, `LC_CTYPE`, `TERM` uniquement sur Unix). L'exécutable est résolu canoniquement (suivi de symlinks, rejet SUID/SGID/group-writable/world-writable/tiers) **avant** validation anti-exfiltration, affiché intégralement (plafond dur `1 000` octets, zéro troncature silencieuse) et **re-vérifié par `(dev, ino)` immédiatement avant `spawn()`** (fermeture TOCTOU).
+  - Filtre préalable fail-closed bloquant les variables d'environnement dangereuses (`PATH`, `LD_*`, `DYLD_*`, `PYTHON*`, `NODE_*`, `GIT_SSH*`/`GIT_CONFIG_*`/`GIT_ASKPASS`/`GIT_DIR`, `HTTP_PROXY`, `SSLKEYLOGFILE`, `CURL_HOME`, `NETRC`, `DOCKER_HOST`, `KUBECONFIG`, `MALO_*`, etc.), les extensions/scripts Windows (`.bat`/`.cmd`/`.ps1`…), les wrappers (`nohup`, `timeout`, `find`, `tar`, `jq`, `openssl`, `gpg`, `osascript`, LOLBins Windows…), les binaires versionnés (`perl5*`, `ruby*`, `bash*`, `python3.13t`…) et les drapeaux inline/combinés (`-uc`, `-m`, `-pe`, `--require`, `--experimental-loader`, PHP `-c`/`--php-ini`/`--run=`, `git -C`/`-c`/`--config-env`/`--exec=`…).
   - **Double contrôle humain (zéro déchiffrement avant accord)** :
     - `--mock-decision allow|deny` ne déchiffre **jamais** aucun secret et n'exécute **jamais** aucune commande.
-    - Si un secret demandé manque : déclenche automatiquement la fenêtre native masquée `SecretPromptWindow` (`malo popup --stdio-secret-prompt`, pipe anonyme + nonce CSPRNG + validation stricte `DISPLAY`/`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`) où l'humain colle le secret (`Ctrl+V`) et choisit **Refuser (défaut)**, **Utiliser une fois** ou **Enregistrer & utiliser**.
+    - Si un secret demandé manque : déclenche automatiquement la fenêtre native masquée `SecretPromptWindow` (`malo popup --stdio-secret-prompt`, pipe anonyme + nonce CSPRNG + validation stricte `DISPLAY`/`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`/`XAUTHORITY`) où l'humain colle le secret (`Ctrl/Cmd+V`) et choisit **Refuser (défaut)**, **Utiliser une fois** ou **Enregistrer & utiliser**.
     - Si un secret existe déjà dans le coffre : déclenche `ApprovalPopupWindow` (`ApprovalKind::VaultExec`) **avant** de charger `vault.key` et de déchiffrer le moindre secret.
-  - **Nettoyage multi-encodages des sorties (`stdout`/`stderr`, borné 16 Mio, chemin rapide zéro allocation)** : masque automatiquement toute fuite du secret sous forme brute, Base64 (standard, sans padding, URL-safe), URL percent-encoded (majuscule et minuscule), échappée JSON, hexadécimal (minuscule/majuscule) et chaîne inversée → `[MALO-SECRET-MASQUÉ:<nom>]`, avec événement d'audit `secret_output_redacted` (`Alert`, `High`).
+  - **Nettoyage multi-encodages en une passe non-chevauchante (`stdout`/`stderr`, plafond fail-closed 16 Mio)** : moteur leftmost-longest trié par longueur décroissante (zéro amplification sur secrets courts, zéro corruption de marqueur, zéro fuite de suffixe sur super-chaînes ; abandon fail-closed sans émission si la sortie dépasse 16 Mio). Masque automatiquement toute fuite sous forme brute, Base64 (standard, sans padding, URL-safe), URL percent-encoded (majuscule et minuscule), échappée JSON (avec `/` non échappé et `\/` échappé + `\b`/`\f`/`\u00xx`), hexadécimal (minuscule/majuscule) et chaîne inversée → `[MALO-SECRET-MASQUÉ:<nom>]`, avec événement d'audit `secret_output_redacted` (`Alert`, `High`).
   - **Limite résiduelle assumée** : si un programme autorisé exfiltre un secret vers le réseau ou le chiffre avec un algorithme personnalisé hors encodages usuels, le nettoyage de sortie seul ne peut le détecter — d'où l'approbation humaine obligatoire de la commande canonique exacte avant chaque exécution.
 - **Demande explicite de secret manquant (`malo vault request`)** : permet à un agent de demander la saisie et l'enregistrement chiffré d'un identifiant absent via `SecretPromptWindow` sans jamais recevoir sa valeur en retour.
 
@@ -248,9 +252,9 @@ Avant tout affichage de pop-up (fail-closed) :
 
 ## 10. Identité visuelle `malo gui` & `malo popup`
 
-- **Rendus 3D studio pré-calculés embarqués (`crates/malo-ui/assets/3d/`)** : 11 modèles `.glb` sélectionnés pré-rendus hors ligne (PBR Cook-Torrance/GGX + éclairage 3 points + suréchantillonnage 2× SSAA) en PNG RGBA transparents (**228 Kio au total** contre 612 Mio bruts, zéro dépendance 3D/GPU à l'exécution, intégrés statiquement via `@image-url`) :
-  - Mascotte « Malo » 3D (`mascot-fox.png`) combinée aux badges d'état 3D (`icon-shield.png`, `icon-timer.png`, `icon-alert.png`) pour les 4 états (`calm`, `question`, `shield`, `alert`).
-  - Icônes 3D contextuelles de navigation, en-têtes, niveaux de sécurité et pop-ups : `icon-folder.png`, `icon-ssh.png`, `icon-git.png`, `icon-vault.png`, `icon-key.png`, `icon-timer.png`, `icon-admin.png`, `icon-hazard.png`.
+- **Spritesheets 3D studio animés pré-calculés embarqués (`crates/malo-ui/assets/3d/*-anim.png`)** : 11 modèles `.glb` sélectionnés pré-rendus hors ligne en multi-angles (PBR Cook-Torrance/GGX + sphère englobante fixe anti-jitter + éclairage 3 points + 2× SSAA + quantification palette RGBA) en 11 bandes animées (**225 Kio / 230 765 o au total** contre 612 Mio bruts, zéro dépendance 3D/GPU à l'exécution, zéro PNG statique redondant, pilotées par un `Timer` Slint borné basse consommation `140–145 ms` sans débordement `i32` et 0 % CPU au repos) :
+  - Mascotte « Malo » 3D animée 16 frames (`mascot-fox-anim.png`, 360°/lévitation douce) combinée aux badges d'état 3D (`icon-shield-anim.png`, `icon-timer-anim.png`, `icon-alert-anim.png`) pour les 4 états (`calm`, `question`, `shield`, `alert`).
+  - Icônes 3D animées contextuelles (8 à 12 frames) de navigation, en-têtes, niveaux de sécurité et pop-ups : `icon-folder-anim.png`, `icon-ssh-anim.png`, `icon-git-anim.png`, `icon-vault-anim.png`, `icon-key-anim.png`, `icon-timer-anim.png`, `icon-admin-anim.png`, `icon-hazard-anim.png`.
 - Thème clair et sombre adaptatif + bascule manuelle, typographie système native, espacements généreux, contraste WCAG AA, zéro gadget.
 - **7 vues complètes câblées à `malo-core`** : Accueil, Protection Fichiers & Dossiers, Garde SSH, **Coffre Secrets**, Gouvernance Dépôts, Journal d'Audit (avec filtre *Secrets*), Paramètres & Niveaux.
 - **`malo popup`** :

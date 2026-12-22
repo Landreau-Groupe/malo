@@ -22,9 +22,11 @@ pub fn is_root() -> bool {
 
 #[must_use]
 pub fn has_gui_session() -> bool {
-    // Conservative check avoiding false positives in LaunchDaemons/cron/SSH without SSH_TTY.
+    // Conservative check avoiding false positives in LaunchDaemons/cron/SSH sessions.
     std::env::var_os("__CF_USER_TEXT_ENCODING").is_some_and(|v| !v.is_empty())
         && std::env::var_os("SSH_TTY").is_none()
+        && std::env::var_os("SSH_CONNECTION").is_none()
+        && std::env::var_os("SSH_CLIENT").is_none()
 }
 
 /// Inspects peer UID/GID on macOS Unix domain sockets via `getpeereid`.

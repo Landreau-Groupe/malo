@@ -109,7 +109,7 @@ fn redact_matchers() -> Option<&'static RedactMatchers> {
                 )?,
                 auth_header: build_regex(r#"(?i)\b(Bearer|Basic)\s+[^\s,;"']+"#)?,
                 kv: build_regex(
-                    r#"(?i)\b(password|passwd|pass|pwd|secret|token|api_?key|access_?token|client_?secret|private_?key)["']?\s*[:=]\s*["']?([^"',;&\s\)\]]+)"#,
+                    r#"(?i)\b(password|passwd|pass|pwd|secret|token|api_?key|access_?token|client_?secret|private_?key)["']?\s*[:=]\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^"',;&\s\)\]]+))"#,
                 )?,
                 jwt: build_regex(
                     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
@@ -122,8 +122,8 @@ fn redact_matchers() -> Option<&'static RedactMatchers> {
 /// Redacts secrets regardless of surrounding delimiters (quotes, parens, JSON, URLs, headers).
 #[must_use]
 pub fn redact_secrets_inline(input: &str) -> String {
-    if input.contains("BEGIN ")
-        && (input.contains("PRIVATE KEY") || input.contains("PuTTY-User-Key-File"))
+    if (input.contains("BEGIN ") && input.contains("PRIVATE KEY"))
+        || input.contains("PuTTY-User-Key-File")
     {
         return format!("[REDACTED_PRIVATE_KEY {}]", mask_secret_fingerprint(input));
     }
@@ -132,7 +132,11 @@ pub fn redact_secrets_inline(input: &str) -> String {
     };
     let s1 = m.kv.replace_all(input, |caps: &regex::Captures<'_>| {
         let key = caps.get(1).map_or("secret", |k| k.as_str());
-        let val = caps.get(2).map_or("", |v| v.as_str());
+        let val = caps
+            .get(2)
+            .or_else(|| caps.get(3))
+            .or_else(|| caps.get(4))
+            .map_or("", |v| v.as_str());
         format!("{key}=[REDACTED {}]", mask_secret_fingerprint(val))
     });
     let s2 = m
@@ -174,20 +178,32 @@ pub fn sanitize_log_field(input: &str, max_bytes: usize) -> String {
     truncate_utf8(redacted.trim(), max_bytes)
 }
 
-/// Formats an RFC 4180 CSV cell and neutralizes spreadsheet formulas (even after leading whitespace).
-#[must_use]
-pub fn csv_safe_cell(input: &str) -> String {
+/// Appends an RFC 4180 formula-safe CSV cell directly into `out` (avoiding per-cell heap churn).
+pub fn push_csv_safe_cell(out: &mut String, input: &str) {
     let cleaned = strip_unsafe_display_chars(input);
     let trimmed_start = cleaned.trim_start_matches(char::is_whitespace);
     let needs_prefix = trimmed_start.starts_with(['=', '+', '-', '@', '\t', '\r', '\n', '|'])
         || cleaned.starts_with(['\t', '\r', '\n']);
-    let neutralized = if needs_prefix {
-        format!("'{cleaned}")
-    } else {
-        cleaned
-    };
-    let escaped = neutralized.replace('"', "\"\"");
-    format!("\"{escaped}\"")
+    out.push('"');
+    if needs_prefix {
+        out.push('\'');
+    }
+    for ch in cleaned.chars() {
+        if ch == '"' {
+            out.push_str("\"\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+}
+
+/// Formats an RFC 4180 CSV cell and neutralizes spreadsheet formulas (even after leading whitespace).
+#[must_use]
+pub fn csv_safe_cell(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().saturating_add(4));
+    push_csv_safe_cell(&mut out, input);
+    out
 }
 
 #[cfg(test)]

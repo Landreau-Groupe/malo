@@ -63,24 +63,22 @@ const BLOCKED_EXACT_COMMANDS: &[&str] = &[
     "source",
     ".",
     "sh",
-    "sh.exe",
+    "rbash",
     "bash",
-    "bash.exe",
     "zsh",
     "dash",
     "ash",
     "fish",
     "ksh",
+    "mksh",
+    "pdksh",
+    "oksh",
     "csh",
     "tcsh",
     "pwsh",
-    "pwsh.exe",
     "powershell",
-    "powershell.exe",
     "cmd",
-    "cmd.exe",
     "wsl",
-    "wsl.exe",
     "node",
     "nodejs",
     "deno",
@@ -93,8 +91,32 @@ const BLOCKED_EXACT_COMMANDS: &[&str] = &[
     "nawk",
     "busybox",
     "expect",
+    "osascript",
     "dc",
     "ed",
+    "vi",
+    "vim",
+    "nvim",
+    "ex",
+    "view",
+    "rvim",
+    "sqlite3",
+    "man",
+    // Shell builtins that mutate state or register deferred execution
+    "trap",
+    "export",
+    "declare",
+    "typeset",
+    "readonly",
+    "local",
+    "alias",
+    "unalias",
+    "set",
+    "unset",
+    "enable",
+    "shopt",
+    "ulimit",
+    "umask",
     // Network / transfer / decompression
     "openssl",
     "gzip",
@@ -126,6 +148,14 @@ const BLOCKED_EXACT_COMMANDS: &[&str] = &[
     "unshare",
     "nsenter",
     "chroot",
+    "bwrap",
+    "systemd-run",
+    "fakeroot",
+    "fakechroot",
+    "linux32",
+    "linux64",
+    "x86_64",
+    "i386",
     "flock",
     "setarch",
     "stdbuf",
@@ -305,7 +335,7 @@ pub fn validate_single_command(raw: &str) -> Result<()> {
         ));
     }
 
-    // Reject shell control syntax, expansions, redirections, escapes, globs (including `[]`), subshells, comments.
+    // Reject shell control syntax, expansions, redirections, escapes (incl. Windows `^`), globs, subshells, comments.
     for ch in raw.chars() {
         if matches!(
             ch,
@@ -315,6 +345,7 @@ pub fn validate_single_command(raw: &str) -> Result<()> {
                 | '$'
                 | '`'
                 | '\\'
+                | '^'
                 | '*'
                 | '?'
                 | '['
@@ -438,21 +469,37 @@ fn strip_quotes(token: &str) -> String {
 }
 
 fn command_basename(token: &str) -> String {
-    token
-        .rsplit('/')
+    let lower = token
+        .rsplit(['/', '\\', ':'])
         .next()
         .unwrap_or(token)
-        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".com"))
+        .unwrap_or(&lower)
+        .to_owned()
 }
 
 fn is_blocked_command_name(base: &str) -> bool {
     if BLOCKED_EXACT_COMMANDS.contains(&base) {
         return true;
     }
-    let stem = base.strip_suffix(".exe").unwrap_or(base);
+    if std::path::Path::new(base).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("bat")
+            || ext.eq_ignore_ascii_case("cmd")
+            || ext.eq_ignore_ascii_case("ps1")
+    }) {
+        return true;
+    }
     for prefix in BLOCKED_VERSIONED_PREFIXES {
-        if let Some(rest) = stem.strip_prefix(prefix)
-            && (rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+        if let Some(rest) = base.strip_prefix(prefix)
+            && (rest.is_empty()
+                || rest
+                    .trim_end_matches(['t', 'd'])
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.'))
         {
             return true;
         }
@@ -461,11 +508,15 @@ fn is_blocked_command_name(base: &str) -> bool {
 }
 
 fn check_command_token(cmd_token: &str, args: &[String]) -> Result<()> {
-    let base = command_basename(cmd_token);
-    if base.is_empty() || base.contains('=') {
+    // Reject env assignments (`VAR=/path cmd`) BEFORE stripping path separators!
+    if cmd_token.contains('=') {
         return Err(MaloError::SshRejected(
-            "préfixe d'affectation d'environnement ou commande vide interdit".to_owned(),
+            "préfixe d'affectation d'environnement interdit".to_owned(),
         ));
+    }
+    let base = command_basename(cmd_token);
+    if base.is_empty() {
+        return Err(MaloError::SshRejected("commande vide interdite".to_owned()));
     }
     if is_blocked_command_name(&base) {
         return Err(MaloError::SshRejected(format!(
@@ -473,10 +524,19 @@ fn check_command_token(cmd_token: &str, args: &[String]) -> Result<()> {
         )));
     }
 
-    match base.as_str() {
+    check_command_dangerous_options(&base, args)
+}
+
+fn check_command_dangerous_options(base: &str, args: &[String]) -> Result<()> {
+    match base {
         "printf" if args.iter().any(|a| a.contains("%b")) => {
             return Err(MaloError::SshRejected(
                 "printf avec format '%b' interdit".to_owned(),
+            ));
+        }
+        "rg" if args.iter().any(|a| a == "--pre" || a.starts_with("--pre=")) => {
+            return Err(MaloError::SshRejected(
+                "rg avec --pre (préprocesseur externe) interdit".to_owned(),
             ));
         }
         "find"
@@ -510,41 +570,48 @@ fn check_command_token(cmd_token: &str, args: &[String]) -> Result<()> {
             ));
         }
         "zip"
-            if args
-                .iter()
-                .any(|a| a == "-T" || a == "-TT" || a.starts_with("-TT")) =>
+            if args.iter().any(|a| {
+                a == "-T"
+                    || a == "-TT"
+                    || a.starts_with("-TT")
+                    || a == "--unzip-command"
+                    || a.starts_with("--unzip-command=")
+            }) =>
         {
             return Err(MaloError::SshRejected(
-                "zip avec option -T/-TT interdite".to_owned(),
+                "zip avec option -T/-TT/--unzip-command interdite".to_owned(),
             ));
         }
-        "sort" if args.iter().any(|a| a.starts_with("--compress-prog")) => {
+        "sort" if args.iter().any(|a| a.starts_with("--comp")) => {
             return Err(MaloError::SshRejected(
                 "sort avec --compress-program interdit".to_owned(),
             ));
         }
-        "split" if args.iter().any(|a| a.starts_with("--filter")) => {
+        "split" if args.iter().any(|a| a.starts_with("--fil")) => {
             return Err(MaloError::SshRejected(
                 "split avec --filter interdit".to_owned(),
             ));
         }
         "rsync"
-            if args
-                .iter()
-                .any(|a| a == "-e" || a.starts_with("-e") || a.starts_with("--rsh")) =>
+            if args.iter().any(|a| {
+                a == "-e"
+                    || a.starts_with("--rsh")
+                    || a.starts_with("--rsync-path")
+                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('e'))
+            }) =>
         {
             return Err(MaloError::SshRejected(
-                "rsync avec -e/--rsh interdit".to_owned(),
+                "rsync avec -e/--rsh/--rsync-path interdit".to_owned(),
             ));
         }
         "git" if git_has_exec_override(args) => {
             return Err(MaloError::SshRejected(
-                "git avec -c/alias/--exec-path/--upload-pack interdit".to_owned(),
+                "git avec option/sous-commande d'exécution externe interdite".to_owned(),
             ));
         }
         "docker" | "podman" if container_has_dangerous_exec(args) => {
             return Err(MaloError::SshRejected(
-                "docker/podman avec montage hôte racine ou shell interdit".to_owned(),
+                "docker/podman avec montage hôte racine, --entrypoint ou shell interdit".to_owned(),
             ));
         }
         _ => {}
@@ -554,32 +621,50 @@ fn check_command_token(cmd_token: &str, args: &[String]) -> Result<()> {
 }
 
 fn tar_has_exec_option(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        a.starts_with("--checkpoint-a")
-            || a.starts_with("--to-c")
-            || a.starts_with("--use-compress")
-            || a.starts_with("--rsh")
-            || a.starts_with("--info-script")
-            || a.starts_with("--new-volume")
-            || (a.starts_with('-') && !a.starts_with("--") && (a.contains('I') || a.contains('F')))
-    })
+    let bsd_first_exec = args
+        .first()
+        .is_some_and(|a| !a.starts_with('-') && (a.contains('I') || a.contains('F')));
+    bsd_first_exec
+        || args.iter().any(|a| {
+            a.starts_with("--checkpoint-a")
+                || a.starts_with("--to-c")
+                || a.starts_with("--use-c")
+                || a.starts_with("--rsh")
+                || a.starts_with("--rmt")
+                || a.starts_with("--info")
+                || a.starts_with("--new-v")
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && (a.contains('I') || a.contains('F')))
+        })
 }
 
 fn git_has_exec_override(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        a == "-c"
-            || a.starts_with("-c")
-            || a == "alias"
-            || a.starts_with("--exec")
-            || a.starts_with("--upload-pack")
-            || a.starts_with("--receive-pack")
-            || a.starts_with("--ext-diff")
-            || a == "--textconv"
-    })
+    let has_rebase_exec = args.iter().any(|a| a == "rebase")
+        && args
+            .iter()
+            .any(|a| a == "-x" || a.starts_with("-x") || a == "--exec" || a.starts_with("--exec="));
+    has_rebase_exec
+        || args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-c" | "-u" | "alias" | "submodule" | "bisect" | "--textconv" | "--pager"
+            ) || a.starts_with("-c")
+                || a.starts_with("-u")
+                || a.starts_with("--config")
+                || a.starts_with("--exec")
+                || a.starts_with("--upload-pack")
+                || a.starts_with("--receive-pack")
+                || a.starts_with("--ext-diff")
+                || a.starts_with("--pager=")
+        })
 }
 
 fn container_has_dangerous_exec(args: &[String]) -> bool {
-    if let Some(pos) = args.iter().position(|s| s == "exec" || s == "run") {
+    if let Some(pos) = args
+        .iter()
+        .position(|s| matches!(s.as_str(), "exec" | "run" | "create"))
+    {
         for arg in args.iter().skip(pos.saturating_add(1)) {
             let base = command_basename(arg);
             if is_blocked_command_name(&base) {
@@ -587,31 +672,42 @@ fn container_has_dangerous_exec(args: &[String]) -> bool {
             }
         }
     }
-    args.iter().any(|a| {
-        let lower = a.to_ascii_lowercase();
-        lower == "--privileged"
-            || lower == "--pid=host"
-            || lower.starts_with("--cap-add")
-            || lower.starts_with("-v/:/")
-            || lower.starts_with("/:/")
-            || lower.starts_with("--volume=/:/")
-            || (lower.contains("type=bind")
-                && (lower.contains("src=/,")
-                    || lower.contains("source=/,")
-                    || lower.ends_with("src=/")
-                    || lower.ends_with("source=/")))
-    })
+    let has_split_pid_host = args.windows(2).any(|w| {
+        w.first().is_some_and(|a| a.eq_ignore_ascii_case("--pid"))
+            && w.get(1).is_some_and(|b| b.eq_ignore_ascii_case("host"))
+    });
+    has_split_pid_host
+        || args.iter().any(|a| {
+            let lower = a.to_ascii_lowercase();
+            let norm_slashes = lower.replace("//", "/");
+            lower == "--privileged"
+                || lower == "--pid=host"
+                || lower == "--entrypoint"
+                || lower.starts_with("--entrypoint=")
+                || lower.starts_with("--cap-add")
+                || norm_slashes.starts_with("-v/:/")
+                || norm_slashes.starts_with("/:/")
+                || norm_slashes.starts_with("--volume=/:/")
+                || (lower.contains("type=bind")
+                    && (norm_slashes.contains("src=/,")
+                        || norm_slashes.contains("source=/,")
+                        || norm_slashes.ends_with("src=/")
+                        || norm_slashes.ends_with("source=/")))
+        })
 }
 
-/// Strictly inspects GNU `sed` arguments, rejecting `-f` and any script with `e`, `w`, `W`, `r`, or `R`
-/// (including inverted/ranged addresses like `1!e id`, `0,/a/e id`, `/a/,/b/e id`, `1s/a/b/e`,
-/// `-es/a/b/e`, `--expression '...'`, `--expression=...`).
-/// Leaves harmless commands like `sed -n '1,10p' app.log` allowed.
+/// Strictly inspects GNU `sed` arguments, rejecting `-f`/`--fil*` and any script with `e`, `w`,
+/// `W`, `r`, or `R` (including clustered short flags like `-nf`, `-re`, `-Ee`, `-l N`).
 fn sed_has_dangerous_action(args: &[String]) -> bool {
     let mut expect_expr = false;
+    let mut skip_next_val = false;
     let mut seen_expr = false;
 
     for arg in args {
+        if skip_next_val {
+            skip_next_val = false;
+            continue;
+        }
         if expect_expr {
             seen_expr = true;
             if sed_script_is_dangerous(arg) {
@@ -620,18 +716,11 @@ fn sed_has_dangerous_action(args: &[String]) -> bool {
             expect_expr = false;
             continue;
         }
-        if arg == "-f" || arg.starts_with("-f") || arg.starts_with("--file") {
+        if arg.starts_with("--fil") {
             return true;
         }
-        if arg == "-e" || arg == "--expression" {
+        if arg == "--expression" {
             expect_expr = true;
-            continue;
-        }
-        if let Some(expr) = arg.strip_prefix("-e") {
-            seen_expr = true;
-            if sed_script_is_dangerous(expr) {
-                return true;
-            }
             continue;
         }
         if let Some(expr) = arg.strip_prefix("--expression=") {
@@ -641,10 +730,41 @@ fn sed_has_dangerous_action(args: &[String]) -> bool {
             }
             continue;
         }
-        if arg.starts_with('-') {
-            if arg.starts_with("-n") && arg.len() > 2 && arg.contains('e') {
-                return true;
+        if arg == "--line-length" {
+            skip_next_val = true;
+            continue;
+        }
+        if let Some(short) = arg
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            for (idx, ch) in short.char_indices() {
+                match ch {
+                    'f' => return true,
+                    'e' => {
+                        let rest = short.get(idx.saturating_add(1)..).unwrap_or("");
+                        if rest.is_empty() {
+                            expect_expr = true;
+                        } else {
+                            seen_expr = true;
+                            if sed_script_is_dangerous(rest) {
+                                return true;
+                            }
+                        }
+                        break;
+                    }
+                    'l' => {
+                        if short.get(idx.saturating_add(1)..).unwrap_or("").is_empty() {
+                            skip_next_val = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
             }
+            continue;
+        }
+        if arg.starts_with("--") {
             continue;
         }
         if !seen_expr {
@@ -672,28 +792,27 @@ fn sed_script_is_dangerous(script: &str) -> bool {
     if cmd_char == 's'
         && let Some(rest) = after_addr.get(1..)
         && let Some(delim) = rest.chars().next()
+        && let Some(flags) = rest.split(delim).nth(3)
+        && flags.chars().any(|c| matches!(c, 'e' | 'w' | 'W'))
     {
-        let parts: Vec<&str> = rest.split(delim).collect();
-        if let Some(flags) = parts.get(3)
-            && flags.chars().any(|c| matches!(c, 'e' | 'w' | 'W'))
-        {
-            return true;
-        }
+        return true;
     }
     false
 }
 
-/// Loops through single or ranged addresses (`1`, `$`, `/re/`, `0,/re/`, `/a/,/b/`, `+N`, `~N`)
+/// Loops through single or ranged addresses (`1`, `$`, `/re/I`, `/re/M`, `0,/re/`, `/a/,/b/`, `+N`, `~N`)
 /// and optional negation `!` before returning the actual `sed` command verb.
 fn strip_sed_addresses_and_bang(s: &str) -> &str {
     let mut rest = s.trim_start();
     loop {
         if let Some(after_slash) = rest.strip_prefix('/') {
             if let Some(close_idx) = after_slash.find('/') {
-                rest = after_slash
-                    .get(close_idx.saturating_add(1)..)
-                    .unwrap_or("")
-                    .trim_start();
+                let after_close = after_slash.get(close_idx.saturating_add(1)..).unwrap_or("");
+                let mod_len = after_close
+                    .bytes()
+                    .take_while(|b| matches!(b, b'I' | b'M'))
+                    .count();
+                rest = after_close.get(mod_len..).unwrap_or("").trim_start();
                 continue;
             }
             break;
@@ -788,10 +907,12 @@ fn classify_unquoted_segment(tokens: &[String]) -> RiskLevel {
         return RiskLevel::Dangereux;
     }
 
+    if tokens.first().is_some_and(|t| t.contains('=')) {
+        return RiskLevel::Dangereux;
+    }
     let first_cmd = tokens
         .first()
-        .map_or("", |t| t.rsplit('/').next().unwrap_or(t))
-        .to_ascii_lowercase();
+        .map_or_else(String::new, |t| command_basename(t));
     let args = tokens.get(1..).unwrap_or(&[]);
 
     match first_cmd.as_str() {
@@ -801,6 +922,13 @@ fn classify_unquoted_segment(tokens: &[String]) -> RiskLevel {
         | "umount" | "crontab" => RiskLevel::Dangereux,
         "sed" => {
             if sed_modifies_in_place(args) {
+                RiskLevel::Ecriture
+            } else {
+                RiskLevel::Lecture
+            }
+        }
+        "journalctl" | "date" | "hostname" | "less" => {
+            if readonly_tool_mutates(&first_cmd, args) {
                 RiskLevel::Ecriture
             } else {
                 RiskLevel::Lecture
@@ -821,10 +949,39 @@ fn classify_unquoted_segment(tokens: &[String]) -> RiskLevel {
                 RiskLevel::Ecriture
             }
         }
-        "ls" | "cat" | "head" | "tail" | "less" | "grep" | "rg" | "stat" | "wc" | "df" | "du"
-        | "uptime" | "uname" | "whoami" | "id" | "pwd" | "date" | "ps" | "free" | "hostname"
-        | "journalctl" | "echo" => RiskLevel::Lecture,
+        "ls" | "cat" | "head" | "tail" | "grep" | "rg" | "stat" | "wc" | "df" | "du" | "uptime"
+        | "uname" | "whoami" | "id" | "pwd" | "ps" | "free" | "echo" => RiskLevel::Lecture,
         _ => RiskLevel::Ecriture,
+    }
+}
+
+fn readonly_tool_mutates(cmd: &str, args: &[String]) -> bool {
+    match cmd {
+        "journalctl" => args.iter().any(|a| {
+            a.starts_with("--vacuum")
+                || matches!(
+                    a.as_str(),
+                    "--rotate" | "--flush" | "--sync" | "--relinquish-var"
+                )
+        }),
+        "date" => args
+            .iter()
+            .any(|a| a == "-s" || a.starts_with("-s") || a == "--set" || a.starts_with("--set=")),
+        "hostname" => args.iter().any(|a| {
+            !a.starts_with('-')
+                || a == "-F"
+                || a.starts_with("-F")
+                || a == "--file"
+                || a.starts_with("--file=")
+        }),
+        "less" => args.iter().any(|a| {
+            a == "-o"
+                || a.starts_with("-o")
+                || a == "-O"
+                || a.starts_with("-O")
+                || a.starts_with("--log-file")
+        }),
+        _ => false,
     }
 }
 

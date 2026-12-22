@@ -20,11 +20,12 @@ use malo_core::sanitize::strip_unsafe_display_chars;
 use malo_core::ssh::{SshFilterOutcome, evaluate_ssh_request};
 use malo_core::vault::{SecretKind, VaultFile};
 use malo_os::fs_safe::{
-    append_audit_entry, read_regular_bounded, verify_audit_files, write_atomic_nofollow,
+    append_audit_entry, read_regular_bounded, validate_secure_regular_file, verify_audit_files,
+    write_atomic_nofollow,
 };
 use malo_os::vault_fs::{load_or_create_vault_key, load_vault_strict, mutate_vault_locked};
 use malo_os::{AppPaths, PlatformInfo};
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{CloseRequestResponse, ComponentHandle, ModelRc, VecModel};
 use zeroize::Zeroizing;
 
 use crate::popup::ActivePopup;
@@ -84,6 +85,18 @@ fn secret_prompt_decision_fr(dec: SecretPromptDecision) -> &'static str {
     }
 }
 
+fn audit_entry_to_row(e: &AuditEntry) -> AuditRow {
+    AuditRow {
+        seq: e.seq.to_string().into(),
+        time: strip_unsafe_display_chars(&e.timestamp).into(),
+        category: category_label_fr(e.category).into(),
+        decision: decision_label_fr(e.decision).into(),
+        risk: e.risk.as_str().into(),
+        target: strip_unsafe_display_chars(&e.target).into(),
+        detail: strip_unsafe_display_chars(&e.detail).into(),
+    }
+}
+
 enum ActiveModal {
     Approval { _popup: ActivePopup },
     SecretPrompt { _popup: ActiveSecretPopup },
@@ -106,8 +119,8 @@ struct UiState {
 }
 
 /// Loads `malo.toml` strictly: ONLY `ErrorKind::NotFound` falls back to `MaloConfig::default()`.
-/// Any symlink, permission error, oversize file, or invalid TOML returns `Err` (never silently
-/// overwritten by defaults!).
+/// Any symlink, permission/owner/hardlink error, oversize file, or invalid TOML returns `Err`
+/// (never silently overwritten by defaults!).
 fn load_config_strict(paths: &AppPaths) -> Result<MaloConfig> {
     match std::fs::symlink_metadata(&paths.config_file) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(MaloConfig::default()),
@@ -123,14 +136,27 @@ fn load_config_strict(paths: &AppPaths) -> Result<MaloConfig> {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(MaloError::SymlinkRejected(paths.config_file.clone()));
         }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(MaloError::Config(format!(
+                "malo.toml n'est pas un fichier régulier : {}",
+                strip_unsafe_display_chars(&paths.config_file.display().to_string())
+            )));
+        }
         Ok(_) => {}
     }
+    validate_secure_regular_file(&paths.config_file)?;
     let text = read_regular_bounded(&paths.config_file, malo_core::config::MAX_CONFIG_FILE_BYTES)?;
     MaloConfig::from_toml_str(&text)
 }
 
 impl UiState {
-    fn save_config(&mut self, action: &str, detail: &str) -> Result<Option<String>> {
+    fn save_config(
+        &mut self,
+        category: AuditCategory,
+        action: &str,
+        detail: &str,
+        prev_level: SecurityLevel,
+    ) -> Result<Option<String>> {
         if let Some(ref err_msg) = self.config_load_error {
             return Err(MaloError::Config(format!(
                 "configuration en lecture seule (fichier existant invalide : {err_msg})"
@@ -138,12 +164,32 @@ impl UiState {
         }
         self.config.validate(self.flavor)?;
         let toml = self.config.to_toml_string()?;
+
+        let enforce_audit = prev_level != SecurityLevel::Portable
+            || self.config.security_level != SecurityLevel::Portable;
+        let prev_toml = if enforce_audit {
+            match read_regular_bounded(
+                &self.paths.config_file,
+                malo_core::config::MAX_CONFIG_FILE_BYTES,
+            ) {
+                Ok(s) => Some(s),
+                Err(MaloError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    None
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+
         write_atomic_nofollow(&self.paths.config_file, &toml, false)?;
         let audit_warn = match append_audit_entry(
             &self.paths.audit_file,
             &self.paths.audit_anchor_file,
             &AuditEventInput {
-                category: AuditCategory::System,
+                category,
                 action,
                 decision: AuditDecision::Info,
                 target: &self.paths.config_file.display().to_string(),
@@ -159,10 +205,41 @@ impl UiState {
             Err(err) => {
                 self.audit_ok = false;
                 self.audit_status_detail = format!("Échec écriture audit : {}", safe_err(&err));
+                if enforce_audit {
+                    if let Some(prev) = prev_toml {
+                        let _ = write_atomic_nofollow(&self.paths.config_file, &prev, false);
+                    } else {
+                        let _ = std::fs::remove_file(&self.paths.config_file);
+                    }
+                    return Err(MaloError::Audit(format!(
+                        "écriture audit obligatoire (Niveau 2/3) impossible, configuration restaurée : {}",
+                        safe_err(&err)
+                    )));
+                }
                 Some(self.audit_status_detail.clone())
             }
         };
         Ok(audit_warn)
+    }
+
+    fn mascot_state(&self) -> &'static str {
+        if !self.audit_ok || self.config_load_error.is_some() || self.vault_load_error.is_some() {
+            "alert"
+        } else if self.config.security_level == SecurityLevel::Portable {
+            "calm"
+        } else {
+            "shield"
+        }
+    }
+
+    fn build_filtered_audit_rows(&self) -> Vec<AuditRow> {
+        self.audit_cache
+            .iter()
+            .rev()
+            .filter(|e| self.audit_filter == "all" || e.category.as_str() == self.audit_filter)
+            .take(MAX_DISPLAY_AUDIT_ROWS)
+            .map(audit_entry_to_row)
+            .collect()
     }
 
     fn reload_audit_cache(&mut self) {
@@ -260,59 +337,33 @@ impl UiState {
             })
             .collect();
 
-        let to_audit_row = |e: &AuditEntry| AuditRow {
-            seq: e.seq.to_string().into(),
-            time: strip_unsafe_display_chars(&e.timestamp).into(),
-            category: category_label_fr(e.category).into(),
-            decision: decision_label_fr(e.decision).into(),
-            risk: e.risk.as_str().into(),
-            target: strip_unsafe_display_chars(&e.target).into(),
-            detail: strip_unsafe_display_chars(&e.detail).into(),
-        };
-
         let recent_rows: Vec<AuditRow> = self
             .audit_cache
             .iter()
             .rev()
             .take(MAX_RECENT_OVERVIEW_ROWS)
-            .map(to_audit_row)
+            .map(audit_entry_to_row)
             .collect();
 
         // Filter BEFORE truncating to 100 rows so older SSH/Check events remain visible!
-        let filtered_rows: Vec<AuditRow> = self
-            .audit_cache
-            .iter()
-            .rev()
-            .filter(|e| self.audit_filter == "all" || e.category.as_str() == self.audit_filter)
-            .take(MAX_DISPLAY_AUDIT_ROWS)
-            .map(to_audit_row)
-            .collect();
+        let filtered_rows = self.build_filtered_audit_rows();
 
         let secret_rows: Vec<SecretRow> = self
             .vault
-            .list_metadata()
-            .into_iter()
-            .map(|m| SecretRow {
-                name: strip_unsafe_display_chars(&m.name).into(),
-                kind: m.kind.label_fr().into(),
-                env_var: strip_unsafe_display_chars(&m.env_var_default).into(),
-                description: strip_unsafe_display_chars(&m.description).into(),
-                fingerprint: strip_unsafe_display_chars(&m.fingerprint).into(),
-                use_count: i32::try_from(m.use_count).unwrap_or(i32::MAX),
+            .entries
+            .iter()
+            .map(|e| SecretRow {
+                name: strip_unsafe_display_chars(&e.name).into(),
+                kind: e.kind.label_fr().into(),
+                env_var: strip_unsafe_display_chars(&e.env_var_default).into(),
+                description: strip_unsafe_display_chars(&e.description).into(),
+                fingerprint: strip_unsafe_display_chars(&e.fingerprint).into(),
+                use_count: i32::try_from(e.use_count).unwrap_or(i32::MAX),
             })
             .collect();
         let vault_count = i32::try_from(secret_rows.len()).unwrap_or(0);
 
-        let mascot_state = if !self.audit_ok
-            || self.config_load_error.is_some()
-            || self.vault_load_error.is_some()
-        {
-            "alert"
-        } else if level == SecurityLevel::Portable {
-            "calm"
-        } else {
-            "shield"
-        };
+        let mascot_state = self.mascot_state();
 
         ViewSnapshot {
             security_level: i32::from(level.as_u8()),
@@ -456,16 +507,42 @@ pub fn wire_main_window(
     ui.set_selected_preview_level(i32::from(initial_level.as_u8()));
     ui.set_level_preview_text(format_level_preview(initial_level, initial_level).into());
     apply_snapshot(ui, initial_snap);
-    if let Some(err_msg) = config_load_error {
-        ui.set_status_banner(
-            format!("ALERTE : malo.toml existant invalide (mode lecture seule activé) : {err_msg}")
+    match (config_load_error, vault_load_error) {
+        (Some(cfg_err), Some(vault_err)) => {
+            ui.set_status_banner(
+                format!(
+                    "ALERTE : malo.toml ({cfg_err}) et coffre secrets ({vault_err}) invalides (mode lecture seule activé)"
+                )
                 .into(),
-        );
-    } else if let Some(err_msg) = vault_load_error {
-        ui.set_status_banner(
-            format!("ALERTE : coffre secrets existant invalide (lecture seule) : {err_msg}").into(),
-        );
+            );
+        }
+        (Some(err_msg), None) => {
+            ui.set_status_banner(
+                format!(
+                    "ALERTE : malo.toml existant invalide (mode lecture seule activé) : {err_msg}"
+                )
+                .into(),
+            );
+        }
+        (None, Some(err_msg)) => {
+            ui.set_status_banner(
+                format!("ALERTE : coffre secrets existant invalide (lecture seule) : {err_msg}")
+                    .into(),
+            );
+        }
+        (None, None) => {}
     }
+
+    // Wipe pending secret input & close any active modal pop-up when the main window closes.
+    let weak_close = ui.as_weak();
+    let st_close = Rc::clone(&state);
+    ui.window().on_close_requested(move || {
+        if let Some(w) = weak_close.upgrade() {
+            w.set_new_secret_value("".into());
+        }
+        st_close.borrow_mut().active_popup = None;
+        CloseRequestResponse::HideWindow
+    });
 
     wire_guard_callbacks(ui, &state);
     wire_ssh_callbacks(ui, &state);
@@ -611,7 +688,10 @@ fn wire_vault_remove_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>)
                             }
                         }
                     }
-                    Ok((false, _)) => "Secret introuvable.".to_owned(),
+                    Ok((false, updated_vault)) => {
+                        s.vault = updated_vault;
+                        "Secret introuvable.".to_owned()
+                    }
                     Err(err) => format!("Erreur suppression (annulé) : {}", safe_err(&err)),
                 }
             };
@@ -640,23 +720,29 @@ fn wire_vault_prompt_demo_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiSta
                 return;
             }
         };
+        let dark_mode = weak.upgrade().map(|w| w.get_dark_mode());
         let weak_done = weak.clone();
         let st_done = Rc::clone(&st);
-        match crate::secret_popup::show_secret_prompt_nonblocking(&req, has_gui, move |resp| {
-            let reason = if resp.human_reason.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", strip_unsafe_display_chars(&resp.human_reason))
-            };
-            let msg = format!(
-                "Simulation demande de secret : {}{reason}",
-                secret_prompt_decision_fr(resp.decision)
-            );
-            st_done.borrow_mut().active_popup = None;
-            if let Some(w) = weak_done.upgrade() {
-                w.set_status_banner(msg.into());
-            }
-        }) {
+        match crate::secret_popup::show_secret_prompt_nonblocking(
+            &req,
+            has_gui,
+            dark_mode,
+            move |resp| {
+                let reason = if resp.human_reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", strip_unsafe_display_chars(&resp.human_reason))
+                };
+                let msg = format!(
+                    "Simulation demande de secret : {}{reason}",
+                    secret_prompt_decision_fr(resp.decision)
+                );
+                st_done.borrow_mut().active_popup = None;
+                if let Some(w) = weak_done.upgrade() {
+                    w.set_status_banner(msg.into());
+                }
+            },
+        ) {
             Ok(handle) => {
                 st.borrow_mut().active_popup = Some(ActiveModal::SecretPrompt { _popup: handle });
             }
@@ -705,7 +791,11 @@ fn wire_guard_add_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                     label: lbl,
                 });
             }
-            let (msg, ok) = match s.save_config("guard_rule_add", &detail) {
+            let prev_level = s.config.security_level;
+            let compile_res = GuardPolicy::compile(&s.config, &s.paths.config_dir, &[], s.flavor);
+            let (msg, ok) = match compile_res.and_then(|_| {
+                s.save_config(AuditCategory::Guard, "guard_rule_add", &detail, prev_level)
+            }) {
                 Ok(None) => ("Règle enregistrée.".to_owned(), true),
                 Ok(Some(warn)) => (format!("Règle enregistrée — ALERTE {warn}"), true),
                 Err(err) => {
@@ -739,10 +829,16 @@ fn wire_guard_remove_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>)
             let Ok(idx) = usize::try_from(index) else {
                 return;
             };
+            let prev_level = s.config.security_level;
             let msg = if kind == "dossier" && idx < s.config.guard.protected_dirs.len() {
                 let removed = s.config.guard.protected_dirs.remove(idx);
                 let detail = format!("retrait dossier '{}'", removed.path);
-                match s.save_config("guard_rule_remove", &detail) {
+                match s.save_config(
+                    AuditCategory::Guard,
+                    "guard_rule_remove",
+                    &detail,
+                    prev_level,
+                ) {
                     Ok(None) => "Règle dossier retirée.".to_owned(),
                     Ok(Some(warn)) => format!("Règle dossier retirée — ALERTE {warn}"),
                     Err(err) => {
@@ -753,7 +849,12 @@ fn wire_guard_remove_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>)
             } else if kind == "glob" && idx < s.config.guard.protected_files.len() {
                 let removed = s.config.guard.protected_files.remove(idx);
                 let detail = format!("retrait glob '{}'", removed.glob);
-                match s.save_config("guard_rule_remove", &detail) {
+                match s.save_config(
+                    AuditCategory::Guard,
+                    "guard_rule_remove",
+                    &detail,
+                    prev_level,
+                ) {
                     Ok(None) => "Règle glob retirée.".to_owned(),
                     Ok(Some(warn)) => format!("Règle glob retirée — ALERTE {warn}"),
                     Err(err) => {
@@ -844,14 +945,16 @@ fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                 environment: env,
                 target: target.trim().to_owned(),
             });
-            let (msg, ok) = match s.save_config("ssh_host_add", &detail) {
-                Ok(None) => ("Hôte SSH enregistré.".to_owned(), true),
-                Ok(Some(warn)) => (format!("Hôte SSH enregistré — ALERTE {warn}"), true),
-                Err(err) => {
-                    let _ = s.config.ssh.hosts.pop();
-                    (format!("Refus : {}", safe_err(&err)), false)
-                }
-            };
+            let prev_level = s.config.security_level;
+            let (msg, ok) =
+                match s.save_config(AuditCategory::Ssh, "ssh_host_add", &detail, prev_level) {
+                    Ok(None) => ("Hôte SSH enregistré.".to_owned(), true),
+                    Ok(Some(warn)) => (format!("Hôte SSH enregistré — ALERTE {warn}"), true),
+                    Err(err) => {
+                        let _ = s.config.ssh.hosts.pop();
+                        (format!("Refus : {}", safe_err(&err)), false)
+                    }
+                };
             (msg, ok, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
@@ -877,14 +980,16 @@ fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             }
             let removed = s.config.ssh.hosts.remove(idx);
             let detail = format!("retrait hôte SSH '{}'", removed.alias);
-            let msg = match s.save_config("ssh_host_remove", &detail) {
-                Ok(None) => "Hôte SSH retiré.".to_owned(),
-                Ok(Some(warn)) => format!("Hôte SSH retiré — ALERTE {warn}"),
-                Err(err) => {
-                    s.config.ssh.hosts.insert(idx, removed);
-                    format!("Erreur (annulé) : {}", safe_err(&err))
-                }
-            };
+            let prev_level = s.config.security_level;
+            let msg =
+                match s.save_config(AuditCategory::Ssh, "ssh_host_remove", &detail, prev_level) {
+                    Ok(None) => "Hôte SSH retiré.".to_owned(),
+                    Ok(Some(warn)) => format!("Hôte SSH retiré — ALERTE {warn}"),
+                    Err(err) => {
+                        s.config.ssh.hosts.insert(idx, removed);
+                        format!("Erreur (annulé) : {}", safe_err(&err))
+                    }
+                };
             (msg, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
@@ -893,6 +998,10 @@ fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
         }
     });
 
+    wire_ssh_simulate_callback(ui, state);
+}
+
+fn wire_ssh_simulate_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
     let weak = ui.as_weak();
     let st = Rc::clone(state);
     ui.on_simulate_ssh(move |alias, command| {
@@ -1011,7 +1120,7 @@ fn wire_gov_check_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
     let st = Rc::clone(state);
     ui.on_run_check(move |repo| {
         let res = run_check(Path::new(repo.trim()), None);
-        let fallback_mascot = st.borrow().build_snapshot().mascot_state;
+        let fallback_mascot = st.borrow().mascot_state();
         match res {
             Ok(report) => {
                 let rows: Vec<FindingRow> = report
@@ -1019,11 +1128,11 @@ fn wire_gov_check_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                     .iter()
                     .map(|f| FindingRow {
                         severity: severity_label_fr(f.severity).into(),
-                        rule_id: f.rule_id.clone().into(),
+                        rule_id: f.rule_id.as_str().into(),
                         location: format!("{}:{}", strip_unsafe_display_chars(&f.path), f.line)
                             .into(),
                         message: strip_unsafe_display_chars(&f.message).into(),
-                        fingerprint: f.fingerprint.clone().into(),
+                        fingerprint: f.fingerprint.as_str().into(),
                     })
                     .collect();
                 let summary = format!(
@@ -1050,6 +1159,7 @@ fn wire_gov_check_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             Err(err) => {
                 if let Some(w) = weak.upgrade() {
                     w.set_gov_summary(format!("Erreur check : {}", safe_err(&err)).into());
+                    w.set_check_findings(ModelRc::new(VecModel::from(Vec::<FindingRow>::new())));
                 }
             }
         }
@@ -1060,13 +1170,13 @@ fn wire_audit_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
     let weak = ui.as_weak();
     let st = Rc::clone(state);
     ui.on_filter_audit(move |cat| {
-        let snap = {
+        let filtered_rows = {
             let mut s = st.borrow_mut();
             s.audit_filter = cat.to_string();
-            s.build_snapshot()
+            s.build_filtered_audit_rows()
         };
         if let Some(w) = weak.upgrade() {
-            apply_snapshot(&w, snap);
+            w.set_audit_rows(ModelRc::new(VecModel::from(filtered_rows)));
         }
     });
 
@@ -1175,7 +1285,7 @@ fn wire_settings_level_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState
     let weak = ui.as_weak();
     let st = Rc::clone(state);
     ui.on_apply_level(move |lvl| {
-        let (msg, snap) = {
+        let (msg, refreshed_preview, snap) = {
             let mut s = st.borrow_mut();
             let Some(target) = u8::try_from(lvl)
                 .ok()
@@ -1191,7 +1301,7 @@ fn wire_settings_level_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState
             } else {
                 s.config.security_level = target;
                 let detail = format!("transition niveau {} -> {}", prev.as_u8(), target.as_u8());
-                match s.save_config("level_change", &detail) {
+                match s.save_config(AuditCategory::Level, "level_change", &detail, prev) {
                     Ok(None) => format!("Niveau {} ({}) activé.", target.as_u8(), target.label_fr()),
                     Ok(Some(warn)) => format!(
                         "Niveau {} ({}) activé — ALERTE {warn}",
@@ -1204,10 +1314,13 @@ fn wire_settings_level_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState
                     }
                 }
             };
-            (msg, s.build_snapshot())
+            let current_level = s.config.security_level;
+            let refreshed_preview = format_level_preview(current_level, target);
+            (msg, refreshed_preview, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
             w.set_status_banner(msg.into());
+            w.set_level_preview_text(refreshed_preview.into());
             apply_snapshot(&w, snap);
         }
     });
@@ -1231,9 +1344,15 @@ fn wire_settings_timeout_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiStat
         let (msg, snap) = {
             let mut s = st.borrow_mut();
             let prev = s.config.guard.timeout_seconds;
+            let prev_level = s.config.security_level;
             s.config.guard.timeout_seconds = val;
             let detail = format!("timeout {prev}s -> {val}s");
-            let msg = match s.save_config("timeout_change", &detail) {
+            let msg = match s.save_config(
+                AuditCategory::Guard,
+                "timeout_change",
+                &detail,
+                prev_level,
+            ) {
                 Ok(None) => format!("Timeout mis à jour : {val} s."),
                 Ok(Some(warn)) => format!("Timeout mis à jour ({val} s) — ALERTE {warn}"),
                 Err(err) => {
@@ -1264,9 +1383,10 @@ fn wire_settings_popup_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>
                 return;
             }
         };
+        let dark_mode = weak.upgrade().map(|w| w.get_dark_mode());
         let weak_done = weak.clone();
         let st_done = Rc::clone(&st);
-        match crate::popup::show_popup_nonblocking(&req, has_gui, move |resp| {
+        match crate::popup::show_popup_nonblocking(&req, has_gui, dark_mode, move |resp| {
             let reason = if resp.human_reason.is_empty() {
                 String::new()
             } else {
@@ -1360,7 +1480,16 @@ mod tests {
             has_gui_session: false,
             active_popup: None,
         };
-        assert!(state.save_config("test", "blocked").is_err());
+        assert!(
+            state
+                .save_config(
+                    AuditCategory::System,
+                    "test",
+                    "blocked",
+                    SecurityLevel::Portable
+                )
+                .is_err()
+        );
 
         // Push 1 old SSH entry followed by 120 guard entries (> MAX_DISPLAY_AUDIT_ROWS = 100)
         append_audit_entry(

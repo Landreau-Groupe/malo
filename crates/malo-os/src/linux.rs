@@ -188,7 +188,7 @@ pub fn extract_safe_display_env(pid: u32, caller_uid: u32) -> Vec<(String, Strin
         return Vec::new();
     }
     let mut raw = Vec::new();
-    if file.take(16_384).read_to_end(&mut raw).is_err() {
+    if file.take(262_144).read_to_end(&mut raw).is_err() {
         return Vec::new();
     }
     let expected_runtime = format!("/run/user/{caller_uid}");
@@ -196,6 +196,7 @@ pub fn extract_safe_display_env(pid: u32, caller_uid: u32) -> Vec<(String, Strin
     let mut seen_display = false;
     let mut seen_wayland = false;
     let mut seen_runtime = false;
+    let mut seen_xauth = false;
     for entry in raw.split(|&b| b == 0) {
         let Ok(kv) = std::str::from_utf8(entry) else {
             continue;
@@ -216,10 +217,37 @@ pub fn extract_safe_display_env(pid: u32, caller_uid: u32) -> Vec<(String, Strin
                 seen_runtime = true;
                 out.push((k.to_owned(), v.to_owned()));
             }
+            "XAUTHORITY"
+                if !seen_xauth && is_valid_xauthority_for_uid(Path::new(v), caller_uid) =>
+            {
+                seen_xauth = true;
+                out.push((k.to_owned(), v.to_owned()));
+            }
             _ => {}
         }
     }
     out
+}
+
+fn is_valid_xauthority_for_uid(path: &Path, expected_uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    meta.file_type().is_file()
+        && meta.uid() == expected_uid
+        && meta.nlink() == 1
+        && (meta.mode() & 0o7177 == 0)
 }
 
 fn is_valid_x11_display(val: &str) -> bool {
@@ -686,7 +714,9 @@ impl FanotifyGuard {
         };
         if n < 0 {
             let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.kind() == std::io::ErrorKind::Interrupted
+            {
                 return Ok(PollOutcome::Timeout);
             }
             return Err(MaloError::io("read fanotify", err));
@@ -740,19 +770,27 @@ impl FanotifyGuard {
     }
 
     #[must_use]
-    pub fn is_self_or_popup(&self, event: &PendingFanotifyEvent) -> bool {
-        if event.pid == self.self_pid {
-            return true;
-        }
+    pub fn is_self(&self, event: &PendingFanotifyEvent) -> bool {
+        event.pid == self.self_pid
+    }
+
+    #[must_use]
+    pub fn is_popup(&self, event: &PendingFanotifyEvent) -> bool {
         self.popup_pids
             .lock()
             .is_ok_and(|set| set.contains(&event.pid))
+    }
+
+    #[must_use]
+    pub fn is_self_or_popup(&self, event: &PendingFanotifyEvent) -> bool {
+        self.is_self(event) || self.is_popup(event)
     }
 }
 
 fn drop_privileges_ordered(uid: u32, gid: u32) -> std::io::Result<()> {
     // SAFETY: called strictly from `CommandExt::pre_exec` between `fork` and `exec` while still root;
-    // strict POSIX order is `setgroups(0, null)` -> `setgid(gid)` -> `setuid(uid)`.
+    // strict POSIX order is `setgroups(0, null)` -> `setgid(gid)` -> `setuid(uid)` followed by
+    // `PR_SET_NO_NEW_PRIVS` and `PR_SET_DUMPABLE=0`.
     if unsafe { libc::setgroups(0, std::ptr::null()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -764,6 +802,10 @@ fn drop_privileges_ordered(uid: u32, gid: u32) -> std::io::Result<()> {
     if unsafe { libc::setuid(uid) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1)` is async-signal-safe and prevents privilege re-escalation.
+    let _ = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    // SAFETY: `prctl(PR_SET_DUMPABLE, 0)` deters ptrace attachment by same-UID peers.
+    let _ = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     Ok(())
 }
 
@@ -891,13 +933,12 @@ fn filter_validated_display_env(
                     out.push(("XDG_RUNTIME_DIR", val.to_owned()));
                 }
             }
-            "XAUTHORITY"
-                if !seen_xauth
-                    && target_uid_gid.is_none()
-                    && crate::fs_safe::validate_secure_regular_file(Path::new(val)).is_ok() =>
-            {
-                seen_xauth = true;
-                out.push(("XAUTHORITY", val.to_owned()));
+            "XAUTHORITY" if !seen_xauth => {
+                let owner_uid = target_uid_gid.map_or_else(crate::current_euid, |(u, _)| u);
+                if is_valid_xauthority_for_uid(Path::new(val), owner_uid) {
+                    seen_xauth = true;
+                    out.push(("XAUTHORITY", val.to_owned()));
+                }
             }
             _ => {}
         }
@@ -910,6 +951,29 @@ fn filter_validated_display_env(
         ));
     }
     Ok(out)
+}
+
+fn kill_child_process_group(child: &mut std::process::Child) {
+    if let Ok(pgid) = i32::try_from(child.id())
+        && pgid > 0
+    {
+        // SAFETY: `child` called `setpgid(0, 0)` in `pre_exec` and has not yet been reaped,
+        // so `-pgid` targets exclusively the child process group.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn prepare_popup_child(drop_ids: Option<(u32, u32)>) -> std::io::Result<()> {
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the popup in its own process group.
+    let _ = unsafe { libc::setpgid(0, 0) };
+    if let Some((uid, gid)) = drop_ids {
+        drop_privileges_ordered(uid, gid)?;
+    }
+    Ok(())
 }
 
 /// Spawns `malo popup --stdio-approval` or `malo popup --stdio-secret-prompt` over anonymous pipes,
@@ -957,13 +1021,10 @@ where
         cmd.env(key, val);
     }
 
-    if let Some((uid, gid)) = drop_ids {
-        // Do NOT call `cmd.uid()/cmd.gid()` here because std applies them BEFORE `pre_exec`,
-        // which would cause `setgroups(0, NULL)` to fail with EPERM!
-        // SAFETY: `pre_exec` executes `setgroups(0, null)` -> `setgid` -> `setuid` before `exec`.
-        unsafe {
-            cmd.pre_exec(move || drop_privileges_ordered(uid, gid));
-        }
+    // Place child in its own process group (`setpgid(0, 0)`) and drop privileges if running as root.
+    // SAFETY: `pre_exec` executes async-signal-safe `prepare_popup_child` between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || prepare_popup_child(drop_ids));
     }
 
     let mut child = cmd
@@ -985,17 +1046,22 @@ where
         })
     });
 
-    let deadline = std::time::Instant::now().checked_add(std::time::Duration::from_secs(
+    let Some(deadline) = std::time::Instant::now().checked_add(std::time::Duration::from_secs(
         timeout_secs.saturating_add(5),
-    ));
+    )) else {
+        kill_child_process_group(&mut child);
+        on_pid_change(child_pid, false);
+        return Err(MaloError::Policy(
+            "calcul de deadline pop-up invalide (fail-closed)".to_owned(),
+        ));
+    };
 
     let wait_res = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
-                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if std::time::Instant::now() >= deadline {
+                    kill_child_process_group(&mut child);
                     break Err(MaloError::Policy(
                         "timeout pop-up dépassé (fail-closed)".to_owned(),
                     ));
@@ -1003,8 +1069,7 @@ where
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_process_group(&mut child);
                 break Err(MaloError::io("wait malo popup", err));
             }
         }

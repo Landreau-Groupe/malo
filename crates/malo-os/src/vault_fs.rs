@@ -2,7 +2,7 @@
 //! verrouillage exclusif `.vault.lock`, ouverture `O_NOFOLLOW` + `fstat` anti-TOCTOU,
 //! et lecture sans écho sur terminal (`termios` RAII vérifié sur Unix, fail-closed hors Unix).
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 
 use malo_core::error::{MaloError, Result};
@@ -44,11 +44,11 @@ fn check_open_fd_strict_0600(file: &std::fs::File, path: &Path) -> Result<()> {
             disp(path)
         )));
     }
-    if meta.mode() & 0o077 != 0 {
+    if meta.mode() & 0o7177 != 0 {
         return Err(MaloError::Vault(format!(
-            "permissions trop larges sur {} (mode {:o}, 0600 strict requis)",
+            "permissions trop larges ou spéciales sur {} (mode {:o}, 0600 strict requis)",
             disp(path),
-            meta.mode() & 0o777
+            meta.mode() & 0o7777
         )));
     }
     Ok(())
@@ -119,69 +119,26 @@ fn decode_vault_key_bytes(raw_bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
 }
 
 fn create_vault_key_exclusive(key_path: &Path) -> Result<Zeroizing<[u8; 32]>> {
-    if let Some(parent) = key_path.parent() {
-        ensure_private_dir(parent)?;
+    let parent = key_path
+        .parent()
+        .ok_or_else(|| MaloError::Vault("chemin vault.key sans dossier parent".to_owned()))?;
+    ensure_private_dir(parent)?;
+
+    // Serialize key creation on a dedicated lockfile (separate from `.vault.lock` to prevent
+    // nested-flock deadlocks) so concurrent callers NEVER observe a half-written 0-byte key.
+    let _key_lock = lock_named_in_dir(parent, ".vault.key.lock")?;
+
+    if let Some(bytes) = read_strict_0600_bytes(key_path, 128)? {
+        return decode_vault_key_bytes(&bytes);
     }
+
     let raw_key = Zeroizing::new(crate::generate_random_bytes::<32>()?);
     let hex_only = Zeroizing::new(encode_lower(raw_key.as_slice()));
-    let mut hex_line = Zeroizing::new(Vec::with_capacity(65));
-    hex_line.extend_from_slice(hex_only.as_bytes());
-    hex_line.push(b'\n');
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    match opts.open(key_path) {
-        Ok(mut file) => {
-            let write_res = (|| -> Result<()> {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::io::AsRawFd;
-                    // SAFETY: `file` is a valid freshly created descriptor.
-                    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
-                        return Err(MaloError::io(
-                            "fchmod 0600 vault.key",
-                            std::io::Error::last_os_error(),
-                        ));
-                    }
-                }
-                file.write_all(&hex_line)
-                    .map_err(|err| MaloError::io("écriture vault.key", err))?;
-                file.sync_all()
-                    .map_err(|err| MaloError::io("fsync vault.key", err))?;
-                Ok(())
-            })();
-            drop(file);
-            if let Err(err) = write_res {
-                let _ = std::fs::remove_file(key_path);
-                return Err(err);
-            }
-            #[cfg(unix)]
-            if let Some(parent) = key_path.parent() {
-                use std::os::unix::fs::OpenOptionsExt;
-                if let Ok(dir) = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(parent)
-                {
-                    let _ = dir.sync_all();
-                }
-            }
-            Ok(raw_key)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Concurrent process won the atomic create_new race: read the established key.
-            let bytes = read_strict_0600_bytes(key_path, 128)?
-                .ok_or_else(|| MaloError::Vault("vault.key disparu après création".to_owned()))?;
-            decode_vault_key_bytes(&bytes)
-        }
-        Err(err) => Err(MaloError::io("création exclusive vault.key", err)),
-    }
+    let mut hex_line = Zeroizing::new(String::with_capacity(65));
+    hex_line.push_str(&hex_only);
+    hex_line.push('\n');
+    write_atomic_nofollow(key_path, &hex_line, false)?;
+    Ok(raw_key)
 }
 
 /// Loads the 256-bit CSPRNG vault key from `key_path` (`O_NOFOLLOW` + `fstat` strict `0600`,
@@ -260,12 +217,15 @@ pub fn lock_vault(vault_path: &Path) -> Result<VaultLock> {
         .parent()
         .ok_or_else(|| MaloError::Vault("chemin coffre sans dossier parent".to_owned()))?;
     ensure_private_dir(parent)?;
+    lock_named_in_dir(parent, ".vault.lock")
+}
 
+fn lock_named_in_dir(parent: &Path, lock_name: &str) -> Result<VaultLock> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
-        let lock_path = parent.join(".vault.lock");
+        let lock_path = parent.join(lock_name);
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -274,7 +234,7 @@ pub fn lock_vault(vault_path: &Path) -> Result<VaultLock> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&lock_path)
-            .map_err(|err| MaloError::io("ouverture .vault.lock", err))?;
+            .map_err(|err| MaloError::io(format!("ouverture {lock_name}"), err))?;
         check_open_fd_strict_0600(&file, &lock_path)?;
         let fd = file.as_raw_fd();
         loop {
@@ -285,13 +245,14 @@ pub fn lock_vault(vault_path: &Path) -> Result<VaultLock> {
             }
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(MaloError::io("flock LOCK_EX .vault.lock", err));
+                return Err(MaloError::io(format!("flock LOCK_EX {lock_name}"), err));
             }
         }
     }
 
     #[cfg(not(unix))]
     {
+        let _ = (parent, lock_name);
         Ok(VaultLock {})
     }
 }
@@ -397,31 +358,69 @@ pub fn read_secret_from_stdin(from_pipe: bool) -> Result<Zeroizing<String>> {
         ));
     }
 
-    let stdin = std::io::stdin();
-    let mut handle = stdin.lock();
     let cap = MAX_SECRET_VALUE_BYTES.saturating_add(2);
     let mut raw = Zeroizing::new(Vec::with_capacity(256));
-    let mut byte = [0_u8; 1];
-    loop {
-        let n = handle
-            .read(&mut byte)
-            .map_err(|err| MaloError::io("lecture secret stdin", err))?;
-        if n == 0 || byte[0] == b'\n' {
-            break;
+
+    #[cfg(unix)]
+    {
+        let mut byte = [0_u8; 1];
+        loop {
+            // SAFETY: reads 1 byte directly from `STDIN_FILENO` into `byte` without any
+            // hidden `std::io::stdin().lock()` 8 KiB BufReader leaving plaintext in heap memory.
+            let n = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    byte.as_mut_ptr().cast::<libc::c_void>(),
+                    1,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(MaloError::io("lecture secret stdin", err));
+            }
+            if n == 0 || byte[0] == b'\n' {
+                break;
+            }
+            if raw.len() >= cap {
+                return Err(MaloError::Vault(format!(
+                    "valeur de secret trop volumineuse (> {MAX_SECRET_VALUE_BYTES} octets)"
+                )));
+            }
+            raw.push(byte[0]);
         }
-        if raw.len() >= cap {
-            return Err(MaloError::Vault(format!(
-                "valeur de secret trop volumineuse (> {MAX_SECRET_VALUE_BYTES} octets)"
-            )));
-        }
-        raw.push(byte[0]);
     }
+    #[cfg(not(unix))]
+    {
+        let stdin = std::io::stdin();
+        let mut handle = stdin.lock();
+        let mut byte = [0_u8; 1];
+        loop {
+            let n = handle
+                .read(&mut byte)
+                .map_err(|err| MaloError::io("lecture secret stdin", err))?;
+            if n == 0 || byte[0] == b'\n' {
+                break;
+            }
+            if raw.len() >= cap {
+                return Err(MaloError::Vault(format!(
+                    "valeur de secret trop volumineuse (> {MAX_SECRET_VALUE_BYTES} octets)"
+                )));
+            }
+            raw.push(byte[0]);
+        }
+    }
+
     while raw.last() == Some(&b'\r') {
         let _ = raw.pop();
     }
-    let text = std::str::from_utf8(&raw)
-        .map_err(|_| MaloError::Vault("valeur de secret non UTF-8".to_owned()))?;
-    let line = Zeroizing::new(text.to_owned());
+    let bytes_owned = std::mem::take(&mut *raw);
+    let line = Zeroizing::new(
+        String::from_utf8(bytes_owned)
+            .map_err(|_| MaloError::Vault("valeur de secret non UTF-8".to_owned()))?,
+    );
     malo_core::vault::validate_secret_value(&line)?;
     Ok(line)
 }

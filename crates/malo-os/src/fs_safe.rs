@@ -117,7 +117,8 @@ pub fn validate_secure_regular_file(file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Checks every existing ancestor component of `dir` for symlinks.
+/// Checks every existing ancestor component of `dir` for symlinks (allowing immutable root-owned
+/// macOS system symlinks `/var`, `/etc`, `/tmp` -> `/private/...`).
 fn ensure_no_symlink_ancestors(dir: &Path) -> Result<()> {
     let mut cursor = std::path::PathBuf::new();
     for comp in dir.components() {
@@ -125,6 +126,13 @@ fn ensure_no_symlink_ancestors(dir: &Path) -> Result<()> {
         if let Ok(meta) = std::fs::symlink_metadata(&cursor)
             && meta.file_type().is_symlink()
         {
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() == 0 && matches!(cursor.to_str(), Some("/var" | "/etc" | "/tmp")) {
+                    continue;
+                }
+            }
             return Err(MaloError::SymlinkRejected(cursor));
         }
     }
@@ -163,12 +171,23 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let dir_file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(dir)
             .map_err(|err| MaloError::io(format!("open dir nofollow {}", disp(dir)), err))?;
+        let meta = dir_file
+            .metadata()
+            .map_err(|err| MaloError::io("fstat dir", err))?;
+        let euid = crate::current_euid();
+        if meta.uid() != euid && meta.uid() != 0 {
+            return Err(MaloError::Policy(format!(
+                "propriétaire non autorisé sur {} (uid={}, attendu {euid} ou 0)",
+                disp(dir),
+                meta.uid()
+            )));
+        }
         fchmod_fd(&dir_file, 0o700)?;
     }
     validate_secure_dir(dir)
@@ -647,10 +666,11 @@ fn check_audit_file_security(file: &std::fs::File, path: &Path) -> Result<()> {
             disp(path)
         )));
     }
-    if meta.nlink() != 1 || (meta.mode() & 0o022 != 0) {
+    if meta.nlink() != 1 || (meta.mode() & 0o077 != 0) {
         return Err(MaloError::Audit(format!(
-            "permissions ou nlink invalides sur {}",
-            disp(path)
+            "permissions ou nlink invalides sur {} (mode {:o}, 0600 strict requis)",
+            disp(path),
+            meta.mode() & 0o777
         )));
     }
     Ok(())

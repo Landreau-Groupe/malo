@@ -377,14 +377,28 @@ fn request_human_approval(
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let frame = encode_frame(&IpcMessage::ApprovalRequest(Box::new(req.clone())))?;
-        let reply_bytes = malo_os::linux::spawn_popup_stdio(
+        let reply_bytes = match malo_os::linux::spawn_popup_stdio(
             &exe,
             None,
             &display_refs,
             &frame,
             req.timeout_seconds,
             |_, _| {},
-        )?;
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Ok(ApprovalResponse {
+                    version: IPC_PROTOCOL_VERSION,
+                    id: req.id,
+                    nonce: req.nonce,
+                    decision: ApprovalDecision::Deny,
+                    human_reason: format!(
+                        "pop-up indisponible ou délai dépassé (fail-closed) : {}",
+                        safe_err(&err)
+                    ),
+                });
+            }
+        };
         Ok(malo_ipc::validate_anonymous_approval_reply(
             &req,
             &reply_bytes,
@@ -402,14 +416,7 @@ fn execute_approved_ssh(remote_batch: &str, exec_argv: &[String]) -> Result<i32>
     #[cfg(unix)]
     let ssh_bin = std::path::PathBuf::from("/usr/bin/ssh");
     #[cfg(windows)]
-    let ssh_bin = {
-        let sys_root = std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| {
-                MaloError::Config("variable SystemRoot absente sous Windows".to_owned())
-            })?;
-        sys_root.join("System32").join("OpenSSH").join("ssh.exe")
-    };
+    let ssh_bin = std::path::PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe");
     #[cfg(not(any(unix, windows)))]
     let ssh_bin = std::path::PathBuf::from("ssh");
 

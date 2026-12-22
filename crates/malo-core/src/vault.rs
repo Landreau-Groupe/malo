@@ -220,11 +220,7 @@ impl VaultFile {
         let fingerprint = keyed_secret_fingerprint(key, name, plaintext);
         let (nonce_hex, ciphertext_hex) =
             encrypt_secret(key, nonce, name, kind, &env_var, plaintext)?;
-        if self
-            .entries
-            .iter()
-            .any(|e| e.name != name && e.nonce_hex == nonce_hex)
-        {
+        if self.entries.iter().any(|e| e.nonce_hex == nonce_hex) {
             return Err(MaloError::Vault(
                 "collision de nonce AEAD refusée".to_owned(),
             ));
@@ -664,6 +660,7 @@ const BLOCKED_VAULT_BINARIES: &[&str] = &[
     "wsl",
     "busybox",
     "expect",
+    "osascript",
     "xargs",
     "parallel",
     "nohup",
@@ -776,8 +773,8 @@ fn normalize_binary_basename(raw: &str) -> Result<String> {
             "exécutable invalide (vide ou préfixé par '-')".to_owned(),
         ));
     }
-    let after_slash = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    let lower = after_slash.to_ascii_lowercase();
+    let after_slash = trimmed.rsplit(['/', '\\', ':']).next().unwrap_or(trimmed);
+    let lower = after_slash.trim_end_matches('.').to_ascii_lowercase();
     if BLOCKED_SCRIPT_EXTENSIONS
         .iter()
         .any(|ext| lower.ends_with(ext))
@@ -823,12 +820,13 @@ fn is_blocked_versioned_binary(base: &str) -> bool {
 }
 
 fn is_python_base(base: &str) -> bool {
-    matches!(base, "python" | "py" | "pythonw" | "pypy" | "ipython")
-        || is_versioned_prefix(base, "python")
-        || is_versioned_prefix(base, "py")
-        || is_versioned_prefix(base, "pythonw")
-        || is_versioned_prefix(base, "pypy")
-        || is_versioned_prefix(base, "ipython")
+    let trimmed = base.trim_end_matches(['t', 'd']);
+    matches!(trimmed, "python" | "py" | "pythonw" | "pypy" | "ipython")
+        || is_versioned_prefix(trimmed, "python")
+        || is_versioned_prefix(trimmed, "py")
+        || is_versioned_prefix(trimmed, "pythonw")
+        || is_versioned_prefix(trimmed, "pypy")
+        || is_versioned_prefix(trimmed, "ipython")
 }
 
 fn is_js_runtime_base(base: &str) -> bool {
@@ -915,6 +913,7 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
                     | "--require"
                     | "--import"
                     | "--loader"
+                    | "--experimental-loader"
                     | "--preload"
                     | "--interactive"
             ) || arg.starts_with("--eval=")
@@ -922,6 +921,7 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
                 || arg.starts_with("--require=")
                 || arg.starts_with("--import=")
                 || arg.starts_with("--loader=")
+                || arg.starts_with("--experimental-loader=")
                 || arg.starts_with("--preload=");
             if blocked_long || short_flag_cluster_has_any(arg, b"epri") {
                 return Err(MaloError::Vault(format!(
@@ -936,9 +936,21 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
             )));
         }
         for arg in rest {
-            if matches!(arg.as_str(), "-" | "--run" | "--interactive" | "--define")
+            if matches!(
+                arg.as_str(),
+                "-" | "--run"
+                    | "--interactive"
+                    | "--define"
+                    | "--php-ini"
+                    | "--process-begin"
+                    | "--process-code"
+                    | "--process-file"
+                    | "--process-end"
+            ) || arg.starts_with("--run=")
                 || arg.starts_with("--define=")
-                || short_flag_cluster_has_any(arg, b"rBREFaSd")
+                || arg.starts_with("--php-ini=")
+                || arg.starts_with("--process-")
+                || short_flag_cluster_has_any(arg, b"crBREFaSd")
             {
                 return Err(MaloError::Vault(format!(
                     "mode inline/option '{arg}' sur '{base}' interdit avec injection de secrets"
@@ -953,18 +965,22 @@ fn validate_git_args(rest: &[String]) -> Result<()> {
     for arg in rest {
         let bad = matches!(
             arg.as_str(),
-            "-c" | "-u"
+            "-c" | "-C"
+                | "-u"
                 | "--config"
                 | "--config-env"
+                | "--exec"
                 | "--exec-path"
                 | "--upload-pack"
                 | "--receive-pack"
                 | "--git-dir"
                 | "--work-tree"
         ) || arg.starts_with("-c")
+            || arg.starts_with("-C")
             || arg.starts_with("-u")
             || arg.starts_with("--config=")
             || arg.starts_with("--config-env=")
+            || arg.starts_with("--exec=")
             || arg.starts_with("--exec-path=")
             || arg.starts_with("--upload-pack=")
             || arg.starts_with("--receive-pack=")
@@ -1126,7 +1142,17 @@ fn encode_base64(input: &[u8], alphabet: &[u8; 64], pad: bool) -> Zeroizing<Stri
 }
 
 fn percent_encode_ascii(input: &str, hex_table: &[u8; 16]) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(input.len()));
+    let cap: usize = input
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                1
+            } else {
+                3
+            }
+        })
+        .sum();
+    let mut out = Zeroizing::new(String::with_capacity(cap));
     for b in input.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(char::from(b));
@@ -1143,53 +1169,43 @@ fn percent_encode_ascii(input: &str, hex_table: &[u8; 16]) -> Zeroizing<String> 
     out
 }
 
-fn json_escape_secret(input: &str) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(input.len()));
+fn json_escape_secret(input: &str, escape_slash: bool) -> Zeroizing<String> {
+    const HEX_LO: &[u8; 16] = b"0123456789abcdef";
+    let cap: usize = input
+        .chars()
+        .map(|ch| match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{0008}' | '\u{000C}' => 2,
+            '/' if escape_slash => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum();
+    let mut out = Zeroizing::new(String::with_capacity(cap));
     for ch in input.chars() {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            '/' => out.push_str("\\/"),
+            '/' if escape_slash => out.push_str("\\/"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let code = u8::try_from(c as u32).unwrap_or(0);
+                out.push_str("\\u00");
+                if let (Some(&h), Some(&l)) = (
+                    HEX_LO.get(usize::from(code >> 4)),
+                    HEX_LO.get(usize::from(code & 0x0f)),
+                ) {
+                    out.push(char::from(h));
+                    out.push(char::from(l));
+                }
+            }
             c => out.push(c),
         }
     }
     out
-}
-
-/// Zero-allocation fast-path byte replacement: returns `None` without allocating if `needle`
-/// is not present in `haystack`.
-fn replace_all_bytes_if_present(
-    haystack: &[u8],
-    needle: &[u8],
-    replacement: &[u8],
-) -> Option<Zeroizing<Vec<u8>>> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    let first = haystack.windows(needle.len()).position(|w| w == needle)?;
-    let mut out = Zeroizing::new(Vec::with_capacity(haystack.len()));
-    let mut cursor = first;
-    out.extend_from_slice(haystack.get(..cursor).unwrap_or(&[]));
-    out.extend_from_slice(replacement);
-    cursor = cursor.saturating_add(needle.len());
-    while let Some(tail) = haystack.get(cursor..) {
-        if tail.len() < needle.len() {
-            out.extend_from_slice(tail);
-            break;
-        }
-        if let Some(rel) = tail.windows(needle.len()).position(|w| w == needle) {
-            out.extend_from_slice(tail.get(..rel).unwrap_or(&[]));
-            out.extend_from_slice(replacement);
-            cursor = cursor.saturating_add(rel).saturating_add(needle.len());
-        } else {
-            out.extend_from_slice(tail);
-            break;
-        }
-    }
-    Some(out)
 }
 
 fn build_scrub_variants(value: &str) -> Vec<Zeroizing<String>> {
@@ -1210,7 +1226,8 @@ fn build_scrub_variants(value: &str) -> Vec<Zeroizing<String>> {
             encode_base64(bytes, B64_URL, false),
             percent_encode_ascii(value, HEX_UP),
             percent_encode_ascii(value, HEX_LO),
-            json_escape_secret(value),
+            json_escape_secret(value, false),
+            json_escape_secret(value, true),
             hex_lo,
             hex_hi,
             rev,
@@ -1225,46 +1242,106 @@ fn build_scrub_variants(value: &str) -> Vec<Zeroizing<String>> {
             }
         }
     }
-    variants.sort_by_key(|a| std::cmp::Reverse(a.len()));
     variants
 }
 
 /// Scrubs raw, Base64 (standard/unpadded/URL-safe), percent-encoded (upper/lower),
-/// JSON-escaped, hex (lower/upper), and reversed forms of every injected secret from child
-/// stdout/stderr bytes. Allocates zero intermediate buffers when no match occurs.
-/// Returns `(scrubbed_bytes, list_of_redacted_secret_names)`.
+/// JSON-escaped (standard and `\/`), hex (lower/upper), and reversed forms of every injected
+/// secret in a **single non-overlapping leftmost-longest pass** over `input`.
+/// Never re-scans inserted `[MALO-SECRET-MASQUÉ:...]` markers (zero amplification / corruption),
+/// prioritizes longer superstring secrets first, and returns `Cow::Borrowed` with zero allocation
+/// when nothing matches.
 #[must_use]
 pub fn scrub_secrets_from_bytes<'a>(
     input: &'a [u8],
     secrets: &[(&str, &str)],
 ) -> (Cow<'a, [u8]>, Vec<String>) {
-    let mut owned: Option<Zeroizing<Vec<u8>>> = None;
-    let mut redacted_names = Vec::new();
+    if input.is_empty() || secrets.is_empty() {
+        return (Cow::Borrowed(input), Vec::new());
+    }
 
-    for &(name, value) in secrets {
+    let mut patterns: Vec<(usize, Zeroizing<String>)> = Vec::new();
+    for (idx, &(_, value)) in secrets.iter().enumerate() {
         if value.is_empty() {
             continue;
         }
-        let replacement = format!("[MALO-SECRET-MASQUÉ:{name}]");
-        let rep_bytes = replacement.as_bytes();
-        let variants = build_scrub_variants(value);
-        let mut hit = false;
-        for variant in &variants {
-            let slice = owned.as_deref().map_or(input, Vec::as_slice);
-            if let Some(next) = replace_all_bytes_if_present(slice, variant.as_bytes(), rep_bytes) {
-                hit = true;
-                owned = Some(next);
+        for v in build_scrub_variants(value) {
+            if !v.is_empty() {
+                patterns.push((idx, v));
             }
         }
-        if hit && !redacted_names.iter().any(|n| n == name) {
-            redacted_names.push(name.to_owned());
+    }
+    if patterns.is_empty() {
+        return (Cow::Borrowed(input), Vec::new());
+    }
+    patterns.sort_by_key(|(_, pat)| std::cmp::Reverse(pat.len()));
+
+    let mut by_first: [Vec<usize>; 256] = std::array::from_fn(|_| Vec::new());
+    for (pat_idx, (_, pat)) in patterns.iter().enumerate() {
+        if let Some(&b0) = pat.as_bytes().first()
+            && let Some(bucket) = by_first.get_mut(usize::from(b0))
+        {
+            bucket.push(pat_idx);
         }
     }
-    let out = match owned {
-        Some(mut buf) => Cow::Owned(std::mem::take(&mut *buf)),
-        None => Cow::Borrowed(input),
-    };
-    (out, redacted_names)
+
+    let markers: Vec<Vec<u8>> = secrets
+        .iter()
+        .map(|&(name, _)| format!("[MALO-SECRET-MASQUÉ:{name}]").into_bytes())
+        .collect();
+
+    let mut out: Option<Vec<u8>> = None;
+    let mut redacted_flags = vec![false; secrets.len()];
+    let mut last_copy = 0_usize;
+    let mut i = 0_usize;
+
+    while let Some(&b) = input.get(i) {
+        let bucket = by_first.get(usize::from(b)).map_or(&[][..], Vec::as_slice);
+        let mut matched: Option<(usize, usize)> = None;
+        for &pat_idx in bucket {
+            if let Some((sec_idx, pat)) = patterns.get(pat_idx) {
+                let pb = pat.as_bytes();
+                if input.get(i..i.saturating_add(pb.len())) == Some(pb) {
+                    matched = Some((*sec_idx, pb.len()));
+                    break;
+                }
+            }
+        }
+        if let Some((sec_idx, pat_len)) = matched {
+            let buf = out.get_or_insert_with(|| Vec::with_capacity(input.len()));
+            buf.extend_from_slice(input.get(last_copy..i).unwrap_or(&[]));
+            if let Some(marker) = markers.get(sec_idx) {
+                buf.extend_from_slice(marker);
+            }
+            if let Some(flag) = redacted_flags.get_mut(sec_idx) {
+                *flag = true;
+            }
+            i = i.saturating_add(pat_len);
+            last_copy = i;
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+
+    let redacted_names: Vec<String> = secrets
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(name, _))| {
+            redacted_flags
+                .get(idx)
+                .copied()
+                .filter(|&f| f)
+                .map(|_| name.to_owned())
+        })
+        .collect();
+
+    match out {
+        Some(mut buf) => {
+            buf.extend_from_slice(input.get(last_copy..).unwrap_or(&[]));
+            (Cow::Owned(buf), redacted_names)
+        }
+        None => (Cow::Borrowed(input), redacted_names),
+    }
 }
 
 #[cfg(test)]

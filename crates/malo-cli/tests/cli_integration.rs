@@ -489,6 +489,9 @@ fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult 
     let daemon = std::thread::spawn(move || {
         run_malo(&cfg_clone, &["guard", "daemon", "--max-requests", "6"])
     });
+    #[cfg(target_os = "macos")]
+    let sock = cfg_dir.join("runtime").join("m.sock");
+    #[cfg(not(target_os = "macos"))]
     let sock = cfg_dir.join("runtime").join("malo.sock");
     let mut ready = false;
     for _ in 0..40 {
@@ -886,6 +889,7 @@ fn vault_mock_allow_never_executes_child_and_popup_secret_stdio_fails_closed() -
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("SESSIONNAME")
+        .env_remove("__CF_USER_TEXT_ENCODING")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -902,5 +906,107 @@ fn vault_mock_allow_never_executes_child_and_popup_secret_stdio_fails_closed() -
     );
     assert_eq!(resp.secret_value, "");
     assert!(resp.matches_request(&req));
+    Ok(())
+}
+
+#[test]
+fn adversarial_regressions_from_38_agent_audit() -> TestResult {
+    // 1. P0 SSH bypasses: env assignment with '/', shell builtins (`trap`, `export`), `rg --pre`
+    let mut ssh_cfg = malo_core::config::SshConfig::default();
+    ssh_cfg.hosts.push(malo_core::config::SshHost {
+        alias: "dev".to_owned(),
+        environment: malo_core::config::Environment::Dev,
+        target: "dev.example.invalid".to_owned(),
+    });
+    for blocked_cmd in [
+        "PATH=/tmp sh",
+        "LD_PRELOAD=/tmp/x.so ls",
+        "trap 'sh' EXIT",
+        "export GIT_EXTERNAL_DIFF=sh",
+        "rg --pre=sh foo",
+        "sed -nf /tmp/x file",
+        "tar xIf sh a.tar",
+        "rsync -ae sh src dst",
+        "git rebase -x id main",
+        "docker run --entrypoint=sh alpine",
+    ] {
+        let out = malo_core::ssh::evaluate_ssh_request(
+            &ssh_cfg,
+            "dev",
+            "regression",
+            &[blocked_cmd.to_owned()],
+        );
+        assert!(
+            matches!(out, malo_core::ssh::SshFilterOutcome::Blocked { .. }),
+            "SSH command MUST be blocked: {blocked_cmd}"
+        );
+    }
+
+    // 2. P0 Vault AEAD nonce reuse on update of SAME secret name MUST be rejected
+    let mut vault = malo_core::VaultFile::default();
+    let key = [0x42_u8; 32];
+    let nonce = [0x11_u8; 12];
+    vault.upsert_secret(
+        &key,
+        &nonce,
+        "api-key",
+        malo_core::SecretKind::ApiKey,
+        None,
+        "v1",
+        "sk_first_value_001",
+    )?;
+    assert!(
+        vault
+            .upsert_secret(
+                &key,
+                &nonce,
+                "api-key",
+                malo_core::SecretKind::ApiKey,
+                None,
+                "v2",
+                "sk_second_value_002",
+            )
+            .is_err(),
+        "reusing AEAD nonce on same secret name MUST fail"
+    );
+
+    // 3. P0 Vault scrubber: 1-byte secret must NOT amplify markers; superstring must win over substring;
+    //    JSON with unescaped '/' + quote must be scrubbed
+    let (cleaned, names) = malo_core::vault::scrub_secrets_from_bytes(
+        b"x=a token=ab_super_secret json=\"a/b\\\"c\"",
+        &[
+            ("one", "a"),
+            ("short", "ab"),
+            ("long", "ab_super_secret"),
+            ("slashjson", "a/b\"c"),
+        ],
+    );
+    let cleaned_str = String::from_utf8_lossy(&cleaned);
+    assert!(cleaned_str.contains("[MALO-SECRET-MASQUÉ:one]"));
+    assert!(cleaned_str.contains("[MALO-SECRET-MASQUÉ:long]"));
+    assert!(cleaned_str.contains("[MALO-SECRET-MASQUÉ:slashjson]"));
+    assert!(!cleaned_str.contains("ab_super_secret"));
+    assert!(!cleaned_str.contains("a/b\\\"c"));
+    assert!(names.contains(&"long".to_owned()));
+    assert!(names.contains(&"slashjson".to_owned()));
+
+    // 4. P1 GuardConfig::protected_files MUST keep default rules when `[guard]` omits it
+    let partial = malo_core::config::MaloConfig::from_toml_str(
+        "schema_version = 1\n[guard]\ntimeout_seconds = 25\n",
+    )?;
+    assert!(
+        !partial.guard.protected_files.is_empty(),
+        "default protected_files rules MUST NOT become empty when [guard] is set"
+    );
+
+    // 5. P1 PuTTY private key redaction without "BEGIN " prefix
+    let putty = malo_core::sanitize::redact_secrets_inline(
+        "PuTTY-User-Key-File-3: ssh-rsa\nEncryption: none",
+    );
+    assert!(
+        putty.starts_with("[REDACTED_PRIVATE_KEY sha256:") && !putty.contains("PuTTY"),
+        "PuTTY key MUST be redacted, got: {putty}"
+    );
+
     Ok(())
 }

@@ -58,6 +58,9 @@ pub fn run_gui(paths: &AppPaths) -> Result<()> {
     let ui = MaloMainWindow::new()
         .map_err(|err| MaloError::LevelUnavailable(format!("échec init Slint : {err}")))?;
     controller::wire_main_window(&ui, paths, &platform)?;
-    ui.run()
-        .map_err(|err| MaloError::LevelUnavailable(format!("erreur boucle GUI Slint : {err}")))
+    let run_res = ui
+        .run()
+        .map_err(|err| MaloError::LevelUnavailable(format!("erreur boucle GUI Slint : {err}")));
+    ui.set_new_secret_value("".into());
+    run_res
 }

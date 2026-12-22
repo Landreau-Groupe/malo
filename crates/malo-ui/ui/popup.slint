@@ -18,6 +18,8 @@ export component ApprovalPopupWindow inherits Window {
     in property <bool> allow-enabled: false;
     in property <bool> can-allow-ttl: false;
     in property <string> allow-ttl-label: "Autoriser temporairement";
+    in-out property <bool> dark-mode: false;
+    changed dark-mode => { Theme.dark-mode = root.dark-mode; }
     in-out property <string> refusal-reason: "";
 
     callback decide-deny(string);
@@ -34,7 +36,8 @@ export component ApprovalPopupWindow inherits Window {
     forward-focus: deny-btn;
 
     init => {
-        Theme.dark-mode = Palette.color-scheme == ColorScheme.dark;
+        root.dark-mode = Palette.color-scheme == ColorScheme.dark;
+        Theme.dark-mode = root.dark-mode;
         deny-btn.focus();
     }
 
@@ -58,6 +61,8 @@ export component ApprovalPopupWindow inherits Window {
                 MaloIcon3D {
                     kind: root.kind-icon;
                     icon-size: 56px;
+                    animated: true;
+                    glow: true;
                 }
                 VerticalLayout {
                     spacing: 4px;
@@ -85,7 +90,9 @@ export component ApprovalPopupWindow inherits Window {
                 }
                 if root.risk-label == "DANGEREUX": MaloIcon3D {
                     kind: "hazard";
-                    icon-size: 40px;
+                    icon-size: 42px;
+                    animated: true;
+                    glow: true;
                 }
             }
 
@@ -108,6 +115,7 @@ export component ApprovalPopupWindow inherits Window {
             ScrollView {
                 vertical-stretch: 1;
                 VerticalLayout {
+                    width: parent.visible-width;
                     spacing: 10px;
 
                     Card {
@@ -225,6 +233,8 @@ export component SecretPromptWindow inherits Window {
     in property <float> remaining-ratio: 1.0;
     in property <int> remaining-seconds: 60;
     in property <bool> allow-enabled: false;
+    in-out property <bool> dark-mode: false;
+    changed dark-mode => { Theme.dark-mode = root.dark-mode; }
     in-out property <string> secret-input: "";
     in-out property <string> refusal-reason: "";
     in-out property <string> error-text: "";
@@ -235,15 +245,16 @@ export component SecretPromptWindow inherits Window {
 
     title: "Malo — Saisie sécurisée d'un secret";
     preferred-width: 580px;
-    preferred-height: 550px;
+    preferred-height: 560px;
     min-width: 520px;
-    min-height: 500px;
+    min-height: 510px;
     always-on-top: true;
     background: Theme.bg;
     forward-focus: secret-deny-btn;
 
     init => {
-        Theme.dark-mode = Palette.color-scheme == ColorScheme.dark;
+        root.dark-mode = Palette.color-scheme == ColorScheme.dark;
+        Theme.dark-mode = root.dark-mode;
         secret-deny-btn.focus();
     }
 
@@ -266,6 +277,8 @@ export component SecretPromptWindow inherits Window {
                 MaloIcon3D {
                     kind: "key";
                     icon-size: 56px;
+                    animated: true;
+                    glow: true;
                 }
                 VerticalLayout {
                     spacing: 4px;
@@ -276,8 +289,10 @@ export component SecretPromptWindow inherits Window {
                         Text {
                             text: "Identifiant demandé (absent du coffre)";
                             color: Theme.text;
-                            font-size: 16px;
+                            font-size: 15px;
                             font-weight: 700;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
                         }
                         Badge {
                             text: root.kind-label;
@@ -315,6 +330,7 @@ export component SecretPromptWindow inherits Window {
             ScrollView {
                 vertical-stretch: 1;
                 VerticalLayout {
+                    width: parent.visible-width;
                     spacing: 10px;
 
                     Card {
@@ -395,11 +411,12 @@ export component SecretPromptWindow inherits Window {
                 }
             }
 
-            // Masked paste input for human secret entry
+            // Masked paste input + primary actions BEFORE optional refusal reason so Tab from
+            // `secret-input` never jumps straight into refusal-reason (accidental deny on Enter).
             VerticalLayout {
                 spacing: 6px;
                 Text {
-                    text: "Collez la valeur du secret (masquée · Ctrl+V) :";
+                    text: "Collez la valeur du secret (masquée · Ctrl/Cmd+V) :";
                     color: Theme.text;
                     font-size: 12px;
                     font-weight: 600;
@@ -416,18 +433,6 @@ export component SecretPromptWindow inherits Window {
                     font-size: 11px;
                     font-weight: 600;
                     wrap: word-wrap;
-                }
-                Text {
-                    text: root.allow-enabled
-                        ? "Motif de refus (optionnel) · refus automatique dans " + root.remaining-seconds + " s"
-                        : "Vérification anti-réflexe en cours… · refus automatique dans " + root.remaining-seconds + " s";
-                    color: Theme.text-muted;
-                    font-size: 11px;
-                }
-                LineEdit {
-                    text <=> root.refusal-reason;
-                    placeholder-text: "Ex. : clé non autorisée pour cet outil";
-                    accepted => { root.decide-deny(root.refusal-reason); }
                 }
             }
 
@@ -449,6 +454,22 @@ export component SecretPromptWindow inherits Window {
                     text: "Refuser (défaut)";
                     emphasized: true;
                     clicked => { root.decide-deny(root.refusal-reason); }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: root.allow-enabled
+                        ? "Motif de refus (optionnel) · refus automatique dans " + root.remaining-seconds + " s"
+                        : "Vérification anti-réflexe en cours… · refus automatique dans " + root.remaining-seconds + " s";
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                }
+                LineEdit {
+                    text <=> root.refusal-reason;
+                    placeholder-text: "Ex. : clé non autorisée pour cet outil";
+                    accepted => { root.decide-deny(root.refusal-reason); }
                 }
             }
         }

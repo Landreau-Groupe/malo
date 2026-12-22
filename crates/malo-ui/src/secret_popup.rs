@@ -25,7 +25,7 @@ const MAX_UI_CALLER_CMD_BYTES: usize = 256;
 pub struct ActiveSecretPopup {
     window: SecretPromptWindow,
     grace_timer: Timer,
-    countdown_timer: Timer,
+    countdown_timer: Rc<Timer>,
 }
 
 impl Drop for ActiveSecretPopup {
@@ -51,8 +51,7 @@ fn make_deny_response(req: &SecretPromptRequest, reason: &str) -> SecretPromptRe
 struct BuiltSecretPopup {
     win: SecretPromptWindow,
     grace_timer: Timer,
-    countdown_timer: Timer,
-    result_cell: Rc<RefCell<SecretPromptResponse>>,
+    countdown_timer: Rc<Timer>,
 }
 
 fn build_secret_popup_window<F>(
@@ -74,10 +73,6 @@ where
     win.set_allow_save(req.allow_save);
     win.set_allow_use_once(req.allow_use_once);
 
-    let result_cell = Rc::new(RefCell::new(make_deny_response(
-        req,
-        "fenêtre fermée sans saisie (fail-closed)",
-    )));
     let completed = Rc::new(Cell::new(false));
     let allow_unlocked = Rc::new(Cell::new(false));
     let cb = Rc::new(on_complete);
@@ -85,7 +80,6 @@ where
     let grace_timer = start_anti_reflex_timer(&win, &allow_unlocked);
     let countdown_timer = start_countdown_timer(
         &win,
-        &result_cell,
         &completed,
         &cb,
         &req.id,
@@ -94,20 +88,11 @@ where
         total_dur,
         timeout_secs,
     );
-    wire_callbacks(
-        &win,
-        &result_cell,
-        &completed,
-        &cb,
-        &allow_unlocked,
-        started_at,
-        req,
-    );
+    wire_callbacks(&win, &completed, &cb, &allow_unlocked, started_at, req);
     Ok(BuiltSecretPopup {
         win,
         grace_timer,
         countdown_timer,
-        result_cell,
     })
 }
 
@@ -160,7 +145,6 @@ fn start_anti_reflex_timer(win: &SecretPromptWindow, allow_unlocked: &Rc<Cell<bo
 )]
 fn start_countdown_timer<F>(
     win: &SecretPromptWindow,
-    result_cell: &Rc<RefCell<SecretPromptResponse>>,
     completed: &Rc<Cell<bool>>,
     on_complete: &Rc<F>,
     req_id: &str,
@@ -168,13 +152,13 @@ fn start_countdown_timer<F>(
     started_at: Instant,
     total_dur: Duration,
     timeout_secs: u64,
-) -> Timer
+) -> Rc<Timer>
 where
     F: Fn(SecretPromptResponse) + 'static,
 {
-    let timer = Timer::default();
+    let timer = Rc::new(Timer::default());
+    let timer_weak = Rc::downgrade(&timer);
     let weak = win.as_weak();
-    let result = Rc::clone(result_cell);
     let done = Rc::clone(completed);
     let cb = Rc::clone(on_complete);
     let id = req_id.to_owned();
@@ -185,10 +169,16 @@ where
         Duration::from_millis(COUNTDOWN_TICK_MS),
         move || {
             if done.get() {
+                if let Some(t) = timer_weak.upgrade() {
+                    t.stop();
+                }
                 return;
             }
             let elapsed = started_at.elapsed();
             if elapsed >= total_dur {
+                if let Some(t) = timer_weak.upgrade() {
+                    t.stop();
+                }
                 let resp = SecretPromptResponse {
                     version: IPC_PROTOCOL_VERSION,
                     id: id.clone(),
@@ -199,7 +189,6 @@ where
                         "délai expiré ({timeout_secs} s) : refus automatique (fail-closed)"
                     ),
                 };
-                *result.borrow_mut() = resp.clone();
                 done.set(true);
                 if let Some(w) = weak.upgrade() {
                     w.set_secret_input("".into());
@@ -224,7 +213,6 @@ where
 
 fn wire_callbacks<F>(
     win: &SecretPromptWindow,
-    result_cell: &Rc<RefCell<SecretPromptResponse>>,
     completed: &Rc<Cell<bool>>,
     on_complete: &Rc<F>,
     allow_unlocked: &Rc<Cell<bool>>,
@@ -238,7 +226,6 @@ fn wire_callbacks<F>(
 
     // Deny
     let weak_d = win.as_weak();
-    let res_d = Rc::clone(result_cell);
     let done_d = Rc::clone(completed);
     let cb_d = Rc::clone(on_complete);
     let id_d = req.id.clone();
@@ -260,7 +247,6 @@ fn wire_callbacks<F>(
                 clean
             },
         };
-        *res_d.borrow_mut() = resp.clone();
         done_d.set(true);
         if let Some(w) = weak_d.upgrade() {
             w.set_secret_input("".into());
@@ -271,7 +257,6 @@ fn wire_callbacks<F>(
 
     // UseOnce
     let weak_o = win.as_weak();
-    let res_o = Rc::clone(result_cell);
     let done_o = Rc::clone(completed);
     let cb_o = Rc::clone(on_complete);
     let unl_o = Rc::clone(allow_unlocked);
@@ -281,7 +266,7 @@ fn wire_callbacks<F>(
         if done_o.get() || !unl_o.get() || !can_once || started_at.elapsed() < grace_dur {
             return;
         }
-        let secret = Zeroizing::new(pasted.to_string());
+        let mut secret = Zeroizing::new(pasted.to_string());
         if let Err(err) = validate_secret_value(&secret) {
             if let Some(w) = weak_o.upgrade() {
                 w.set_error_text(strip_unsafe_display_chars(&err.to_string()).into());
@@ -293,10 +278,9 @@ fn wire_callbacks<F>(
             id: id_o.clone(),
             nonce: nonce_o.clone(),
             decision: SecretPromptDecision::UseOnce,
-            secret_value: (*secret).clone(),
+            secret_value: std::mem::take(&mut *secret),
             human_reason: String::new(),
         };
-        *res_o.borrow_mut() = resp.clone();
         done_o.set(true);
         if let Some(w) = weak_o.upgrade() {
             w.set_secret_input("".into());
@@ -305,20 +289,11 @@ fn wire_callbacks<F>(
         cb_o(resp);
     });
 
-    wire_secret_save_and_close(
-        win,
-        result_cell,
-        completed,
-        on_complete,
-        allow_unlocked,
-        started_at,
-        req,
-    );
+    wire_secret_save_and_close(win, completed, on_complete, allow_unlocked, started_at, req);
 }
 
 fn wire_secret_save_and_close<F>(
     win: &SecretPromptWindow,
-    result_cell: &Rc<RefCell<SecretPromptResponse>>,
     completed: &Rc<Cell<bool>>,
     on_complete: &Rc<F>,
     allow_unlocked: &Rc<Cell<bool>>,
@@ -332,7 +307,6 @@ fn wire_secret_save_and_close<F>(
 
     // SaveAndUse
     let weak_s = win.as_weak();
-    let res_s = Rc::clone(result_cell);
     let done_s = Rc::clone(completed);
     let cb_s = Rc::clone(on_complete);
     let unl_s = Rc::clone(allow_unlocked);
@@ -342,7 +316,7 @@ fn wire_secret_save_and_close<F>(
         if done_s.get() || !unl_s.get() || !can_save || started_at.elapsed() < grace_dur {
             return;
         }
-        let secret = Zeroizing::new(pasted.to_string());
+        let mut secret = Zeroizing::new(pasted.to_string());
         if let Err(err) = validate_secret_value(&secret) {
             if let Some(w) = weak_s.upgrade() {
                 w.set_error_text(strip_unsafe_display_chars(&err.to_string()).into());
@@ -354,10 +328,9 @@ fn wire_secret_save_and_close<F>(
             id: id_s.clone(),
             nonce: nonce_s.clone(),
             decision: SecretPromptDecision::SaveAndUse,
-            secret_value: (*secret).clone(),
+            secret_value: std::mem::take(&mut *secret),
             human_reason: String::new(),
         };
-        *res_s.borrow_mut() = resp.clone();
         done_s.set(true);
         if let Some(w) = weak_s.upgrade() {
             w.set_secret_input("".into());
@@ -368,7 +341,6 @@ fn wire_secret_save_and_close<F>(
 
     // Wire OS window [X] close button so secret input is wiped immediately and Deny emitted.
     let weak_c = win.as_weak();
-    let res_c = Rc::clone(result_cell);
     let done_c = Rc::clone(completed);
     let cb_c = Rc::clone(on_complete);
     let id_c = req.id.clone();
@@ -386,7 +358,6 @@ fn wire_secret_save_and_close<F>(
                 secret_value: String::new(),
                 human_reason: "fenêtre fermée sans saisie (fail-closed)".to_owned(),
             };
-            *res_c.borrow_mut() = resp.clone();
             done_c.set(true);
             cb_c(resp);
         }
@@ -401,6 +372,7 @@ fn wire_secret_save_and_close<F>(
 pub fn show_secret_prompt_nonblocking<F>(
     req: &SecretPromptRequest,
     has_gui_session: bool,
+    dark_mode: Option<bool>,
     on_complete: F,
 ) -> Result<ActiveSecretPopup>
 where
@@ -413,6 +385,9 @@ where
     }
     validate_secret_prompt_request(req)?;
     let built = build_secret_popup_window(req, on_complete).map_err(MaloError::LevelUnavailable)?;
+    if let Some(dm) = dark_mode {
+        built.win.set_dark_mode(dm);
+    }
     built
         .win
         .show()
@@ -440,7 +415,11 @@ pub fn run_secret_prompt_request(
         );
     }
 
-    let built = match build_secret_popup_window(req, |_| {}) {
+    let result_cell: Rc<RefCell<Option<SecretPromptResponse>>> = Rc::new(RefCell::new(None));
+    let result_cb = Rc::clone(&result_cell);
+    let built = match build_secret_popup_window(req, move |resp| {
+        *result_cb.borrow_mut() = Some(resp);
+    }) {
         Ok(b) => b,
         Err(err) => return make_deny_response(req, &err),
     };
@@ -456,7 +435,10 @@ pub fn run_secret_prompt_request(
     built.grace_timer.stop();
     built.countdown_timer.stop();
     built.win.set_secret_input("".into());
-    built.result_cell.borrow().clone()
+    result_cell
+        .borrow_mut()
+        .take()
+        .unwrap_or_else(|| make_deny_response(req, "fenêtre fermée sans saisie (fail-closed)"))
 }
 
 /// Reads a single `SecretPromptRequest` frame from `stdin`, opens the masked window,

@@ -115,7 +115,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         }
         Command::Doctor => {
             let ctx = AppContext::load(cli.portable, cli.config.as_deref())?;
-            commands::doctor::run_doctor(&ctx)
+            Ok(commands::doctor::run_doctor(&ctx))
         }
     }
 }

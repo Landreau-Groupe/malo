@@ -93,6 +93,84 @@ pub fn immutable_os_exclusions(flavor: OsPathFlavor) -> Vec<PathBuf> {
     }
 }
 
+fn compile_user_exclusions(
+    exclusions: &[String],
+    config_dir: &Path,
+    dir_rules: &[CompiledDirRule],
+    flavor: OsPathFlavor,
+) -> Result<Vec<String>> {
+    let mut user_exclusions = Vec::with_capacity(exclusions.len());
+    for excl in exclusions {
+        let resolved = resolve_relative_to(config_dir, excl, flavor)?;
+        let canonical = canonicalize_best_effort(&resolved, flavor)?;
+        let canon_str = path_to_strict_utf8(&canonical, flavor)?;
+        let excl_norm = normalize_for_glob(&canon_str, flavor)?;
+        if matches!(
+            excl_norm.as_str(),
+            "/" | "."
+                | ".."
+                | "/home"
+                | "/users"
+                | "/root"
+                | "/etc"
+                | "/var"
+                | "/private/etc"
+                | "/private/var"
+                | "c:/users"
+        ) || (flavor == OsPathFlavor::Windows
+            && excl_norm.len() == 3
+            && excl_norm.ends_with(":/"))
+        {
+            return Err(MaloError::Config(format!(
+                "exclusion canonique trop large refusée : '{excl_norm}'"
+            )));
+        }
+        for dir_rule in dir_rules {
+            if is_subpath_normalized(&excl_norm, &dir_rule.root_norm)
+                || is_subpath_normalized(&dir_rule.root_norm, &excl_norm)
+            {
+                return Err(MaloError::Config(format!(
+                    "exclusion '{excl}' chevauche le dossier protégé '{}'",
+                    dir_rule.label
+                )));
+            }
+        }
+        user_exclusions.push(excl_norm);
+    }
+    Ok(user_exclusions)
+}
+
+fn compile_runtime_exclusions(
+    runtime_exclusions: &[PathBuf],
+    dir_rules: &[CompiledDirRule],
+    flavor: OsPathFlavor,
+    immutable_exclusions: &mut Vec<String>,
+) -> Result<()> {
+    for rt in runtime_exclusions {
+        let canonical = canonicalize_best_effort(rt, flavor)?;
+        let s = path_to_strict_utf8(&canonical, flavor)?;
+        let rt_norm = normalize_for_glob(&s, flavor)?;
+        if matches!(
+            rt_norm.as_str(),
+            "/" | "." | ".." | "/home" | "/users" | "/root" | "/etc" | "/var" | "c:/users"
+        ) {
+            return Err(MaloError::Config(format!(
+                "exclusion runtime trop large refusée : '{rt_norm}'"
+            )));
+        }
+        for dir_rule in dir_rules {
+            if is_subpath_normalized(&dir_rule.root_norm, &rt_norm) {
+                return Err(MaloError::Config(format!(
+                    "exclusion runtime '{rt_norm}' masquerait le dossier protégé '{}'",
+                    dir_rule.label
+                )));
+            }
+        }
+        immutable_exclusions.push(rt_norm);
+    }
+    Ok(())
+}
+
 impl GuardPolicy {
     /// Compiles a validated policy anchored to `config_dir` (never CWD).
     ///
@@ -106,6 +184,12 @@ impl GuardPolicy {
         flavor: OsPathFlavor,
     ) -> Result<Self> {
         config.validate(flavor)?;
+        let cfg_dir_s = path_to_strict_utf8(config_dir, flavor)?;
+        if !is_absolute_for_flavor(&cfg_dir_s, flavor) {
+            return Err(MaloError::Config(
+                "config_dir relatif refusé à la compilation de la politique".to_owned(),
+            ));
+        }
 
         let mut dir_rules = Vec::with_capacity(config.guard.protected_dirs.len());
         for rule in &config.guard.protected_dirs {
@@ -126,36 +210,8 @@ impl GuardPolicy {
             });
         }
 
-        let mut user_exclusions = Vec::with_capacity(config.guard.exclusions.len());
-        for excl in &config.guard.exclusions {
-            let resolved = resolve_relative_to(config_dir, excl, flavor)?;
-            let canonical = canonicalize_best_effort(&resolved, flavor)?;
-            let canon_str = path_to_strict_utf8(&canonical, flavor)?;
-            let excl_norm = normalize_for_glob(&canon_str, flavor)?;
-            // Reject overly broad canonicalized exclusions (e.g. symlink pointing to `/` or `/home`).
-            if matches!(
-                excl_norm.as_str(),
-                "/" | "." | ".." | "/home" | "/users" | "/root" | "/etc" | "/var"
-            ) || (flavor == OsPathFlavor::Windows
-                && excl_norm.len() == 3
-                && excl_norm.ends_with(":/"))
-            {
-                return Err(MaloError::Config(format!(
-                    "exclusion canonique trop large refusée : '{excl_norm}'"
-                )));
-            }
-            for dir_rule in &dir_rules {
-                if is_subpath_normalized(&excl_norm, &dir_rule.root_norm)
-                    || is_subpath_normalized(&dir_rule.root_norm, &excl_norm)
-                {
-                    return Err(MaloError::Config(format!(
-                        "exclusion '{excl}' chevauche le dossier protégé '{}'",
-                        dir_rule.label
-                    )));
-                }
-            }
-            user_exclusions.push(excl_norm);
-        }
+        let user_exclusions =
+            compile_user_exclusions(&config.guard.exclusions, config_dir, &dir_rules, flavor)?;
 
         let mut glob_builder = GlobSetBuilder::new();
         let mut file_rules = Vec::with_capacity(config.guard.protected_files.len());
@@ -194,11 +250,12 @@ impl GuardPolicy {
             let s = path_to_strict_utf8(&os_excl, flavor)?;
             immutable_exclusions.push(normalize_for_glob(&s, flavor)?);
         }
-        for rt in runtime_exclusions {
-            let canonical = canonicalize_best_effort(rt, flavor)?;
-            let s = path_to_strict_utf8(&canonical, flavor)?;
-            immutable_exclusions.push(normalize_for_glob(&s, flavor)?);
-        }
+        compile_runtime_exclusions(
+            runtime_exclusions,
+            &dir_rules,
+            flavor,
+            &mut immutable_exclusions,
+        )?;
 
         Ok(Self {
             flavor,
@@ -274,8 +331,14 @@ impl GuardPolicy {
             }
         };
 
-        // 1. Immutable OS/daemon anti-deadlock exclusions ALWAYS apply first.
+        // 1. Immutable OS/daemon anti-deadlock exclusions ALWAYS apply first (exempting `/dev/shm`
+        //    on Linux so world-writable shared memory is never blindly excluded).
+        let is_dev_shm =
+            self.flavor == OsPathFlavor::Linux && is_subpath_normalized(&normalized, "/dev/shm");
         for excl in &self.immutable_exclusions {
+            if excl == "/dev" && is_dev_shm {
+                continue;
+            }
             if is_subpath_normalized(&normalized, excl) {
                 return PolicyDecision::Excluded {
                     reason: "exclusion système immuable anti-deadlock".to_owned(),

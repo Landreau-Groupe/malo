@@ -262,6 +262,36 @@ pub fn lexical_normalize_str(raw: &str, flavor: OsPathFlavor) -> String {
     }
 }
 
+fn reset_resolved_for_symlink_target(
+    resolved: &mut PathBuf,
+    target_str: &str,
+    flavor: OsPathFlavor,
+) {
+    if is_absolute_for_flavor(target_str, flavor) {
+        resolved.clear();
+        if flavor == OsPathFlavor::Windows {
+            let t_clean = target_str
+                .strip_prefix(r"\\?\")
+                .or_else(|| target_str.strip_prefix("//?/"))
+                .unwrap_or(target_str);
+            if let Some(drive) = t_clean.get(..3) {
+                resolved.push(drive);
+            }
+        } else {
+            resolved.push("/");
+        }
+    } else if flavor == OsPathFlavor::Windows
+        && (target_str.starts_with('\\') || target_str.starts_with('/'))
+        && let Some(cur_str) = resolved
+            .to_str()
+            .and_then(|s| s.get(..3))
+            .map(str::to_owned)
+    {
+        resolved.clear();
+        resolved.push(cur_str);
+    }
+}
+
 /// Resolves `path` component-by-component from the root, following **every** existing and dangling
 /// symlink BEFORE collapsing `..`, preventing `<symlink>/../secret` and dangling-symlink bypasses.
 ///
@@ -270,7 +300,10 @@ pub fn lexical_normalize_str(raw: &str, flavor: OsPathFlavor) -> String {
 pub fn canonicalize_best_effort(path: &Path, flavor: OsPathFlavor) -> Result<PathBuf> {
     let raw = path_to_strict_utf8(path, flavor)?;
     let cleaned = if flavor == OsPathFlavor::Windows {
-        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+        raw.strip_prefix(r"\\?\")
+            .or_else(|| raw.strip_prefix("//?/"))
+            .unwrap_or(&raw)
+            .to_owned()
     } else {
         raw
     };
@@ -332,17 +365,7 @@ pub fn canonicalize_best_effort(path: &Path, flavor: OsPathFlavor) -> Result<Pat
                 reason: format!("lecture de lien symbolique impossible : {err}"),
             })?;
             let target_str = path_to_strict_utf8(&target, flavor)?;
-            if is_absolute_for_flavor(&target_str, flavor) {
-                resolved.clear();
-                if flavor == OsPathFlavor::Windows {
-                    let t_clean = target_str.strip_prefix(r"\\?\").unwrap_or(&target_str);
-                    if let Some(drive) = t_clean.get(..3) {
-                        resolved.push(drive);
-                    }
-                } else {
-                    resolved.push("/");
-                }
-            }
+            reset_resolved_for_symlink_target(&mut resolved, &target_str, flavor);
             let target_parts = split_pending_components(&target_str, flavor);
             for tp in target_parts.into_iter().rev() {
                 pending.push(tp);
@@ -357,9 +380,20 @@ pub fn canonicalize_best_effort(path: &Path, flavor: OsPathFlavor) -> Result<Pat
         resolved.push(".");
     }
 
+    // On native Windows, resolve 8.3 short names (e.g. `VAULT~1`) on the existing resolved path.
+    #[cfg(windows)]
+    if flavor == OsPathFlavor::Windows
+        && let Ok(real) = std::fs::canonicalize(&resolved)
+    {
+        resolved = real;
+    }
+
     let resolved_str = path_to_strict_utf8(&resolved, flavor)?;
     let stripped = if flavor == OsPathFlavor::Windows {
-        resolved_str.strip_prefix(r"\\?\").unwrap_or(&resolved_str)
+        resolved_str
+            .strip_prefix(r"\\?\")
+            .or_else(|| resolved_str.strip_prefix("//?/"))
+            .unwrap_or(&resolved_str)
     } else {
         &resolved_str
     };
@@ -479,7 +513,13 @@ pub fn validate_xdg_abs_path(raw: &str, flavor: OsPathFlavor) -> Result<PathBuf>
     } else {
         (PathBuf::from(raw), normalize_for_glob(raw, flavor)?)
     };
-    for forbidden in ["/tmp", "/var/tmp", "/dev/shm"] {
+    for forbidden in [
+        "/tmp",
+        "/var/tmp",
+        "/dev/shm",
+        "/private/tmp",
+        "/private/var/tmp",
+    ] {
         if normalized == forbidden
             || normalized
                 .strip_prefix(forbidden)

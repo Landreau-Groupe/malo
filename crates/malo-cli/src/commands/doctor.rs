@@ -1,4 +1,3 @@
-use malo_core::error::Result;
 use malo_core::sanitize::strip_unsafe_display_chars;
 use malo_os::KillswitchStatus;
 use malo_os::fs_safe::verify_audit_files;
@@ -9,17 +8,11 @@ use crate::context::{AppContext, EXIT_ALERT, EXIT_OK};
     clippy::print_stdout,
     reason = "sortie CLI déterministe de `malo doctor`"
 )]
-pub fn run_doctor(ctx: &AppContext) -> Result<i32> {
+pub fn run_doctor(ctx: &AppContext) -> i32 {
     let mut warnings = 0_usize;
     let platform = malo_os::current_platform_info();
     let fanotify = malo_os::probe_fanotify_support();
-    let ks = malo_os::check_killswitch_level3();
     let daemon_up = malo_ipc::ping_daemon(&ctx.paths.socket_file);
-    let audit = verify_audit_files(
-        &ctx.paths.audit_file,
-        &ctx.paths.audit_state_file,
-        &ctx.paths.audit_anchor_file,
-    )?;
 
     println!("malo doctor — diagnostic déterministe");
     println!(
@@ -74,7 +67,21 @@ pub fn run_doctor(ctx: &AppContext) -> Result<i32> {
         }
     );
 
-    match ks {
+    warnings = warnings.saturating_add(check_killswitch_and_audit(ctx));
+    warnings = warnings.saturating_add(check_config_and_cwd_permissions(ctx));
+    warnings = warnings.saturating_add(check_vault_health(ctx));
+
+    println!("Diagnostic terminé : {warnings} alerte(s).");
+    if warnings == 0 { EXIT_OK } else { EXIT_ALERT }
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "sortie CLI déterministe de `malo doctor`"
+)]
+fn check_killswitch_and_audit(ctx: &AppContext) -> usize {
+    let mut warnings = 0_usize;
+    match malo_os::check_killswitch_level3() {
         KillswitchStatus::Inactive => println!("  [OK] Kill-switch Niveau 3 : inactif"),
         KillswitchStatus::Active { path } => {
             warnings = warnings.saturating_add(1);
@@ -93,25 +100,34 @@ pub fn run_doctor(ctx: &AppContext) -> Result<i32> {
         }
     }
 
-    if audit.ok {
-        println!(
-            "  [OK] Journal d'audit (segment actif) : chaîne vérifiée ({} entrée(s))",
-            audit.entries_checked
-        );
-    } else {
-        warnings = warnings.saturating_add(1);
-        println!(
-            "  [ALERTE] Journal d'audit ALTÉRÉ (ligne {:?}) : {}",
-            audit.error_line,
-            strip_unsafe_display_chars(audit.reason.as_deref().unwrap_or("inconnue"))
-        );
+    match verify_audit_files(
+        &ctx.paths.audit_file,
+        &ctx.paths.audit_state_file,
+        &ctx.paths.audit_anchor_file,
+    ) {
+        Ok(audit) if audit.ok => {
+            println!(
+                "  [OK] Journal d'audit (segment actif) : chaîne vérifiée ({} entrée(s))",
+                audit.entries_checked
+            );
+        }
+        Ok(audit) => {
+            warnings = warnings.saturating_add(1);
+            println!(
+                "  [ALERTE] Journal d'audit ALTÉRÉ (ligne {:?}) : {}",
+                audit.error_line,
+                strip_unsafe_display_chars(audit.reason.as_deref().unwrap_or("inconnue"))
+            );
+        }
+        Err(err) => {
+            warnings = warnings.saturating_add(1);
+            println!(
+                "  [ALERTE] Journal d'audit illisible ou invalide : {}",
+                strip_unsafe_display_chars(&err.to_string())
+            );
+        }
     }
-
-    warnings = warnings.saturating_add(check_config_and_cwd_permissions(ctx));
-    warnings = warnings.saturating_add(check_vault_health(ctx));
-
-    println!("Diagnostic terminé : {warnings} alerte(s).");
-    Ok(if warnings == 0 { EXIT_OK } else { EXIT_ALERT })
+    warnings
 }
 
 #[cfg(unix)]
@@ -160,7 +176,7 @@ fn check_config_and_cwd_permissions(ctx: &AppContext) -> usize {
                         "  [ALERTE] Fichier sensible '{}' est un lien symbolique",
                         strip_unsafe_display_chars(suspect)
                     );
-                } else {
+                } else if meta.file_type().is_file() {
                     let mode = meta.mode() & 0o777;
                     if mode & 0o077 != 0 {
                         warnings = warnings.saturating_add(1);

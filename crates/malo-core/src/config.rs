@@ -120,7 +120,7 @@ pub struct GuardConfig {
     pub exclusions: Vec<String>,
     #[serde(default)]
     pub protected_dirs: Vec<DirRule>,
-    #[serde(default)]
+    #[serde(default = "default_file_rules")]
     pub protected_files: Vec<FileRule>,
 }
 
@@ -161,6 +161,14 @@ pub struct FileRule {
     pub label: String,
 }
 
+fn default_prod_readonly_allowlist() -> Vec<String> {
+    vec![
+        "uptime".to_owned(),
+        "df -h".to_owned(),
+        "uname -a".to_owned(),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SshConfig {
@@ -170,7 +178,7 @@ pub struct SshConfig {
     pub max_total_chars: usize,
     #[serde(default)]
     pub allow_prod_readonly: bool,
-    #[serde(default)]
+    #[serde(default = "default_prod_readonly_allowlist")]
     pub prod_readonly_allowlist: Vec<String>,
     #[serde(default)]
     pub hosts: Vec<SshHost>,
@@ -182,11 +190,7 @@ impl Default for SshConfig {
             max_commands: HARD_MAX_SSH_COMMANDS,
             max_total_chars: HARD_MAX_SSH_TOTAL_CHARS,
             allow_prod_readonly: false,
-            prod_readonly_allowlist: vec![
-                "uptime".to_owned(),
-                "df -h".to_owned(),
-                "uname -a".to_owned(),
-            ],
+            prod_readonly_allowlist: default_prod_readonly_allowlist(),
             hosts: Vec::new(),
         }
     }

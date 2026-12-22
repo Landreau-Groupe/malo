@@ -48,7 +48,7 @@ pub enum Command {
     Doctor,
     /// Ouvre l'interface graphique native Slint (initialisation paresseuse).
     Gui,
-    /// Ouvre la fenêtre d'approbation compacte fail-closed (ou mode `--stdio-approval`).
+    /// Ouvre un pop-up compact fail-closed (modes `--stdio-approval`, `--stdio-secret-prompt` ou `--demo-secret`).
     Popup(PopupArgs),
 }
 
