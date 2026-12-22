@@ -203,9 +203,10 @@ impl AppContext {
         self.config.validate(self.flavor)?;
         let toml_text = self.config.to_toml_string()?;
         let prev_toml = match std::fs::symlink_metadata(&self.paths.config_file) {
-            Ok(meta) if meta.file_type().is_file() => {
-                Some(read_regular_bounded(&self.paths.config_file, MAX_CONFIG_FILE_BYTES)?)
-            }
+            Ok(meta) if meta.file_type().is_file() => Some(read_regular_bounded(
+                &self.paths.config_file,
+                MAX_CONFIG_FILE_BYTES,
+            )?),
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(MaloError::SymlinkRejected(self.paths.config_file.clone()));
             }

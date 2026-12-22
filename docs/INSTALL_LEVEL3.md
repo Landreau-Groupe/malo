@@ -13,9 +13,9 @@ Utilisez `malo level script --os linux|macos|windows` pour générer les manifes
 - Vérifiable sans privilège via : `malo doctor`.
 
 ### Étapes manuelles
-1. Placer le binaire `malo` en `root:root` (`0755`) dans `/usr/local/bin/malo` et la configuration en lecture seule `root` dans `/etc/malo/malo.toml` (sans `.malo-portable` adjacent — le mode portable et les variables `HOME`/`XDG_*` sont ignorés/refusés au Niveau 3).
+1. Placer le binaire `malo` en `root:root` (`0755`) dans `/usr/local/bin/malo` et la configuration en lecture seule `root` dans `/etc/malo/malo.toml` (sans `.malo-portable` adjacent — le mode portable et les variables `HOME`/`XDG_*` sont ignorés/refusés au Niveau 3). La configuration doit déclarer `security_level = 3` **et** au moins une entrée `[[guard.protected_dirs]]` valide, sinon le démon refuse de démarrer (`mounted_count == 0`, fail-closed).
 2. Générer l'unité systemd confinée : `malo level script --os linux > malo-guard.service` et la relire intégralement (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX`, `IPAddressDeny=any`, `StateDirectory=malo`, `ConfigurationDirectory=malo`, `RuntimeDirectory=malo`, `CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID`).
-3. Copier vers `/etc/systemd/system/malo-guard.service`, recharger et activer le service manuellement en tant qu'administrateur.
+3. Copier vers `/etc/systemd/system/malo-guard.service`, puis exécuter manuellement en tant qu'administrateur : `systemctl daemon-reload && systemctl enable --now malo-guard.service`.
 
 ### Kill-switch d'urgence (borné à `fanotify`)
 - Chemin immuable : `/run/malo/disable` (non configurable via `malo.toml`).
@@ -27,16 +27,20 @@ Utilisez `malo level script --os linux|macos|windows` pour générer les manifes
 - **Crash brutal** (`SIGKILL`, OOM, `panic = "abort"`) : le noyau Linux libère les événements en attente en **fail-open**.
 - **Contournements kernel connus** : accès via `/proc/<pid>/root`, `/proc/<pid>/fd/<n>`, `/proc/<pid>/environ`, `io_uring`, bind mounts, ou hard links préexistants hors chemin marqué.
 - **`FAN_Q_OVERFLOW`** : survient généralement avec `fd == FAN_NOFD (-1)` (aucune réponse `FAN_DENY` possible) et journalise une alerte critique.
-- **Pseudo-filesystems exclus via `fstatfs`** : `mark_path` vérifie `O_PATH | O_NOFOLLOW` + `fstatfs` (`PROC_SUPER_MAGIC`, `SYSFS_MAGIC`, `TMPFS_MAGIC` — qui couvre aussi `devtmpfs` sous `/dev` et rejette donc les montages `tmpfs` — et `CGROUP*`), refuse les dossiers système immuables et passe `FAN_MARK_DONT_FOLLOW`.
+- **Pseudo-filesystems exclus via `fstatfs`** : `mark_mount` vérifie `O_PATH | O_NOFOLLOW` + `fstatfs` (`PROC_SUPER_MAGIC`, `SYSFS_MAGIC`, `TMPFS_MAGIC` — qui couvre aussi `devtmpfs` sous `/dev` et rejette donc les montages `tmpfs` — et `CGROUP*`), refuse les racines exactes/dossiers système immuables (dont `/etc/malo`, `/var/lib/malo`, `/run/malo`, `/etc/fonts`, `/var/cache/fontconfig`) et pose `FAN_MARK_ADD | FAN_MARK_MOUNT | FAN_MARK_DONT_FOLLOW` dédupliqué par `st_dev`.
+- **Montage racine mono-partition (`/`)** : si `/home` partage `/` avec `/etc`, `FAN_MARK_MOUNT` intercepte chaque `open()` sur `/` (y compris `/etc/ssl/certs/*.pem`, qui correspond au glob par défaut `**/*.pem` ; recommander une partition dédiée aux répertoires protégés ou des exclusions explicites adaptées avant déploiement large).
+- **Permissions de `/etc/malo/malo.toml`** : `0644 root:root` permet uniquement la lecture de la configuration en non-root (ex. `malo level show`, `malo guard test-rule`). Les commandes vérifiant le journal d'audit (`malo status`, `malo doctor`, `malo audit`) requièrent `root` tant que `/var/lib/malo` reste en `StateDirectoryMode=0700` (fail-closed souhaité). En `0600 root:root`, toute commande CLI non-root échoue proprement en fail-closed.
+- **Processus `root` (`uid == 0` / `gid == 0`)** : refusés en fail-closed sans pop-up sur les chemins protégés (prévoir les conséquences sur sauvegardes, `apt`, `sshd` avant de marquer un montage contenant des données système).
 - **Accès `/home` sous systemd** : `ProtectHome=read-only` permet au démon de surveiller les dossiers sensibles utilisateur sans pouvoir y écrire directement.
 
 ---
 
-## 2. macOS (`LaunchDaemon` + Keychain / Touch ID)
+## 2. macOS (`LaunchDaemon` — cible Keychain / Touch ID)
 
 1. Générer le **`LaunchDaemon`** via `malo level script --os macos > local.malo.guard.plist` et relire son contenu (destiné à `/Library/LaunchDaemons/local.malo.guard.plist`, cohérent avec les droits `root:wheel`).
 2. Placer la configuration en lecture seule `root:wheel` dans `/Library/Application Support/Malo/`.
 3. Kill-switch d'urgence canonique : `/private/var/run/malo/disable` (validé par `validate_unix_killswitch` avec contrôle complet des parents, `O_NOFOLLOW`, `fstat`, `root`, `nlink == 1`, `mode & 0o022 == 0`).
+4. **Statut macOS** : le démon d'interception Niveau 3 (`fanotify` étant spécifique à Linux/WSL2) ainsi que les intégrations natives Keychain / Touch ID et `proc_pidinfo` ne sont **pas encore implémentés** (`malo guard daemon` retourne explicitement `LevelUnavailable`). Le `LaunchDaemon` généré est fourni comme modèle pour déploiement futur uniquement.
 
 ---
 
@@ -44,13 +48,13 @@ Utilisez `malo level script --os linux|macos|windows` pour générer les manifes
 
 1. Générer le script PowerShell lisible (zéro `-EncodedCommand`, sauvegarde ACL préalable `icacls /save`, contrôle `$LASTEXITCODE`) via `malo level script --os windows > install-malo-level3.ps1`.
 2. Relire chaque ligne (`icacls` restreint `C:\ProgramData\Malo` à `SYSTEM` et `Administrateurs`, tâche planifiée `MaloGuardLevel3`).
-3. Le canal IPC local impose `\\.\pipe\malo-<SID>`, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE` et DACL explicite (zéro port TCP).
+3. Le canal IPC local spécifie/cible `\\.\pipe\malo-<SID>`, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE` et DACL explicite (zéro port TCP).
 4. **Statut Windows** : les vérifications Win32 natives (`OpenProcessToken`/`TokenElevation`, `LockFileEx`, DACL `C:\ProgramData\Malo\disable` et `GetNamedPipeClientProcessId`) sont documentées et échouent en fail-closed tant que la compilation/intégration native Windows n'a pas été exécutée sur `windows-latest`.
 
 ---
 
 ## Retour arrière (Désactivation propre)
 
-- Linux : désactiver et arrêter `malo-guard.service`, repasser `security_level = 1` dans `malo.toml`.
-- macOS : décharger `/Library/LaunchDaemons/local.malo.guard.plist`.
-- Windows : désactiver la tâche `MaloGuardLevel3` et restaurer les ACL depuis `acl-backup.txt` si nécessaire.
+- Linux : exécuter en `root` `systemctl disable --now malo-guard.service`, puis éditer `/etc/malo/malo.toml` pour repasser `security_level = 1` (`malo level set` refuse volontairement toute rétrogradation depuis le Niveau 3).
+- macOS : décharger via `launchctl bootout system /Library/LaunchDaemons/local.malo.guard.plist`.
+- Windows : désactiver via `Disable-ScheduledTask -TaskName 'MaloGuardLevel3'` et restaurer les ACL depuis `acl-backup.txt` via `icacls /restore` si nécessaire.

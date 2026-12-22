@@ -140,14 +140,20 @@ fn read_exact_deadline(
     while !buf.is_empty() {
         let now = std::time::Instant::now();
         if now >= deadline {
-            return Err(MaloError::Ipc("deadline de lecture IPC dépassée".to_owned()));
+            return Err(MaloError::Ipc(
+                "deadline de lecture IPC dépassée".to_owned(),
+            ));
         }
         let remaining = deadline.saturating_duration_since(now);
         stream
             .set_read_timeout(Some(remaining))
             .map_err(|err| MaloError::io("set_read_timeout IPC", err))?;
         match stream.read(buf) {
-            Ok(0) => return Err(MaloError::Ipc("connexion IPC fermée prématurément".to_owned())),
+            Ok(0) => {
+                return Err(MaloError::Ipc(
+                    "connexion IPC fermée prématurément".to_owned(),
+                ));
+            }
             Ok(n) => {
                 buf = buf.get_mut(n..).unwrap_or(&mut []);
             }
@@ -250,8 +256,9 @@ impl LocalIpcServer {
             let reject = IpcMessage::Ack {
                 version: IPC_PROTOCOL_VERSION,
                 ok: false,
-                message: "les messages d'approbation sont interdits sur un socket système de fichiers"
-                    .to_owned(),
+                message:
+                    "les messages d'approbation sont interdits sur un socket système de fichiers"
+                        .to_owned(),
             };
             let _ = write_frame(&mut stream, &reject);
             return Err(MaloError::Policy(

@@ -112,7 +112,9 @@ fn split_command_groups(raw_args: &[String]) -> Result<Vec<String>> {
     for tok in raw_args {
         if tok == "--" {
             if current.is_empty() {
-                return Err(MaloError::SshRejected("segment de commande vide".to_owned()));
+                return Err(MaloError::SshRejected(
+                    "segment de commande vide".to_owned(),
+                ));
             }
             groups.push(current.join(" "));
             current.clear();
@@ -361,11 +363,10 @@ fn request_human_approval(
 
         let exe = std::env::current_exe()
             .map_err(|err| MaloError::io("localisation binaire malo", err))?;
-        let display_vars: Vec<(String, String)> =
-            ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
-                .into_iter()
-                .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
-                .collect();
+        let display_vars: Vec<(String, String)> = ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
+            .into_iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
+            .collect();
         let display_refs: Vec<(&str, &str)> = display_vars
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -379,7 +380,10 @@ fn request_human_approval(
             req.timeout_seconds,
             |_, _| {},
         )?;
-        Ok(malo_ipc::validate_anonymous_approval_reply(&req, &reply_bytes))
+        Ok(malo_ipc::validate_anonymous_approval_reply(
+            &req,
+            &reply_bytes,
+        ))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -396,7 +400,9 @@ fn execute_approved_ssh(remote_batch: &str, exec_argv: &[String]) -> Result<i32>
     let ssh_bin = {
         let sys_root = std::env::var_os("SystemRoot")
             .map(std::path::PathBuf::from)
-            .ok_or_else(|| MaloError::Config("variable SystemRoot absente sous Windows".to_owned()))?;
+            .ok_or_else(|| {
+                MaloError::Config("variable SystemRoot absente sous Windows".to_owned())
+            })?;
         sys_root.join("System32").join("OpenSSH").join("ssh.exe")
     };
     #[cfg(not(any(unix, windows)))]

@@ -62,7 +62,8 @@ pub fn format_ttl_label(ttl_seconds: u64) -> String {
 }
 
 fn contains_hidden_display_chars(s: &str) -> bool {
-    s.chars().any(|c| c == '\u{001B}' || is_dangerous_unicode(c))
+    s.chars()
+        .any(|c| c == '\u{001B}' || is_dangerous_unicode(c))
 }
 
 /// Strictly validates every protocol and anti-spoofing invariant before rendering the pop-up.
@@ -92,7 +93,9 @@ fn validate_popup_request(req: &ApprovalRequest) -> std::result::Result<(), &'st
         return Err("cible ou action hors bornes (fail-closed)");
     }
     if contains_hidden_display_chars(&req.target) || contains_hidden_display_chars(&req.action) {
-        return Err("caractère ANSI/contrôle/invisible interdit dans la cible ou l'action (fail-closed)");
+        return Err(
+            "caractère ANSI/contrôle/invisible interdit dans la cible ou l'action (fail-closed)",
+        );
     }
     if req.commands.len() > HARD_MAX_SSH_COMMANDS {
         return Err("nombre de commandes excessif (fail-closed)");
@@ -227,7 +230,10 @@ pub fn run_popup_request(req: &ApprovalRequest, has_gui_session: bool) -> Approv
     if let Err(err) = built.win.run() {
         built.grace_timer.stop();
         built.countdown_timer.stop();
-        return make_deny_response(req, &format!("erreur boucle graphique : {err} (fail-closed)"));
+        return make_deny_response(
+            req,
+            &format!("erreur boucle graphique : {err} (fail-closed)"),
+        );
     }
     built.grace_timer.stop();
     built.countdown_timer.stop();
@@ -248,7 +254,10 @@ fn populate_popup_window(win: &ApprovalPopupWindow, req: &ApprovalRequest) {
 
     let cmd_clean = strip_unsafe_display_chars(&req.caller_cmd_untrusted);
     let cmd_display = if cmd_clean.len() > MAX_UI_CALLER_CMD_BYTES {
-        format!("{}… [tronqué]", truncate_utf8(&cmd_clean, MAX_UI_CALLER_CMD_BYTES))
+        format!(
+            "{}… [tronqué]",
+            truncate_utf8(&cmd_clean, MAX_UI_CALLER_CMD_BYTES)
+        )
     } else {
         cmd_clean
     };
@@ -373,7 +382,10 @@ fn wire_popup_callbacks<F>(
         if done_deny.get() {
             return;
         }
-        let cleaned = truncate_utf8(&strip_unsafe_display_chars(reason.as_str()), MAX_UI_REASON_BYTES);
+        let cleaned = truncate_utf8(
+            &strip_unsafe_display_chars(reason.as_str()),
+            MAX_UI_REASON_BYTES,
+        );
         let resp = ApprovalResponse {
             version: IPC_PROTOCOL_VERSION,
             id: id_deny.clone(),
@@ -460,7 +472,9 @@ pub fn run_popup_stdio(has_gui_session: bool) -> Result<()> {
         .read_to_end(&mut raw)
         .map_err(|err| MaloError::io("lecture stdin pop-up", err))?;
     if u64::try_from(raw.len()).unwrap_or(u64::MAX) > max_frame {
-        return Err(MaloError::Ipc("trame stdin pop-up trop volumineuse".to_owned()));
+        return Err(MaloError::Ipc(
+            "trame stdin pop-up trop volumineuse".to_owned(),
+        ));
     }
     let mut cursor = std::io::Cursor::new(&raw);
     let msg = read_frame(&mut cursor)?;
@@ -503,8 +517,8 @@ pub fn demo_popup_request() -> Result<ApprovalRequest> {
         caller_pid: std::process::id(),
         caller_ppid: 0,
         caller_cmd_untrusted: "malo gui (simulation locale)".to_owned(),
-        reason_unverified: "Aperçu visuel du pop-up d'approbation — aucune commande réelle exécutée."
-            .to_owned(),
+        reason_unverified:
+            "Aperçu visuel du pop-up d'approbation — aucune commande réelle exécutée.".to_owned(),
         timeout_seconds: 30,
         allow_ttl_seconds: 300,
         commands: vec!["uptime".to_owned(), "df -h | head -n 5".to_owned()],

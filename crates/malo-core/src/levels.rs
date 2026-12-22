@@ -92,8 +92,9 @@ pub fn preview_transition(from: SecurityLevel, to: SecurityLevel) -> LevelPrevie
     match to {
         SecurityLevel::Portable => {
             automatic_changes.push("Met à jour security_level = 1 dans malo.toml.".to_owned());
-            automatic_changes
-                .push("Aucune écriture hors du dossier portable ou standard OS utilisateur.".to_owned());
+            automatic_changes.push(
+                "Aucune écriture hors du dossier portable ou standard OS utilisateur.".to_owned(),
+            );
             if from != SecurityLevel::Portable {
                 warnings.push(
                     "La protection temps réel et le démon IPC local ne seront plus actifs."
@@ -169,7 +170,10 @@ mod tests {
     fn rejects_invalid_level_numbers() {
         assert!(SecurityLevel::from_u8(0).is_err());
         assert!(SecurityLevel::from_u8(4).is_err());
-        assert_eq!(SecurityLevel::from_u8(1).ok(), Some(SecurityLevel::Portable));
+        assert_eq!(
+            SecurityLevel::from_u8(1).ok(),
+            Some(SecurityLevel::Portable)
+        );
         assert_eq!(
             SecurityLevel::from_u8(3).ok(),
             Some(SecurityLevel::SystemShield)

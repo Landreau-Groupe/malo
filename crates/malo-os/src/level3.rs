@@ -12,7 +12,10 @@ fn validate_bin_path(raw: &str, windows_style: bool) -> Result<()> {
         });
     }
     if windows_style {
-        if raw.contains(['"', '%', '!', '&', '|', '$', '`', ';', '\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}']) {
+        if raw.contains([
+            '"', '%', '!', '&', '|', '$', '`', ';', '\'', '\u{2018}', '\u{2019}', '\u{201A}',
+            '\u{201B}',
+        ]) {
             return Err(MaloError::InvalidPath {
                 path: "<chemin Windows invalide>".to_owned(),
                 reason: "caractère shell/quote interdit dans le script PowerShell".to_owned(),

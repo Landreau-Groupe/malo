@@ -6,9 +6,7 @@ use malo_core::levels::{SecurityLevel, preview_transition};
 use malo_core::sanitize::strip_unsafe_display_chars;
 use malo_os::fs_safe::{read_regular_bounded, verify_audit_files, write_atomic_nofollow};
 
-use crate::cli::{
-    AuditArgs, AuditSubcommand, ExportFormat, LevelArgs, LevelSubcommand, ScriptOs,
-};
+use crate::cli::{AuditArgs, AuditSubcommand, ExportFormat, LevelArgs, LevelSubcommand, ScriptOs};
 use crate::context::{AppContext, EXIT_ALERT, EXIT_OK, safe_disp};
 
 #[allow(
@@ -229,7 +227,10 @@ fn read_all_audit_entries(ctx: &AppContext) -> Result<(Vec<AuditEntry>, usize)> 
     Ok((all, archives.len()))
 }
 
-#[allow(clippy::print_stdout, reason = "sortie CLI déterministe de `malo status`")]
+#[allow(
+    clippy::print_stdout,
+    reason = "sortie CLI déterministe de `malo status`"
+)]
 pub fn run_status(ctx: &AppContext) -> Result<i32> {
     let platform = malo_os::current_platform_info();
     let audit = verify_audit_files(
@@ -360,11 +361,7 @@ fn run_level_set(ctx: &mut AppContext, level: u8) -> Result<i32> {
         return Ok(EXIT_ALERT);
     }
     if prev == target {
-        println!(
-            "Déjà au Niveau {} ({}).",
-            target.as_u8(),
-            target.label_fr()
-        );
+        println!("Déjà au Niveau {} ({}).", target.as_u8(), target.label_fr());
         return Ok(EXIT_OK);
     }
     ctx.config.security_level = target;
@@ -372,11 +369,7 @@ fn run_level_set(ctx: &mut AppContext, level: u8) -> Result<i32> {
     let enforce = prev != SecurityLevel::Portable || target != SecurityLevel::Portable;
     match ctx.save_config(AuditCategory::Level, "level_change", &detail, enforce) {
         Ok(warn) => {
-            println!(
-                "Niveau {} ({}) activé.",
-                target.as_u8(),
-                target.label_fr()
-            );
+            println!("Niveau {} ({}) activé.", target.as_u8(), target.label_fr());
             if prev == SecurityLevel::Hardened
                 && target == SecurityLevel::Portable
                 && malo_ipc::ping_daemon(&ctx.paths.socket_file)

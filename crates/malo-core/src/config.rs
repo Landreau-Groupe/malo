@@ -262,10 +262,7 @@ fn is_overly_broad_exclusion(excl: &str, flavor: OsPathFlavor) -> bool {
     if flavor == OsPathFlavor::Windows
         && norm.len() == 3
         && norm.ends_with(":/")
-        && norm
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphabetic)
+        && norm.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
     {
         return true;
     }
@@ -290,8 +287,15 @@ impl MaloConfig {
     /// # Errors
     /// Returns an error if the file is a symlink, oversized, unreadable, or fails schema validation.
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|err| MaloError::io(format!("stat de {}", strip_unsafe_display_chars(&path.display().to_string())), err))?;
+        let meta = std::fs::symlink_metadata(path).map_err(|err| {
+            MaloError::io(
+                format!(
+                    "stat de {}",
+                    strip_unsafe_display_chars(&path.display().to_string())
+                ),
+                err,
+            )
+        })?;
         if meta.file_type().is_symlink() {
             return Err(MaloError::SymlinkRejected(path.to_path_buf()));
         }
@@ -535,11 +539,7 @@ pub fn validate_ssh_target(target: &str) -> Result<()> {
         let Some((ipv6, rest)) = after_open.split_once(']') else {
             return Err(MaloError::Config("adresse IPv6 SSH mal fermée".to_owned()));
         };
-        if ipv6.is_empty()
-            || !ipv6
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':')
-        {
+        if ipv6.is_empty() || !ipv6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
             return Err(MaloError::Config("adresse IPv6 SSH invalide".to_owned()));
         }
         if rest.is_empty() {
@@ -547,7 +547,9 @@ pub fn validate_ssh_target(target: &str) -> Result<()> {
         } else if let Some(port) = rest.strip_prefix(':') {
             (ipv6, Some(port))
         } else {
-            return Err(MaloError::Config("suffixe invalide après ']' IPv6".to_owned()));
+            return Err(MaloError::Config(
+                "suffixe invalide après ']' IPv6".to_owned(),
+            ));
         }
     } else if let Some((h, port)) = host_port.split_once(':') {
         if port.contains(':') {
@@ -619,7 +621,10 @@ killswitch_path = "/etc/hosts"
         assert!(win_cfg.validate(OsPathFlavor::Windows).is_err());
 
         let mut ssh_cfg = MaloConfig::default();
-        ssh_cfg.ssh.prod_readonly_allowlist.push("printenv".to_owned());
+        ssh_cfg
+            .ssh
+            .prod_readonly_allowlist
+            .push("printenv".to_owned());
         assert!(ssh_cfg.validate(OsPathFlavor::Linux).is_err());
     }
 

@@ -568,10 +568,30 @@ mod tests {
         let t0 = Instant::now();
         let mut cache = TtlCache::new();
         cache.record_allow_at("pid:10", "/srv/app/data.json", AccessKind::Read, 60, t0);
-        assert!(cache.is_allowed_at("pid:10", "/srv/app/data.json", AccessKind::Read, t0 + Duration::from_secs(30)));
-        assert!(!cache.is_allowed_at("pid:11", "/srv/app/data.json", AccessKind::Read, t0 + Duration::from_secs(30)));
-        assert!(!cache.is_allowed_at("pid:10", "/srv/app/data.json", AccessKind::Write, t0 + Duration::from_secs(30)));
-        assert!(!cache.is_allowed_at("pid:10", "/srv/app/data.json", AccessKind::Read, t0 + Duration::from_secs(61)));
+        assert!(cache.is_allowed_at(
+            "pid:10",
+            "/srv/app/data.json",
+            AccessKind::Read,
+            t0 + Duration::from_secs(30)
+        ));
+        assert!(!cache.is_allowed_at(
+            "pid:11",
+            "/srv/app/data.json",
+            AccessKind::Read,
+            t0 + Duration::from_secs(30)
+        ));
+        assert!(!cache.is_allowed_at(
+            "pid:10",
+            "/srv/app/data.json",
+            AccessKind::Write,
+            t0 + Duration::from_secs(30)
+        ));
+        assert!(!cache.is_allowed_at(
+            "pid:10",
+            "/srv/app/data.json",
+            AccessKind::Read,
+            t0 + Duration::from_secs(61)
+        ));
         Ok(())
     }
 

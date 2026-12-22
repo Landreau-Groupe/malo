@@ -73,7 +73,10 @@ fn run_status(ctx: &AppContext) -> i32 {
     EXIT_OK
 }
 
-#[allow(clippy::print_stdout, reason = "sortie CLI de `malo guard check-config`")]
+#[allow(
+    clippy::print_stdout,
+    reason = "sortie CLI de `malo guard check-config`"
+)]
 fn run_check_config(ctx: &AppContext) -> Result<i32> {
     let _policy = GuardPolicy::compile(&ctx.config, &ctx.paths.config_dir, &[], ctx.flavor)?;
     println!(
@@ -152,16 +155,15 @@ fn run_add_rule(
     // Validate full policy compilation (including overlap with exclusions) BEFORE persisting.
     let kind_lbl = if is_glob { "glob" } else { "dossier" };
     let enforce = ctx.config.security_level != SecurityLevel::Portable;
-    let res = GuardPolicy::compile(&ctx.config, &ctx.paths.config_dir, &[], ctx.flavor).and_then(
-        |_| {
+    let res =
+        GuardPolicy::compile(&ctx.config, &ctx.paths.config_dir, &[], ctx.flavor).and_then(|_| {
             ctx.save_config(
                 AuditCategory::Guard,
                 "guard_rule_add",
                 &format!("ajout {kind_lbl} '{value}'"),
                 enforce,
             )
-        },
-    );
+        });
 
     match res {
         Ok(warn) => {
@@ -242,8 +244,8 @@ fn run_daemon(ctx: &mut AppContext, max_requests: Option<usize>) -> Result<i32> 
     reason = "journalisation démarrage démon IPC Niveau 2"
 )]
 fn run_level2_ipc_daemon(ctx: &mut AppContext, max_requests: Option<usize>) -> Result<i32> {
-    use malo_core::ipc_proto::{IPC_PROTOCOL_VERSION, IpcMessage};
     use crate::context::safe_err;
+    use malo_core::ipc_proto::{IPC_PROTOCOL_VERSION, IpcMessage};
 
     let server = malo_ipc::LocalIpcServer::bind(&ctx.paths.socket_file)?;
     println!(
@@ -373,8 +375,8 @@ fn run_level3_daemon(ctx: &AppContext) -> Result<i32> {
         ));
     }
 
-    let exe = std::env::current_exe()
-        .map_err(|err| MaloError::io("localisation binaire malo", err))?;
+    let exe =
+        std::env::current_exe().map_err(|err| MaloError::io("localisation binaire malo", err))?;
     let mut runtime_exclusions: Vec<PathBuf> = vec![
         ctx.paths.config_dir.clone(),
         ctx.paths.state_dir.clone(),
@@ -457,8 +459,8 @@ fn dispatch_fanotify_event(
     last_ks_log: &mut Option<std::time::Instant>,
     event: malo_os::linux::PendingFanotifyEvent,
 ) {
-    use std::sync::atomic::Ordering;
     use malo_core::audit::{AuditDecision, AuditRisk};
+    use std::sync::atomic::Ordering;
 
     const MAX_ACTIVE_POPUPS: usize = 4;
 
@@ -602,10 +604,7 @@ fn mark_configured_mounts(
             ctx.paths.config_dir.join(candidate)
         };
         let meta = std::fs::symlink_metadata(&resolved).map_err(|err| {
-            MaloError::io(
-                format!("stat protected_dir {}", safe_disp(&resolved)),
-                err,
-            )
+            MaloError::io(format!("stat protected_dir {}", safe_disp(&resolved)), err)
         })?;
         if meta.file_type().is_symlink() {
             return Err(MaloError::SymlinkRejected(resolved));
@@ -805,7 +804,10 @@ fn prompt_fanotify_approval(
         commands: Vec::new(),
     };
     let Ok(frame) = encode_frame(&IpcMessage::ApprovalRequest(Box::new(req.clone()))) else {
-        return (false, "échec encodage trame pop-up (fail-closed)".to_owned());
+        return (
+            false,
+            "échec encodage trame pop-up (fail-closed)".to_owned(),
+        );
     };
     let caller_env = extract_safe_display_env(proc_info.pid, caller_uid);
     let env_refs: Vec<(&str, &str)> = caller_env
@@ -846,6 +848,7 @@ fn prompt_fanotify_approval(
 #[cfg(not(target_os = "linux"))]
 fn run_level3_daemon(_ctx: &AppContext) -> Result<i32> {
     Err(MaloError::LevelUnavailable(
-        "le démon Niveau 3 fanotify est spécifique à Linux/WSL2. Voir docs/INSTALL_LEVEL3.md.".to_owned(),
+        "le démon Niveau 3 fanotify est spécifique à Linux/WSL2. Voir docs/INSTALL_LEVEL3.md."
+            .to_owned(),
     ))
 }

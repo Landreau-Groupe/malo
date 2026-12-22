@@ -105,10 +105,7 @@ fn load_config_strict(paths: &AppPaths) -> Result<MaloConfig> {
         }
         Ok(_) => {}
     }
-    let text = read_regular_bounded(
-        &paths.config_file,
-        malo_core::config::MAX_CONFIG_FILE_BYTES,
-    )?;
+    let text = read_regular_bounded(&paths.config_file, malo_core::config::MAX_CONFIG_FILE_BYTES)?;
     MaloConfig::from_toml_str(&text)
 }
 
@@ -431,7 +428,11 @@ fn wire_guard_add_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
         let lbl = label.trim().to_owned();
         let (msg, clear_inputs, snap) = {
             let mut s = st.borrow_mut();
-            let detail = format!("ajout règle {} '{}'", if is_glob { "glob" } else { "dossier" }, val);
+            let detail = format!(
+                "ajout règle {} '{}'",
+                if is_glob { "glob" } else { "dossier" },
+                val
+            );
             if is_glob {
                 s.config.guard.protected_files.push(FileRule {
                     glob: val,
@@ -539,15 +540,18 @@ fn wire_guard_test_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                         ),
                         true,
                     ),
-                    PolicyDecision::DenyError { reason } => {
-                        (format!("REFUS : {}", strip_unsafe_display_chars(&reason)), true)
-                    }
-                    PolicyDecision::Excluded { reason } => {
-                        (format!("EXCLU : {}", strip_unsafe_display_chars(&reason)), false)
-                    }
-                    PolicyDecision::Allow { reason } => {
-                        (format!("AUTORISÉ : {}", strip_unsafe_display_chars(&reason)), false)
-                    }
+                    PolicyDecision::DenyError { reason } => (
+                        format!("REFUS : {}", strip_unsafe_display_chars(&reason)),
+                        true,
+                    ),
+                    PolicyDecision::Excluded { reason } => (
+                        format!("EXCLU : {}", strip_unsafe_display_chars(&reason)),
+                        false,
+                    ),
+                    PolicyDecision::Allow { reason } => (
+                        format!("AUTORISÉ : {}", strip_unsafe_display_chars(&reason)),
+                        false,
+                    ),
                 },
             }
         };
@@ -639,9 +643,10 @@ fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             let s = st.borrow();
             let cmds = vec![command.to_string()];
             match evaluate_ssh_request(&s.config.ssh, alias.trim(), "simulation UI", &cmds) {
-                SshFilterOutcome::Blocked { reason } => {
-                    (format!("BLOQUÉ : {}", strip_unsafe_display_chars(&reason)), true)
-                }
+                SshFilterOutcome::Blocked { reason } => (
+                    format!("BLOQUÉ : {}", strip_unsafe_display_chars(&reason)),
+                    true,
+                ),
                 SshFilterOutcome::AllowedForApproval(req) => (
                     format!(
                         "ÉLIGIBLE AU POP-UP · risque : {} · env : {}",
@@ -758,7 +763,8 @@ fn wire_gov_check_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                     .map(|f| FindingRow {
                         severity: severity_label_fr(f.severity).into(),
                         rule_id: f.rule_id.clone().into(),
-                        location: format!("{}:{}", strip_unsafe_display_chars(&f.path), f.line).into(),
+                        location: format!("{}:{}", strip_unsafe_display_chars(&f.path), f.line)
+                            .into(),
                         message: strip_unsafe_display_chars(&f.message).into(),
                         fingerprint: f.fingerprint.clone().into(),
                     })
@@ -766,7 +772,11 @@ fn wire_gov_check_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                 let summary = format!(
                     "Check : {} fichier(s) analysé(s), manifeste = {}, {} alerte(s).",
                     report.scanned_files,
-                    if report.manifest_checked { "oui" } else { "non" },
+                    if report.manifest_checked {
+                        "oui"
+                    } else {
+                        "non"
+                    },
                     report.findings.len()
                 );
                 let next_mascot = if report.findings.is_empty() {
@@ -825,10 +835,7 @@ fn wire_audit_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             s.reload_audit_cache();
             let ext = if fmt == "csv" { "csv" } else { "json" };
             let ts = malo_core::time::now_epoch_secs();
-            let export_path = s
-                .paths
-                .state_dir
-                .join(format!("audit-export-{ts}.{ext}"));
+            let export_path = s.paths.state_dir.join(format!("audit-export-{ts}.{ext}"));
             let content_res = if ext == "csv" {
                 Ok(export_csv(&s.audit_cache))
             } else {
@@ -857,9 +864,9 @@ fn wire_audit_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                         },
                     );
                     s.reload_audit_cache();
-                    let warn = log_res
-                        .err()
-                        .map_or_else(String::new, |e| format!(" — ALERTE audit : {}", safe_err(&e)));
+                    let warn = log_res.err().map_or_else(String::new, |e| {
+                        format!(" — ALERTE audit : {}", safe_err(&e))
+                    });
                     format!(
                         "Exporté ({} entrée(s), {integrity_note}) : {}{warn}",
                         s.audit_cache.len(),

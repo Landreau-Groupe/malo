@@ -5,7 +5,10 @@ use malo_os::fs_safe::verify_audit_files;
 
 use crate::context::{AppContext, EXIT_ALERT, EXIT_OK};
 
-#[allow(clippy::print_stdout, reason = "sortie CLI déterministe de `malo doctor`")]
+#[allow(
+    clippy::print_stdout,
+    reason = "sortie CLI déterministe de `malo doctor`"
+)]
 pub fn run_doctor(ctx: &AppContext) -> Result<i32> {
     let mut warnings = 0_usize;
     let platform = malo_os::current_platform_info();
@@ -110,14 +113,17 @@ pub fn run_doctor(ctx: &AppContext) -> Result<i32> {
     Ok(if warnings == 0 { EXIT_OK } else { EXIT_ALERT })
 }
 
-#[allow(clippy::print_stdout, reason = "sortie CLI déterministe de `malo doctor`")]
+#[allow(
+    clippy::print_stdout,
+    reason = "sortie CLI déterministe de `malo doctor`"
+)]
 fn check_config_and_cwd_permissions(ctx: &AppContext) -> usize {
     let mut warnings = 0_usize;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        use malo_core::levels::SecurityLevel;
         use crate::context::safe_disp;
+        use malo_core::levels::SecurityLevel;
+        use std::os::unix::fs::MetadataExt;
 
         if let Ok(meta) = std::fs::symlink_metadata(&ctx.paths.config_dir) {
             if meta.file_type().is_symlink() {

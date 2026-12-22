@@ -417,10 +417,7 @@ fn collapse_slashes_preserving_root(s: &str, flavor: OsPathFlavor) -> String {
     if out == "/" {
         return out;
     }
-    if flavor == OsPathFlavor::Windows
-        && out.len() == 3
-        && strip_windows_drive(&out) == Some("/")
-    {
+    if flavor == OsPathFlavor::Windows && out.len() == 3 && strip_windows_drive(&out) == Some("/") {
         return out;
     }
     out.trim_end_matches('/').to_owned()
@@ -582,8 +579,8 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn resolves_symlink_dotdot_and_dangling_symlink() -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
+    fn resolves_symlink_dotdot_and_dangling_symlink()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         let vault_sub = tmp.path().join("vault").join("sub");
         let work = tmp.path().join("work");
@@ -597,7 +594,8 @@ mod tests {
         std::os::unix::fs::symlink(&vault_sub, &link_dir)?;
 
         // `<symlink>/../secret.env` MUST resolve to `<tmp>/vault/secret.env`, NOT `<tmp>/work/secret.env`!
-        let resolved = canonicalize_best_effort(&link_dir.join("../secret.env"), OsPathFlavor::Linux)?;
+        let resolved =
+            canonicalize_best_effort(&link_dir.join("../secret.env"), OsPathFlavor::Linux)?;
         assert_eq!(resolved, real_secret);
 
         // Dangling symlink pointing to non-existent file inside vault!

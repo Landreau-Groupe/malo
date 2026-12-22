@@ -509,7 +509,11 @@ fn check_command_token(cmd_token: &str, args: &[String]) -> Result<()> {
                 "tar avec exécution de commande ou script externe interdit".to_owned(),
             ));
         }
-        "zip" if args.iter().any(|a| a == "-T" || a == "-TT" || a.starts_with("-TT")) => {
+        "zip"
+            if args
+                .iter()
+                .any(|a| a == "-T" || a == "-TT" || a.starts_with("-TT")) =>
+        {
             return Err(MaloError::SshRejected(
                 "zip avec option -T/-TT interdite".to_owned(),
             ));
@@ -686,12 +690,16 @@ fn strip_sed_addresses_and_bang(s: &str) -> &str {
     loop {
         if let Some(after_slash) = rest.strip_prefix('/') {
             if let Some(close_idx) = after_slash.find('/') {
-                rest = after_slash.get(close_idx.saturating_add(1)..).unwrap_or("").trim_start();
+                rest = after_slash
+                    .get(close_idx.saturating_add(1)..)
+                    .unwrap_or("")
+                    .trim_start();
                 continue;
             }
             break;
         }
-        if let Some(after_sep) = rest.strip_prefix(',')
+        if let Some(after_sep) = rest
+            .strip_prefix(',')
             .or_else(|| rest.strip_prefix('!'))
             .or_else(|| rest.strip_prefix('$'))
         {
@@ -773,7 +781,10 @@ fn classify_unquoted_segment(tokens: &[String]) -> RiskLevel {
         ".npmrc",
         ".pgpass",
     ];
-    if sensitive_targets.iter().any(|pat| joined_lower.contains(pat)) {
+    if sensitive_targets
+        .iter()
+        .any(|pat| joined_lower.contains(pat))
+    {
         return RiskLevel::Dangereux;
     }
 
@@ -795,9 +806,9 @@ fn classify_unquoted_segment(tokens: &[String]) -> RiskLevel {
                 RiskLevel::Lecture
             }
         }
-        "mv" | "cp" | "mkdir" | "touch" | "ln" | "tee" | "tar" | "unzip" | "zip"
-        | "systemctl" | "service" | "docker" | "podman" | "git" | "apt" | "apt-get" | "dnf"
-        | "yum" | "pip" | "npm" | "cargo" | "truncate" => {
+        "mv" | "cp" | "mkdir" | "touch" | "ln" | "tee" | "tar" | "unzip" | "zip" | "systemctl"
+        | "service" | "docker" | "podman" | "git" | "apt" | "apt-get" | "dnf" | "yum" | "pip"
+        | "npm" | "cargo" | "truncate" => {
             if joined_lower.contains("rm ")
                 || joined_lower.contains("delete")
                 || joined_lower.contains("drop ")
@@ -922,12 +933,30 @@ mod tests {
 
     #[test]
     fn classifies_piped_and_quoted_sensitive_commands_correctly() {
-        assert_eq!(classify_command_risk("echo hi | rm /tmp/x"), RiskLevel::Dangereux);
-        assert_eq!(classify_command_risk("echo hi | tee /etc/crontab"), RiskLevel::Ecriture);
-        assert_eq!(classify_command_risk("cat \".e\"\"nv\""), RiskLevel::Dangereux);
-        assert_eq!(classify_command_risk("cat /etc/'sha'dow"), RiskLevel::Dangereux);
-        assert_eq!(classify_command_risk("sed -ni 's/a/b/' file"), RiskLevel::Ecriture);
-        assert_eq!(classify_command_risk("sed -n '1,5p' app.log"), RiskLevel::Lecture);
+        assert_eq!(
+            classify_command_risk("echo hi | rm /tmp/x"),
+            RiskLevel::Dangereux
+        );
+        assert_eq!(
+            classify_command_risk("echo hi | tee /etc/crontab"),
+            RiskLevel::Ecriture
+        );
+        assert_eq!(
+            classify_command_risk("cat \".e\"\"nv\""),
+            RiskLevel::Dangereux
+        );
+        assert_eq!(
+            classify_command_risk("cat /etc/'sha'dow"),
+            RiskLevel::Dangereux
+        );
+        assert_eq!(
+            classify_command_risk("sed -ni 's/a/b/' file"),
+            RiskLevel::Ecriture
+        );
+        assert_eq!(
+            classify_command_risk("sed -n '1,5p' app.log"),
+            RiskLevel::Lecture
+        );
     }
 
     #[test]
@@ -961,6 +990,9 @@ mod tests {
         let argv = build_ssh_argv("user@dev.example.invalid").unwrap_or_default();
         assert!(argv.contains(&"ForwardAgent=no".to_owned()));
         assert!(argv.contains(&"ClearAllForwardings=yes".to_owned()));
-        assert_eq!(argv.last().map(String::as_str), Some("user@dev.example.invalid"));
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("user@dev.example.invalid")
+        );
     }
 }

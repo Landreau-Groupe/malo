@@ -120,8 +120,7 @@ fn read_regular_text_bounded(path: &Path, context: &str) -> Result<String> {
             reason: format!("taille excessive (> {MAX_GOVERNANCE_FILE_BYTES} octets)"),
         });
     }
-    std::fs::read_to_string(path)
-        .map_err(|err| MaloError::io(format!("lecture de {context}"), err))
+    std::fs::read_to_string(path).map_err(|err| MaloError::io(format!("lecture de {context}"), err))
 }
 
 /// Deterministically inspects `repo_root` without AI, network calls, or following symlinks.
@@ -212,9 +211,9 @@ fn has_docker_compose(repo_root: &Path) -> bool {
         if is_regular_file_nofollow(&path)
             && let Some(name) = path.file_name().and_then(|n| n.to_str())
             && name.starts_with("docker-compose")
-            && Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
+            && Path::new(name).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
+            })
         {
             return true;
         }
@@ -303,7 +302,8 @@ pub fn upsert_managed_block_with(
         if end_idx < begin_idx {
             return Err(MaloError::MarkerCorrupted {
                 path: path_label.to_owned(),
-                reason: "balises inversées (end avant begin) ; aucune écriture effectuée".to_owned(),
+                reason: "balises inversées (end avant begin) ; aucune écriture effectuée"
+                    .to_owned(),
             });
         }
         let after_end = end_idx.saturating_add(end.len());
@@ -378,7 +378,11 @@ pub fn render_canonical_rules(profile: InitProfile, stacks: &[DetectedStack]) ->
     lines.join("\n")
 }
 
-fn render_adapter_content(target: TargetKind, canonical_rules: &str, existing: &str) -> Result<String> {
+fn render_adapter_content(
+    target: TargetKind,
+    canonical_rules: &str,
+    existing: &str,
+) -> Result<String> {
     if target == TargetKind::Cursor && existing.trim().is_empty() {
         let header = "---\ndescription: Gouvernance déterministe malo\nalwaysApply: true\n---\n\n";
         let merged = upsert_managed_block("", canonical_rules, target.rel_path())?;
@@ -427,10 +431,17 @@ pub fn render_pre_commit_hook(existing: &str) -> Result<String> {
     );
 
     if norm.trim().is_empty() {
-        let block = upsert_managed_block_with("", body, HOOK_MARKER_BEGIN, HOOK_MARKER_END, HOOK_REL_PATH)?;
+        let block =
+            upsert_managed_block_with("", body, HOOK_MARKER_BEGIN, HOOK_MARKER_END, HOOK_REL_PATH)?;
         return Ok(ensure_trailing_lf(format!("#!/bin/sh\nset -e\n\n{block}")));
     }
-    upsert_managed_block_with(&norm, body, HOOK_MARKER_BEGIN, HOOK_MARKER_END, HOOK_REL_PATH)
+    upsert_managed_block_with(
+        &norm,
+        body,
+        HOOK_MARKER_BEGIN,
+        HOOK_MARKER_END,
+        HOOK_REL_PATH,
+    )
 }
 
 /// Computes the deterministic SHA-256 manifest (`<sha256>  <rel_path>` sorted by path, LF normalized).
@@ -480,7 +491,9 @@ pub fn plan_init(
     if !is_real_dir_nofollow(repo_root) {
         return Err(MaloError::InvalidPath {
             path: repo_root.display().to_string(),
-            reason: "le dossier cible n'existe pas, n'est pas un répertoire ou est un lien symbolique".to_owned(),
+            reason:
+                "le dossier cible n'existe pas, n'est pas un répertoire ou est un lien symbolique"
+                    .to_owned(),
         });
     }
 
@@ -492,7 +505,11 @@ pub fn plan_init(
     ensure_no_symlinks_under(repo_root, RULES_REL_PATH)?;
     let rules_content = ensure_trailing_lf(canonical.clone());
     let rules_meta = std::fs::symlink_metadata(repo_root.join(RULES_REL_PATH)).ok();
-    let rules_action = if rules_meta.is_some() { "update" } else { "create" };
+    let rules_action = if rules_meta.is_some() {
+        "update"
+    } else {
+        "create"
+    };
     manifest_inputs.push((RULES_REL_PATH.to_owned(), rules_content.clone()));
     writes.push(PlannedWrite {
         rel_path: RULES_REL_PATH.to_owned(),
@@ -656,7 +673,10 @@ pub fn apply_init(plan: &InitPlan) -> Result<()> {
 
         if let Err(err) = std::fs::rename(&tmp_path, full) {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(MaloError::io(format!("rename vers {}", full.display()), err));
+            return Err(MaloError::io(
+                format!("rename vers {}", full.display()),
+                err,
+            ));
         }
         #[cfg(unix)]
         if let Ok(dir) = std::fs::File::open(parent) {

@@ -135,10 +135,12 @@ pub fn redact_secrets_inline(input: &str) -> String {
         let val = caps.get(2).map_or("", |v| v.as_str());
         format!("{key}=[REDACTED {}]", mask_secret_fingerprint(val))
     });
-    let s2 = m.auth_header.replace_all(&s1, |caps: &regex::Captures<'_>| {
-        let scheme = caps.get(1).map_or("Auth", |k| k.as_str());
-        format!("{scheme} [REDACTED]")
-    });
+    let s2 = m
+        .auth_header
+        .replace_all(&s1, |caps: &regex::Captures<'_>| {
+            let scheme = caps.get(1).map_or("Auth", |k| k.as_str());
+            format!("{scheme} [REDACTED]")
+        });
     let s3 = m.jwt.replace_all(&s2, "[REDACTED_JWT]");
     let s4 = m.token.replace_all(&s3, |caps: &regex::Captures<'_>| {
         let tok = caps.get(0).map_or("", |t| t.as_str());
@@ -201,13 +203,25 @@ mod tests {
     #[test]
     fn redacts_secrets_in_json_urls_parens_and_headers() {
         let samples = [
-            (r#"{"token":"ghp_SyntheticToken1234567890"}"#, "ghp_SyntheticToken1234567890"),
-            ("https://example.invalid/?api_key=TopSecretValue999", "TopSecretValue999"),
+            (
+                r#"{"token":"ghp_SyntheticToken1234567890"}"#,
+                "ghp_SyntheticToken1234567890",
+            ),
+            (
+                "https://example.invalid/?api_key=TopSecretValue999",
+                "TopSecretValue999",
+            ),
             ("err (ghu_1234567890abcdef12)", "ghu_1234567890abcdef12"),
-            ("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghij.klmnopqrst", "abcdefghij"),
+            (
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghij.klmnopqrst",
+                "abcdefghij",
+            ),
             ("xoxs-123456789012-abcdef", "xoxs-123456789012-abcdef"),
             ("password=short", "short"),
-            ("-----BEGIN ENCRYPTED PRIVATE KEY-----secretdata", "secretdata"),
+            (
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----secretdata",
+                "secretdata",
+            ),
         ];
         for (raw, leak) in samples {
             let redacted = redact_secrets_inline(raw);
@@ -222,7 +236,10 @@ mod tests {
 
     #[test]
     fn csv_neutralizes_formulas_with_unicode_whitespace() {
-        assert_eq!(csv_safe_cell("=CMD|' /C calc'!A0"), "\"'=CMD|' /C calc'!A0\"");
+        assert_eq!(
+            csv_safe_cell("=CMD|' /C calc'!A0"),
+            "\"'=CMD|' /C calc'!A0\""
+        );
         assert_eq!(csv_safe_cell("   =1+1"), "\"'   =1+1\"");
         assert_eq!(csv_safe_cell("\u{00A0}+sum(A1)"), "\"'\u{00A0}+sum(A1)\"");
         assert_eq!(csv_safe_cell("|calc"), "\"'|calc\"");

@@ -1,0 +1,14 @@
+malo — Suite SI locale déterministe
+===================================
+
+Le code source original de `malo` est distribué au choix sous l'une ou l'autre
+des licences suivantes :
+
+- Licence MIT : https://opensource.org/licenses/MIT
+- Licence Apache, Version 2.0 : https://www.apache.org/licenses/LICENSE-2.0
+
+Le binaire final compilé lie l'interface graphique native Slint, distribuée sous
+`LicenseRef-Slint-Royalty-free-2.0`. Voir le fichier `NOTICE` inclus dans les
+archives de distribution pour les mentions d'attribution complètes.
+
+Copyright (c) Malo Contributors

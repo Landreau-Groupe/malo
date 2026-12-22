@@ -20,9 +20,7 @@ pub const LEVEL3_KILLSWITCH_PATH: &str = r"C:\ProgramData\Malo\disable";
 pub fn named_pipe_path_for_sid(sid: &str) -> Result<String> {
     if sid.is_empty()
         || sid.len() > 128
-        || !sid
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
         return Err(MaloError::Ipc(
             "SID Windows invalide pour Named Pipe".to_owned(),

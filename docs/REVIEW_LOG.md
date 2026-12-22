@@ -89,3 +89,27 @@ Critère bloquant : verdict `DOUBLE-PASS` exigé (0 `BLOQUANT`, 0 `MAJEUR` sur l
   - **Relecteur 2 (`APPROUVÉ`)** : 0 `BLOQUANT`, 0 `MAJEUR` (1 `MINEUR` factorisation `validate_mark_target`, 1 `NOTE` doc `FAN_MARK_MOUNT` mono-partition).
 - **Tests & lints** : `cargo clippy -p malo-os -p malo-cli --all-targets -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::pedantic` = 0 warning/erreur ; `cargo test -p malo-cli` = **5/5 OK** ; `cargo test -p malo-os` = **10/10 OK**.
 - **Verdict final** : `DOUBLE-PASS`.
+
+## Jalon 5 — CI Multi-OS, Packaging, Licences & Vérification Finale
+
+- **Fichiers couverts** : `.github/workflows/ci.yml`, `deny.toml`, `LICENSE`, `NOTICE`, `docs/INSTALL_LEVEL3.md`, `docs/SPEC.md` (l.139), `Cargo.toml`, `crates/malo-cli/Cargo.toml` (+ formatage global `cargo fmt --all`).
+- **Passe 1** :
+  - **Relecteur 1 (`APPROUVÉ`)** : 0 `BLOQUANT`, 0 `MAJEUR`, 4 `MINEUR` (`LICENSE`/`NOTICE` absents des archives portables, versions CI non épinglées/`--locked` manquant, `sha256sum` masquant `stderr`, imprécision `0644` vs `malo status` non-root).
+  - **Relecteur 2 (`REFUSÉ`)** : 0 `BLOQUANT`, 5 `MAJEUR` (`cargo install` non épinglé, `LICENSE`/`NOTICE` Slint absents des archives, préfixe `dist/` dans `.sha256` Unix, imprécision `0644` vs `StateDirectoryMode=0700`, absence du **Statut macOS**), 6 `MINEUR`.
+- **Corrections appliquées** :
+  - Création de `LICENSE` (MIT OR Apache-2.0) et `NOTICE` (attribution `LicenseRef-Slint-Royalty-free-2.0` + mention SBOM), copiés dans les archives Unix et Windows.
+  - `.github/workflows/ci.yml` (`YAML_OK`) : outils épinglés (`cargo-audit@0.23.0`, `cargo-deny@0.22.3`, `cargo-cyclonedx@0.5.10`), `--locked` sur `clippy`/`test`/`build`, SBOM ciblé `crates/malo-cli/Cargo.toml` (`crates/malo-cli/malo-sbom.json`), `stat` + `ldd` Linux, `.sha256` Unix sans préfixe `dist/` ni `2>/dev/null`, `tar.exe -a -cf` Windows + `.sha256` LF, cross-targets inutiles retirées.
+  - `docs/INSTALL_LEVEL3.md` : prérequis `security_level = 3` + ≥1 `protected_dirs`, distinction `0644` (config) vs `root` (`status`/`doctor`/`audit`), **Statut macOS** explicite (`LevelUnavailable`), wording Windows « spécifie/cible », commandes exactes d'activation/rollback (`systemctl`, `launchctl`, `Disable-ScheduledTask`, `icacls /restore`).
+  - `docs/SPEC.md:139` aligné sur `AccessKind::Write` fail-closed (zéro `fcntl(F_GETFL)`).
+  - `deny.toml` épuré des 3 licences inutilisées (`CDLA-Permissive-2.0`, `MIT-0`, `MPL-2.0`).
+- **Passe 2** :
+  - **Relecteur 1 (`APPROUVÉ`)** : 0 `BLOQUANT`, 0 `MAJEUR`, 0 `MINEUR` (4 `NOTE`).
+  - **Relecteur 2 (`APPROUVÉ`)** : 0 `BLOQUANT`, 0 `MAJEUR` (2 `NOTE`).
+- **Batterie complète locale** :
+  - `cargo fmt --all -- --check` : exit `0`
+  - `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::pedantic` : exit `0`
+  - `cargo test --workspace` : exit `0` (**63/63 OK** : 40 core + 10 os + 3 ipc + 5 ui + 5 cli)
+  - `cargo audit` : exit `0` (**0 vulnérabilité**, 7 warnings transitifs `unmaintained`)
+  - `cargo deny check` : exit `0` (`advisories ok, bans ok, licenses ok, sources ok`)
+  - `cargo build --release --locked` : exit `0` (`target/release/malo` = **15 366 968 octets**, binaire unique, zéro `malo-gui`)
+- **Verdict final** : `DOUBLE-PASS`.

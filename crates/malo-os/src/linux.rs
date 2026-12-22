@@ -98,7 +98,9 @@ pub fn ipc_peer_creds(stream: &UnixStream) -> Result<PeerCreds> {
         ));
     }
     if usize::try_from(len).unwrap_or(0) != expected_size || cred.uid == u32::MAX {
-        return Err(MaloError::Ipc("structure ucred incomplète ou invalide".to_owned()));
+        return Err(MaloError::Ipc(
+            "structure ucred incomplète ou invalide".to_owned(),
+        ));
     }
     Ok(PeerCreds {
         uid: cred.uid,
@@ -268,7 +270,9 @@ pub fn probe_fanotify_support() -> FanotifySupport {
     FanotifySupport {
         supported: true,
         access_permissions_enabled: None,
-        detail: format!("fanotify détecté ({root_note}) ; CONFIG_FANOTIFY_ACCESS_PERMISSIONS vérifié au démarrage Niveau 3"),
+        detail: format!(
+            "fanotify détecté ({root_note}) ; CONFIG_FANOTIFY_ACCESS_PERMISSIONS vérifié au démarrage Niveau 3"
+        ),
     }
 }
 
@@ -828,7 +832,8 @@ where
     use std::process::{Command, Stdio};
 
     let drop_ids = validate_popup_spawn_params(malo_exe, target_uid_gid)?;
-    let max_reply_bytes = 4_u64.saturating_add(u64::try_from(MAX_IPC_FRAME_BYTES).unwrap_or(65_536));
+    let max_reply_bytes =
+        4_u64.saturating_add(u64::try_from(MAX_IPC_FRAME_BYTES).unwrap_or(65_536));
     if u64::try_from(request_frame.len()).unwrap_or(u64::MAX) > max_reply_bytes {
         return Err(MaloError::Ipc(
             "trame de demande pop-up trop volumineuse".to_owned(),
@@ -878,8 +883,9 @@ where
         })
     });
 
-    let deadline = std::time::Instant::now()
-        .checked_add(std::time::Duration::from_secs(timeout_secs.saturating_add(5)));
+    let deadline = std::time::Instant::now().checked_add(std::time::Duration::from_secs(
+        timeout_secs.saturating_add(5),
+    ));
 
     let wait_res = loop {
         match child.try_wait() {

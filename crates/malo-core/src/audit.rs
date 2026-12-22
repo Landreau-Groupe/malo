@@ -194,7 +194,11 @@ pub fn verify_jsonl(content: &str) -> AuditVerifyReport {
 /// Verifies a JSONL audit segment starting from an explicit `(start_seq, start_prev_hash)`
 /// (used for chained verification across rotated 10 MiB segments).
 #[must_use]
-pub fn verify_jsonl_from(content: &str, start_seq: u64, start_prev_hash: &str) -> AuditVerifyReport {
+pub fn verify_jsonl_from(
+    content: &str,
+    start_seq: u64,
+    start_prev_hash: &str,
+) -> AuditVerifyReport {
     let mut expected_prev = start_prev_hash.to_owned();
     let mut expected_seq = start_seq;
     let mut checked = 0_usize;

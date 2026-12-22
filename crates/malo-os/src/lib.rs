@@ -50,9 +50,14 @@ pub struct ProcessInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KillswitchStatus {
     Inactive,
-    Active { path: String },
+    Active {
+        path: String,
+    },
     /// Suspicious ownership/permissions/symlink on kill-switch path: fail-closed, never disables guard!
-    TamperedOrInvalid { path: String, reason: String },
+    TamperedOrInvalid {
+        path: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -459,8 +464,8 @@ mod tests {
     use malo_core::hex::is_valid_nonce_hex;
 
     #[test]
-    fn generates_valid_distinct_csprng_nonces() -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
+    fn generates_valid_distinct_csprng_nonces()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let n1 = generate_nonce_hex()?;
         let n2 = generate_nonce_hex()?;
         assert!(is_valid_nonce_hex(&n1));
@@ -470,8 +475,8 @@ mod tests {
     }
 
     #[test]
-    fn level3_rejects_portable_and_uses_immutable_system_paths() -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
+    fn level3_rejects_portable_and_uses_immutable_system_paths()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         assert!(resolve_app_paths(true, SecurityLevel::SystemShield).is_err());
         let paths = resolve_app_paths(false, SecurityLevel::SystemShield)?;
         assert!(!paths.portable);

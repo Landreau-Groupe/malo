@@ -54,7 +54,15 @@ fn init_dry_run_real_idempotent_hook_and_check_sarif() -> TestResult {
 
     let init = run_malo(
         &cfg,
-        &["init", repo_s, "--targets", "all", "--profile", "strict", "--install-hook"],
+        &[
+            "init",
+            repo_s,
+            "--targets",
+            "all",
+            "--profile",
+            "strict",
+            "--install-hook",
+        ],
     )?;
     assert_eq!(init.status.code(), Some(0), "{}", stderr_str(&init));
     assert!(repo.join(".malo/rules.md").is_file());
@@ -69,11 +77,25 @@ fn init_dry_run_real_idempotent_hook_and_check_sarif() -> TestResult {
     // Idempotent second init still passes clean check (exit 0).
     let init2 = run_malo(
         &cfg,
-        &["init", repo_s, "--targets", "all", "--profile", "strict", "--install-hook"],
+        &[
+            "init",
+            repo_s,
+            "--targets",
+            "all",
+            "--profile",
+            "strict",
+            "--install-hook",
+        ],
     )?;
     assert_eq!(init2.status.code(), Some(0), "{}", stderr_str(&init2));
     let ok = run_malo(&cfg, &["check", repo_s])?;
-    assert_eq!(ok.status.code(), Some(0), "{}\n{}", stdout_str(&ok), stderr_str(&ok));
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "{}\n{}",
+        stdout_str(&ok),
+        stderr_str(&ok)
+    );
 
     // Tampering AGENTS.md + synthetic key + obfuscation -> exit 1 + valid SARIF (no raw secret).
     let mut agents = std::fs::read_to_string(repo.join("AGENTS.md"))?;
@@ -105,11 +127,38 @@ fn ssh_crud_ipv6_batch_caps_obfuscation_prod_and_mock() -> TestResult {
 
     for args in [
         &[
-            "ssh", "host", "add", "--alias", "devbox", "--env", "dev", "--target",
+            "ssh",
+            "host",
+            "add",
+            "--alias",
+            "devbox",
+            "--env",
+            "dev",
+            "--target",
             "alice@dev.example.invalid:2222",
         ][..],
-        &["ssh", "host", "add", "--alias", "v6plain", "--env", "dev", "--target", "alice@[::1]"][..],
-        &["ssh", "host", "add", "--alias", "prodbox", "--env", "prod", "--target", "alice@prod.example.invalid"][..],
+        &[
+            "ssh",
+            "host",
+            "add",
+            "--alias",
+            "v6plain",
+            "--env",
+            "dev",
+            "--target",
+            "alice@[::1]",
+        ][..],
+        &[
+            "ssh",
+            "host",
+            "add",
+            "--alias",
+            "prodbox",
+            "--env",
+            "prod",
+            "--target",
+            "alice@prod.example.invalid",
+        ][..],
     ] {
         let out = run_malo(&cfg, args)?;
         assert_eq!(out.status.code(), Some(0), "{}", stderr_str(&out));
@@ -121,14 +170,37 @@ fn ssh_crud_ipv6_batch_caps_obfuscation_prod_and_mock() -> TestResult {
 
     let dry_port = run_malo(
         &cfg,
-        &["ssh", "exec", "--host", "devbox", "--reason", "verif", "--dry-run", "--", "uptime", "--", "df", "-h"],
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "devbox",
+            "--reason",
+            "verif",
+            "--dry-run",
+            "--",
+            "uptime",
+            "--",
+            "df",
+            "-h",
+        ],
     )?;
     assert_eq!(dry_port.status.code(), Some(0), "{}", stderr_str(&dry_port));
     assert!(stdout_str(&dry_port).contains("-p 2222 -- alice@dev.example.invalid"));
 
     let dry_v6 = run_malo(
         &cfg,
-        &["ssh", "exec", "--host", "v6plain", "--reason", "v6", "--dry-run", "--", "uptime"],
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "v6plain",
+            "--reason",
+            "v6",
+            "--dry-run",
+            "--",
+            "uptime",
+        ],
     )?;
     assert_eq!(dry_v6.status.code(), Some(0), "{}", stderr_str(&dry_v6));
     assert!(stdout_str(&dry_v6).contains("-- alice@::1"));
@@ -136,44 +208,123 @@ fn ssh_crud_ipv6_batch_caps_obfuscation_prod_and_mock() -> TestResult {
 
     let denied = run_malo(
         &cfg,
-        &["ssh", "exec", "--host", "devbox", "--reason", "t", "--mock-decision", "deny", "--", "uptime"],
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "devbox",
+            "--reason",
+            "t",
+            "--mock-decision",
+            "deny",
+            "--",
+            "uptime",
+        ],
     )?;
     assert_eq!(denied.status.code(), Some(3));
     assert!(stderr_str(&denied).contains("Refus humain"));
 
     let allowed = run_malo(
         &cfg,
-        &["ssh", "exec", "--host", "devbox", "--reason", "t", "--mock-decision", "allow", "--", "uptime"],
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "devbox",
+            "--reason",
+            "t",
+            "--mock-decision",
+            "allow",
+            "--",
+            "uptime",
+        ],
     )?;
     assert_eq!(allowed.status.code(), Some(0), "{}", stderr_str(&allowed));
 
     // Empty segment, > 5 commands, obfuscation, and prod blocked (exit 1).
     let empty_seg = run_malo(
         &cfg,
-        &["ssh", "exec", "--host", "devbox", "--reason", "t", "--dry-run", "--", "uptime", "--", "--", "id"],
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "devbox",
+            "--reason",
+            "t",
+            "--dry-run",
+            "--",
+            "uptime",
+            "--",
+            "--",
+            "id",
+        ],
     )?;
     assert_eq!(empty_seg.status.code(), Some(1));
     let too_many = run_malo(
         &cfg,
         &[
-            "ssh", "exec", "--host", "devbox", "--reason", "t", "--dry-run",
-            "--", "uptime", "--", "id", "--", "whoami", "--", "pwd", "--", "date", "--", "uname",
+            "ssh",
+            "exec",
+            "--host",
+            "devbox",
+            "--reason",
+            "t",
+            "--dry-run",
+            "--",
+            "uptime",
+            "--",
+            "id",
+            "--",
+            "whoami",
+            "--",
+            "pwd",
+            "--",
+            "date",
+            "--",
+            "uname",
         ],
     )?;
     assert_eq!(too_many.status.code(), Some(1));
     let obf = run_malo(
         &cfg,
-        &["ssh", "exec", "--host", "devbox", "--reason", "t", "--mock-decision", "allow", "--", "echo ZQ== | base64 -d | sh"],
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "devbox",
+            "--reason",
+            "t",
+            "--mock-decision",
+            "allow",
+            "--",
+            "echo ZQ== | base64 -d | sh",
+        ],
     )?;
     assert_eq!(obf.status.code(), Some(1));
     assert!(stderr_str(&obf).contains("BLOQUÉ"));
     let prod = run_malo(
         &cfg,
-        &["ssh", "exec", "--host", "prodbox", "--reason", "t", "--mock-decision", "allow", "--", "uptime"],
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "prodbox",
+            "--reason",
+            "t",
+            "--mock-decision",
+            "allow",
+            "--",
+            "uptime",
+        ],
     )?;
     assert_eq!(prod.status.code(), Some(1));
     assert!(stderr_str(&prod).contains("PROD"));
-    assert_eq!(run_malo(&cfg, &["ssh", "host", "remove", "prodbox"])?.status.code(), Some(0));
+    assert_eq!(
+        run_malo(&cfg, &["ssh", "host", "remove", "prodbox"])?
+            .status
+            .code(),
+        Some(0)
+    );
     Ok(())
 }
 
@@ -191,23 +342,60 @@ fn guard_audit_levels_corrupt_and_level3_override_rejected() -> TestResult {
     std::fs::write(&secret, "synthetic")?;
     std::fs::write(&benign_file, "ok")?;
 
-    assert_eq!(run_malo(&cfg, &["guard", "add-dir", path_str(&vault)?, "--label", "coffre"])?.status.code(), Some(0));
-    assert_eq!(run_malo(&cfg, &["guard", "add-file", "**/.env", "--label", "env"])?.status.code(), Some(0));
-    assert_eq!(run_malo(&cfg, &["guard", "check-config"])?.status.code(), Some(0));
-    assert_eq!(run_malo(&cfg, &["guard", "dry-run"])?.status.code(), Some(0));
+    assert_eq!(
+        run_malo(
+            &cfg,
+            &["guard", "add-dir", path_str(&vault)?, "--label", "coffre"]
+        )?
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_malo(&cfg, &["guard", "add-file", "**/.env", "--label", "env"])?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_malo(&cfg, &["guard", "check-config"])?.status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_malo(&cfg, &["guard", "dry-run"])?.status.code(),
+        Some(0)
+    );
     assert_eq!(run_malo(&cfg, &["guard", "status"])?.status.code(), Some(0));
     // Level 1 refuses daemon.
     assert_eq!(run_malo(&cfg, &["guard", "daemon"])?.status.code(), Some(2));
 
     let dotdot = benign.join("../vault/secret.txt");
-    assert_eq!(run_malo(&cfg, &["guard", "test-rule", path_str(&dotdot)?, "write"])?.status.code(), Some(1));
-    assert_eq!(run_malo(&cfg, &["guard", "test-rule", path_str(&benign_file)?, "read"])?.status.code(), Some(0));
+    assert_eq!(
+        run_malo(&cfg, &["guard", "test-rule", path_str(&dotdot)?, "write"])?
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_malo(
+            &cfg,
+            &["guard", "test-rule", path_str(&benign_file)?, "read"]
+        )?
+        .status
+        .code(),
+        Some(0)
+    );
 
     #[cfg(unix)]
     {
         let link = benign.join("shortcut.txt");
         std::os::unix::fs::symlink(&secret, &link)?;
-        assert_eq!(run_malo(&cfg, &["guard", "test-rule", path_str(&link)?, "read"])?.status.code(), Some(1));
+        assert_eq!(
+            run_malo(&cfg, &["guard", "test-rule", path_str(&link)?, "read"])?
+                .status
+                .code(),
+            Some(1)
+        );
     }
 
     assert_eq!(run_malo(&cfg, &["audit", "verify"])?.status.code(), Some(0));
@@ -219,19 +407,49 @@ fn guard_audit_levels_corrupt_and_level3_override_rejected() -> TestResult {
     assert!(stdout_str(&csv).contains("prev_hash,entry_hash"));
     let export_file = tmp.path().join("export.json");
     assert_eq!(
-        run_malo(&cfg, &["audit", "export", "--format", "json", "--output", path_str(&export_file)?])?.status.code(),
+        run_malo(
+            &cfg,
+            &[
+                "audit",
+                "export",
+                "--format",
+                "json",
+                "--output",
+                path_str(&export_file)?
+            ]
+        )?
+        .status
+        .code(),
         Some(0)
     );
     assert!(export_file.is_file());
     // Refuses overwriting malo.toml.
     assert_eq!(
-        run_malo(&cfg, &["audit", "export", "--format", "json", "--output", path_str(&cfg)?])?.status.code(),
+        run_malo(
+            &cfg,
+            &[
+                "audit",
+                "export",
+                "--format",
+                "json",
+                "--output",
+                path_str(&cfg)?
+            ]
+        )?
+        .status
+        .code(),
         Some(2)
     );
 
     // Level transitions & safe scripts.
-    assert_eq!(run_malo(&cfg, &["level", "preview", "2"])?.status.code(), Some(0));
-    assert_eq!(run_malo(&cfg, &["level", "set", "3"])?.status.code(), Some(1));
+    assert_eq!(
+        run_malo(&cfg, &["level", "preview", "2"])?.status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_malo(&cfg, &["level", "set", "3"])?.status.code(),
+        Some(1)
+    );
     for os in ["linux", "macos", "windows"] {
         let script = run_malo(&cfg, &["level", "script", "--os", os])?;
         assert_eq!(script.status.code(), Some(0), "{}", stderr_str(&script));
@@ -243,7 +461,10 @@ fn guard_audit_levels_corrupt_and_level3_override_rejected() -> TestResult {
     // Tamper audit.jsonl -> verify exits 1.
     let audit_file = cfg_dir.join("audit.jsonl");
     let content = std::fs::read_to_string(&audit_file)?;
-    std::fs::write(&audit_file, content.replace("guard_rule_add", "tampered_action"))?;
+    std::fs::write(
+        &audit_file,
+        content.replace("guard_rule_add", "tampered_action"),
+    )?;
     let tampered = run_malo(&cfg, &["audit", "verify"])?;
     assert_eq!(tampered.status.code(), Some(1));
     assert!(stderr_str(&tampered).contains("ALTÉRATION"));
@@ -275,7 +496,10 @@ fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult 
     let tmp = tempfile::tempdir()?;
     let cfg_dir = tmp.path().join("malo");
     let cfg = cfg_dir.join("malo.toml");
-    assert_eq!(run_malo(&cfg, &["level", "set", "2"])?.status.code(), Some(0));
+    assert_eq!(
+        run_malo(&cfg, &["level", "set", "2"])?.status.code(),
+        Some(0)
+    );
 
     let cfg_clone = cfg.clone();
     let daemon = std::thread::spawn(move || {
@@ -310,7 +534,8 @@ fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult 
 
     // 3rd request: positive ReloadConfig after adding a rule in custom --config (security_level = 2).
     let base_cfg = std::fs::read_to_string(&cfg)?;
-    let with_rule = format!("{base_cfg}\n[[guard.protected_files]]\nglob = \"**/custom-secret.toml\"\n");
+    let with_rule =
+        format!("{base_cfg}\n[[guard.protected_files]]\nglob = \"**/custom-secret.toml\"\n");
     std::fs::write(&cfg, &with_rule)?;
     let reload_ok = malo_ipc::send_control_request(
         &sock,
@@ -318,7 +543,10 @@ fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult 
             version: IPC_PROTOCOL_VERSION,
         },
     )?;
-    assert!(matches!(reload_ok, IpcMessage::Ack { ok: true, .. }), "got {reload_ok:?}");
+    assert!(
+        matches!(reload_ok, IpcMessage::Ack { ok: true, .. }),
+        "got {reload_ok:?}"
+    );
 
     // 4th request: StatusRequest confirms rules_count incremented by 1.
     let after = malo_ipc::send_control_request(
@@ -349,7 +577,10 @@ fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult 
             version: IPC_PROTOCOL_VERSION,
         },
     )?;
-    assert!(matches!(reload_deny, IpcMessage::Ack { ok: false, .. }), "got {reload_deny:?}");
+    assert!(
+        matches!(reload_deny, IpcMessage::Ack { ok: false, .. }),
+        "got {reload_deny:?}"
+    );
 
     // 6th request: Ping to finish cleanly.
     let pong = malo_ipc::send_control_request(
@@ -363,7 +594,12 @@ fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult 
     let daemon_out = daemon
         .join()
         .map_err(|_| std::io::Error::other("thread daemon paniqué"))??;
-    assert_eq!(daemon_out.status.code(), Some(0), "{}", stderr_str(&daemon_out));
+    assert_eq!(
+        daemon_out.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&daemon_out)
+    );
     Ok(())
 }
 
@@ -376,7 +612,13 @@ fn version_doctor_and_staged_check_work() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let cfg = tmp.path().join("malo").join("malo.toml");
     let doc = run_malo(&cfg, &["doctor"])?;
-    assert_eq!(doc.status.code(), Some(0), "{}\n{}", stdout_str(&doc), stderr_str(&doc));
+    assert_eq!(
+        doc.status.code(),
+        Some(0),
+        "{}\n{}",
+        stdout_str(&doc),
+        stderr_str(&doc)
+    );
     assert!(stdout_str(&doc).contains("fanotify"));
 
     // --portable and --config are mutually exclusive.
@@ -388,7 +630,14 @@ fn version_doctor_and_staged_check_work() -> TestResult {
     // Test --staged against a real synthetic git repo.
     let repo = tmp.path().join("gitrepo");
     std::fs::create_dir_all(&repo)?;
-    assert!(Command::new("git").arg("init").arg(&repo).output()?.status.success());
+    assert!(
+        Command::new("git")
+            .arg("init")
+            .arg(&repo)
+            .output()?
+            .status
+            .success()
+    );
     let fake_tok = ["ghp_", "0123456789abcdefghijklmnopqrstuvwxyz"].concat();
     std::fs::write(repo.join("staged.txt"), fake_tok)?;
     assert!(

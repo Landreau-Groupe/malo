@@ -14,7 +14,12 @@ pub struct Cli {
     pub portable: bool,
 
     /// Chemin explicite vers un fichier `malo.toml` (interdit au Niveau 3).
-    #[arg(long, global = true, conflicts_with = "portable", value_name = "FICHIER")]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "portable",
+        value_name = "FICHIER"
+    )]
     pub config: Option<PathBuf>,
 
     #[command(subcommand)]

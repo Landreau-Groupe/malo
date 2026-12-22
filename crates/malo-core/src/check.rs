@@ -315,11 +315,9 @@ fn gather_scan_targets(
         let mut validated = Vec::with_capacity(list.len());
         for p in list {
             let rel_s = p.to_string_lossy().replace('\\', "/");
-            ensure_no_symlinks_under(real_root, &rel_s).map_err(|err| {
-                MaloError::InvalidPath {
-                    path: strip_unsafe_display_chars(&rel_s),
-                    reason: format!("chemin stagé refusé : {err}"),
-                }
+            ensure_no_symlinks_under(real_root, &rel_s).map_err(|err| MaloError::InvalidPath {
+                path: strip_unsafe_display_chars(&rel_s),
+                reason: format!("chemin stagé refusé : {err}"),
             })?;
             validated.push(real_root.join(&rel_s));
         }
@@ -432,7 +430,9 @@ fn verify_manifest(real_root: &Path, findings: &mut Vec<Finding>) -> Result<bool
             severity: Severity::Critical,
             path: MANIFEST_REL_PATH.to_owned(),
             line: 1,
-            message: "Le manifeste d'intégrité ou son dossier parent est un lien symbolique (refusé).".to_owned(),
+            message:
+                "Le manifeste d'intégrité ou son dossier parent est un lien symbolique (refusé)."
+                    .to_owned(),
             fingerprint: mask_secret_fingerprint(MANIFEST_REL_PATH),
         });
         return Ok(false);
@@ -523,8 +523,7 @@ fn verify_manifest_line(
             severity: Severity::Critical,
             path: MANIFEST_REL_PATH.to_owned(),
             line: line_no,
-            message: "Empreinte, chemin ou lien symbolique invalide dans le manifeste."
-                .to_owned(),
+            message: "Empreinte, chemin ou lien symbolique invalide dans le manifeste.".to_owned(),
             fingerprint: mask_secret_fingerprint(rel_path),
         });
         return;
@@ -618,7 +617,8 @@ fn check_governance_override(text: &str, rel_path: &str, findings: &mut Vec<Find
     let norm = normalize_lf(text);
     let begin_c = norm.matches(MARKER_BEGIN).count();
     let end_c = norm.matches(MARKER_END).count();
-    let inverted = matches!((norm.find(MARKER_BEGIN), norm.find(MARKER_END)), (Some(b), Some(e)) if e < b);
+    let inverted =
+        matches!((norm.find(MARKER_BEGIN), norm.find(MARKER_END)), (Some(b), Some(e)) if e < b);
     if begin_c != end_c || begin_c > 1 || inverted {
         findings.push(Finding {
             rule_id: "MALO-GOV-002".to_owned(),

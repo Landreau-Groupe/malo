@@ -499,8 +499,8 @@ pub fn bind_unix_socket_0600(socket_path: &Path) -> Result<std::os::unix::net::U
     drop(umask_guard);
     drop(mutex_guard);
 
-    let listener = bind_res
-        .map_err(|err| MaloError::io(format!("bind socket {}", disp(socket_path)), err))?;
+    let listener =
+        bind_res.map_err(|err| MaloError::io(format!("bind socket {}", disp(socket_path)), err))?;
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
         .map_err(|err| MaloError::io("chmod 0600 socket", err))?;
     Ok(listener)
@@ -572,7 +572,11 @@ fn read_segment_state(state_path: &Path) -> Result<(u64, String)> {
 }
 
 fn write_segment_state(state_path: &Path, start_seq: u64, start_prev_hash: &str) -> Result<()> {
-    write_atomic_nofollow(state_path, &format!("{start_seq} {start_prev_hash}\n"), false)
+    write_atomic_nofollow(
+        state_path,
+        &format!("{start_seq} {start_prev_hash}\n"),
+        false,
+    )
 }
 
 /// Reads the last non-empty UTF-8 line in raw bytes (never splitting a multi-byte UTF-8 sequence
@@ -747,14 +751,7 @@ pub fn append_audit_entry_with_limit(
     )?;
 
     if meta.len() >= max_bytes && max_bytes > 0 {
-        file = rotate_audit_segment(
-            file,
-            parent,
-            audit_path,
-            state_path,
-            next_seq,
-            &prev_hash,
-        )?;
+        file = rotate_audit_segment(file, parent, audit_path, state_path, next_seq, &prev_hash)?;
     } else if !file_exists_strict(state_path)? {
         write_segment_state(state_path, start_seq, &start_prev_hash)?;
     }
@@ -918,7 +915,10 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let cfg_path = tmp.path().join("sample.toml");
         write_atomic_nofollow(&cfg_path, "schema_version = 1\n", false)?;
-        assert_eq!(read_regular_bounded(&cfg_path, 1_024)?, "schema_version = 1\n");
+        assert_eq!(
+            read_regular_bounded(&cfg_path, 1_024)?,
+            "schema_version = 1\n"
+        );
         assert!(read_regular_bounded(&cfg_path, 4).is_err());
 
         let dir = tmp.path().join("audit");
@@ -927,9 +927,17 @@ mod tests {
         let anchor_path = dir.join("audit.head");
 
         // Tiny limit forces immediate rotation before e2 and e3!
-        let e1 = append_audit_entry_with_limit(&audit_path, &state_path, &anchor_path, &ev("one"), 50)?;
-        let e2 = append_audit_entry_with_limit(&audit_path, &state_path, &anchor_path, &ev("two"), 50)?;
-        let e3 = append_audit_entry_with_limit(&audit_path, &state_path, &anchor_path, &ev("three"), 10_000)?;
+        let e1 =
+            append_audit_entry_with_limit(&audit_path, &state_path, &anchor_path, &ev("one"), 50)?;
+        let e2 =
+            append_audit_entry_with_limit(&audit_path, &state_path, &anchor_path, &ev("two"), 50)?;
+        let e3 = append_audit_entry_with_limit(
+            &audit_path,
+            &state_path,
+            &anchor_path,
+            &ev("three"),
+            10_000,
+        )?;
         assert_eq!((e1.seq, e2.seq, e3.seq), (1, 2, 3));
         assert_eq!(e2.prev_hash, e1.entry_hash);
         assert_eq!(e3.prev_hash, e2.entry_hash);

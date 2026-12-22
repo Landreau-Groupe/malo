@@ -280,11 +280,9 @@ pub fn decode_payload(payload: &[u8]) -> Result<IpcMessage> {
 
 fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
     match msg {
-        IpcMessage::StatusResponse { audit_head, .. } if !is_valid_sha256_hex(audit_head) => {
-            Err(MaloError::Ipc(
-                "audit_head invalide dans StatusResponse".to_owned(),
-            ))
-        }
+        IpcMessage::StatusResponse { audit_head, .. } if !is_valid_sha256_hex(audit_head) => Err(
+            MaloError::Ipc("audit_head invalide dans StatusResponse".to_owned()),
+        ),
         IpcMessage::ApprovalRequest(req) => {
             if req.id.is_empty() || req.id.len() > 128 {
                 return Err(MaloError::Ipc("id ApprovalRequest invalide".to_owned()));
@@ -321,9 +319,10 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
             // Reject ANSI/control/bidi characters in authoritative approval fields so display
             // sanitization can never silently truncate what the operator thinks they approve.
             for field in [req.target.as_str(), req.action.as_str()] {
-                if field.chars().any(|c| {
-                    c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c)
-                }) {
+                if field
+                    .chars()
+                    .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
+                {
                     return Err(MaloError::Ipc(
                         "caractère de contrôle/ANSI/Unicode invisible interdit dans target/action"
                             .to_owned(),
@@ -333,9 +332,9 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
             for cmd in &req.commands {
                 if cmd.is_empty()
                     || cmd.len() > 1_000
-                    || cmd.chars().any(|c| {
-                        c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c)
-                    })
+                    || cmd
+                        .chars()
+                        .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
                 {
                     return Err(MaloError::Ipc(
                         "commande invalide ou contenant des caractères cachés dans ApprovalRequest"
@@ -346,8 +345,7 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
                     && !crate::sanitize::is_strict_printable_ascii(cmd)
                 {
                     return Err(MaloError::Ipc(
-                        "commande SSH non ASCII imprimable refusée dans ApprovalRequest"
-                            .to_owned(),
+                        "commande SSH non ASCII imprimable refusée dans ApprovalRequest".to_owned(),
                     ));
                 }
             }
