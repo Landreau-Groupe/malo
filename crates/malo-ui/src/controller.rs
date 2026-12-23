@@ -580,7 +580,8 @@ pub fn wire_main_window(
         (None, None) => {}
     }
 
-    // Sync live WSLg/Wayland OS theme changes bidirectionally into the Slint UI.
+    // Sync live WSLg/Wayland OS theme changes bidirectionally into the Slint UI and wire
+    // frameless titlebar controls on WSL2 (avoids `sctk-adwaita` CSD SIGSEGV in Weston 9.0.0).
     #[cfg(target_os = "linux")]
     {
         let weak_theme = ui.as_weak();
@@ -589,6 +590,13 @@ pub fn wire_main_window(
                 w.set_dark_mode(is_dark);
             }
         });
+        if malo_os::linux::detect_wsl2() {
+            const TITLE: &str = "Malo — Suite SI de Sécurité Déterministe";
+            ui.set_show_wsl_titlebar(true);
+            ui.on_wsl_drag_window(|| crate::wayland_fallback::drag_window_by_title(TITLE));
+            ui.on_wsl_minimize_window(|| crate::wayland_fallback::minimize_window_by_title(TITLE));
+            ui.on_wsl_close_window(|| crate::wayland_fallback::close_window_by_title(TITLE));
+        }
     }
 
     // Wipe pending secret input & close any active modal pop-up when the main window closes.

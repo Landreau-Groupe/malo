@@ -597,7 +597,7 @@ mod tests {
             label: "Coffre".to_owned(),
         });
 
-        let policy = GuardPolicy::compile(&cfg, tmp.path(), &[], OsPathFlavor::Linux)?;
+        let policy = GuardPolicy::compile(&cfg, tmp.path(), &[], OsPathFlavor::current())?;
         assert!(matches!(
             policy.evaluate(&protected.join("key.txt"), AccessKind::Read),
             PolicyDecision::Protected { strict: true, .. }
@@ -638,7 +638,7 @@ mod tests {
             label: "Coffre".to_owned(),
         });
 
-        let policy = GuardPolicy::compile(&cfg, tmp.path(), &[], OsPathFlavor::Linux)?;
+        let policy = GuardPolicy::compile(&cfg, tmp.path(), &[], OsPathFlavor::current())?;
         assert!(matches!(
             policy.evaluate(&link_dir.join("../token.txt"), AccessKind::Read),
             PolicyDecision::Protected { .. }

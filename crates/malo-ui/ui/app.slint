@@ -13,6 +13,7 @@ import {
     TwSegmented3,
     TwSegmented4,
     TwSwitch,
+    WslTitleBar,
 } from "components.slint";
 export { ApprovalPopupWindow, SecretPromptWindow, SshHostPromptWindow } from "popup.slint";
 
@@ -170,6 +171,10 @@ export component MaloMainWindow inherits Window {
     callback apply-level(int);
     callback save-timeout(string);
     callback toggle-notify-before-popup(bool);
+    in property <bool> show-wsl-titlebar: false;
+    callback wsl-drag-window();
+    callback wsl-minimize-window();
+    callback wsl-close-window();
     callback trigger-popup-demo();
 
     title: "Malo — Suite SI de Sécurité Déterministe";
@@ -185,8 +190,17 @@ export component MaloMainWindow inherits Window {
         Theme.dark-mode = root.dark-mode;
     }
 
-    HorizontalLayout {
+    VerticalLayout {
         spacing: 0px;
+        if root.show-wsl-titlebar: WslTitleBar {
+            title: "Malo — Suite SI de Sécurité Déterministe";
+            drag-window => { root.wsl-drag-window(); }
+            minimize-window => { root.wsl-minimize-window(); }
+            close-window => { root.wsl-close-window(); }
+        }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
 
         // Sidebar rail (widened to 248px so active bold labels never elide)
         Rectangle {
@@ -1715,5 +1729,6 @@ export component MaloMainWindow inherits Window {
             }
             }
         }
+    }
     }
 }

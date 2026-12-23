@@ -41,6 +41,49 @@ type ThemeObserver = Box<dyn Fn(bool)>;
 
 thread_local! {
     static OS_THEME_OBSERVER: RefCell<Option<ThemeObserver>> = const { RefCell::new(None) };
+    static MANAGED_WINDOWS: RefCell<Vec<Weak<ManagedWindow>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_window_by_title(title: &str, f: impl FnOnce(&ManagedWindow)) {
+    MANAGED_WINDOWS.with(|slot| {
+        let mut list = slot.borrow_mut();
+        list.retain(|w| w.strong_count() > 0);
+        if let Some(mw) = list.iter().rev().find_map(|w| {
+            let rc = w.upgrade()?;
+            if rc.title.borrow().as_str() == title {
+                Some(rc)
+            } else {
+                None
+            }
+        }) {
+            f(&mw);
+        }
+    });
+}
+
+/// Starts an interactive compositor window move on WSL2 frameless windows matching `title`.
+pub(crate) fn drag_window_by_title(title: &str) {
+    with_window_by_title(title, |mw| {
+        if let Some(ref w) = *mw.winit_win.borrow() {
+            let _ = w.drag_window();
+        }
+    });
+}
+
+/// Minimizes the WSL2 frameless window matching `title`.
+pub(crate) fn minimize_window_by_title(title: &str) {
+    with_window_by_title(title, |mw| {
+        if let Some(ref w) = *mw.winit_win.borrow() {
+            w.set_minimized(true);
+        }
+    });
+}
+
+/// Requests fail-closed closure on the WSL2 frameless window matching `title`.
+pub(crate) fn close_window_by_title(title: &str) {
+    with_window_by_title(title, |mw| {
+        mw.window.dispatch_event(WindowEvent::CloseRequested);
+    });
 }
 
 /// Registers a callback invoked on the UI thread whenever Wayland/WSLg reports an initial OS
@@ -179,6 +222,12 @@ impl ManagedWindow {
             return true;
         }
         let (pw, ph) = self.preferred_size.get();
+        let initial_theme = if self.dark_theme.get() {
+            WinitTheme::Dark
+        } else {
+            WinitTheme::Light
+        };
+        let is_wsl2 = malo_os::linux::detect_wsl2();
         let mut attrs = WinitWindow::default_attributes()
             .with_title(self.title.borrow().clone())
             .with_name("malo", "Malo")
@@ -186,6 +235,13 @@ impl ManagedWindow {
             .with_inner_size(WinitLogicalSize::new(f64::from(pw), f64::from(ph)))
             .with_transparent(false)
             .with_visible(true);
+        // On WSLg (Weston 9.0.0 rdprail-shell), `sctk-adwaita`'s 5 CSD `wl_subsurface` buffers
+        // + `wl_shm_pool.resize()` trigger a deterministic SIGSEGV in Weston. Disable CSD on WSL2.
+        if is_wsl2 {
+            attrs = attrs
+                .with_decorations(false)
+                .with_theme(Some(initial_theme));
+        }
         if let Some((mw, mh)) = self.min_size.get() {
             attrs = attrs.with_min_inner_size(WinitLogicalSize::new(f64::from(mw), f64::from(mh)));
         }
@@ -204,13 +260,8 @@ impl ManagedWindow {
             let is_dark = matches!(os_theme, WinitTheme::Dark);
             self.dark_theme.set(is_dark);
             notify_os_theme(is_dark);
-        } else {
-            let theme = if self.dark_theme.get() {
-                WinitTheme::Dark
-            } else {
-                WinitTheme::Light
-            };
-            win_rc.set_theme(Some(theme));
+        } else if !is_wsl2 {
+            win_rc.set_theme(Some(initial_theme));
         }
         win_rc.set_ime_allowed(true);
         let scale = f64_to_f32_clamped(win_rc.scale_factor());
@@ -465,6 +516,11 @@ impl WaylandFallbackPlatform {
 impl Platform for WaylandFallbackPlatform {
     fn create_window_adapter(&self) -> std::result::Result<Rc<dyn WindowAdapter>, PlatformError> {
         let mw = ManagedWindow::new_rc();
+        MANAGED_WINDOWS.with(|slot| {
+            let mut list = slot.borrow_mut();
+            list.retain(|w| w.strong_count() > 0);
+            list.push(Rc::downgrade(&mw));
+        });
         self.state.windows.borrow_mut().push(Rc::clone(&mw));
         Ok(mw)
     }

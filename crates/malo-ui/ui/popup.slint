@@ -9,6 +9,7 @@ import {
     DangerButton,
     PrimaryButton,
     SecondaryButton,
+    WslTitleBar,
 } from "components.slint";
 
 // Encart ambre réutilisable pour afficher clairement le "Pourquoi" déclaré par l'appelant.
@@ -72,6 +73,10 @@ export component ApprovalPopupWindow inherits Window {
     changed dark-mode => { Theme.dark-mode = root.dark-mode; }
     in-out property <string> refusal-reason: "";
 
+    in property <bool> show-wsl-titlebar: false;
+    callback wsl-drag-window();
+    callback wsl-minimize-window();
+    callback wsl-close-window();
     callback decide-deny(string);
     callback decide-allow-once();
     callback decide-allow-ttl();
@@ -102,10 +107,19 @@ export component ApprovalPopupWindow inherits Window {
         }
 
         VerticalLayout {
-            padding: 22px;
-            spacing: 14px;
+            spacing: 0px;
+            if root.show-wsl-titlebar: WslTitleBar {
+                title: "Malo — Approbation requise";
+                drag-window => { root.wsl-drag-window(); }
+                minimize-window => { root.wsl-minimize-window(); }
+                close-window => { root.wsl-close-window(); }
+            }
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding: 22px;
+                spacing: 14px;
 
-            // Header moderne avec squircle sémantique
+                // Header moderne avec squircle sémantique
             HorizontalLayout {
                 spacing: 13px;
 
@@ -288,6 +302,7 @@ export component ApprovalPopupWindow inherits Window {
                     clicked => { root.decide-deny(root.refusal-reason); }
                 }
             }
+            }
         }
     }
 }
@@ -311,6 +326,10 @@ export component SecretPromptWindow inherits Window {
     in-out property <string> refusal-reason: "";
     in-out property <string> error-text: "";
 
+    in property <bool> show-wsl-titlebar: false;
+    callback wsl-drag-window();
+    callback wsl-minimize-window();
+    callback wsl-close-window();
     callback decide-deny(string);
     callback decide-use-once(string);
     callback decide-save-and-use(string);
@@ -343,10 +362,19 @@ export component SecretPromptWindow inherits Window {
         }
 
         VerticalLayout {
-            padding: 22px;
-            spacing: 14px;
+            spacing: 0px;
+            if root.show-wsl-titlebar: WslTitleBar {
+                title: "Malo — Saisie sécurisée d'un secret";
+                drag-window => { root.wsl-drag-window(); }
+                minimize-window => { root.wsl-minimize-window(); }
+                close-window => { root.wsl-close-window(); }
+            }
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding: 22px;
+                spacing: 14px;
 
-            // Header cyan / coffre
+                // Header cyan / coffre
             HorizontalLayout {
                 spacing: 13px;
 
@@ -580,6 +608,7 @@ export component SecretPromptWindow inherits Window {
                     }
                 }
             }
+            }
         }
     }
 }
@@ -605,6 +634,10 @@ export component SshHostPromptWindow inherits Window {
     in-out property <string> refusal-reason: "";
     in-out property <string> error-text: "";
 
+    in property <bool> show-wsl-titlebar: false;
+    callback wsl-drag-window();
+    callback wsl-minimize-window();
+    callback wsl-close-window();
     callback decide-deny(string);
     // (env_index, user, host, port, identity_file, ssh_password)
     callback decide-save-host(int, string, string, string, string, string);
@@ -638,10 +671,19 @@ export component SshHostPromptWindow inherits Window {
         }
 
         VerticalLayout {
-            padding: 20px;
-            spacing: 12px;
+            spacing: 0px;
+            if root.show-wsl-titlebar: WslTitleBar {
+                title: "Malo — Enregistrement d'un hôte SSH";
+                drag-window => { root.wsl-drag-window(); }
+                minimize-window => { root.wsl-minimize-window(); }
+                close-window => { root.wsl-close-window(); }
+            }
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding: 20px;
+                spacing: 12px;
 
-            // Header SSH indigo
+                // Header SSH indigo
             HorizontalLayout {
                 spacing: 13px;
 
@@ -957,6 +999,7 @@ export component SshHostPromptWindow inherits Window {
                         root.decide-deny(root.refusal-reason);
                     }
                 }
+            }
             }
         }
     }

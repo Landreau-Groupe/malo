@@ -14,6 +14,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+#[cfg(unix)]
 use std::time::Duration;
 
 use malo_core::error::{MaloError, Result};
@@ -25,6 +26,7 @@ use zeroize::Zeroizing;
 use crate::context::{AppContext, EXIT_ALERT, EXIT_OK};
 
 const MAX_ASKPASS_SERVES: usize = 3;
+#[cfg(unix)]
 const ASKPASS_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const ASKPASS_ENV_SOCK: &str = "MALO_ASKPASS_SOCK";
 const ASKPASS_ENV_TOKEN: &str = "MALO_ASKPASS_TOKEN";
@@ -253,7 +255,10 @@ fn create_private_temp_dir() -> Result<PrivateTempDir> {
     let suffix = malo_os::generate_nonce_hex()?;
     let short = suffix.get(..16).unwrap_or(&suffix);
     let path = std::env::temp_dir().join(format!("malo-ap-{short}"));
+    #[cfg(unix)]
     let mut builder = std::fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -366,8 +371,8 @@ fn serve_windows_askpass(
     secret: &Arc<Zeroizing<String>>,
     stop: &Arc<AtomicBool>,
 ) {
-    let mut served = 0_usize;
-    while !stop.load(Ordering::Acquire) && served < MAX_ASKPASS_SERVES {
+    let mut responses_sent = 0_usize;
+    while !stop.load(Ordering::Acquire) && responses_sent < MAX_ASKPASS_SERVES {
         let mut ok_served = false;
         let res = server.accept_one(|conn, _pid| {
             if stop.load(Ordering::Acquire) {
@@ -392,7 +397,7 @@ fn serve_windows_askpass(
             break;
         }
         if ok_served {
-            served = served.saturating_add(1);
+            responses_sent = responses_sent.saturating_add(1);
         }
     }
 }

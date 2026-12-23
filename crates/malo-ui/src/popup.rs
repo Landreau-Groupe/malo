@@ -90,6 +90,14 @@ where
     F: Fn(ApprovalResponse) + 'static,
 {
     let win = ApprovalPopupWindow::new().map_err(|err| format!("échec init Slint : {err}"))?;
+    #[cfg(target_os = "linux")]
+    if malo_os::linux::detect_wsl2() {
+        const TITLE: &str = "Malo — Approbation requise";
+        win.set_show_wsl_titlebar(true);
+        win.on_wsl_drag_window(|| crate::wayland_fallback::drag_window_by_title(TITLE));
+        win.on_wsl_minimize_window(|| crate::wayland_fallback::minimize_window_by_title(TITLE));
+        win.on_wsl_close_window(|| crate::wayland_fallback::close_window_by_title(TITLE));
+    }
     populate_popup_window(&win, req);
 
     let timeout_secs = req.timeout_seconds;

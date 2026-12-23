@@ -624,3 +624,97 @@ export component PageHeader inherits HorizontalLayout {
         }
     }
 }
+
+// Barre de titre intégrée ultra-sobre (utilisée uniquement sous WSL2 pour éviter les 5
+// sous-surfaces CSD de `sctk-adwaita` qui font crasher Weston 9.0.0 avec SIGSEGV).
+export component WslTitleBar inherits Rectangle {
+    in property <string> title: "Malo";
+    callback drag-window();
+    callback minimize-window();
+    callback close-window();
+
+    height: 34px;
+    background: Theme.surface-top;
+
+    HorizontalLayout {
+        spacing: 0px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            background: transparent;
+            TouchArea {
+                mouse-cursor: default;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                        root.drag-window();
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 12px;
+                spacing: 8px;
+                alignment: start;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: Theme.accent;
+                    }
+                }
+                Text {
+                    text: root.title;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Minimize
+        min-btn := Rectangle {
+            width: 40px;
+            background: min-ta.has-hover ? Theme.surface-hover : transparent;
+            min-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.minimize-window(); }
+            }
+            Rectangle {
+                x: 15px;
+                y: 17px;
+                width: 10px;
+                height: 1.5px;
+                background: Theme.text-secondary;
+            }
+        }
+
+        // Close (pure geometric diagonal strokes via rotated rectangles)
+        close-btn := Rectangle {
+            width: 40px;
+            background: close-ta.has-hover ? Theme.danger-solid : transparent;
+            close-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.close-window(); }
+            }
+            Text {
+                text: "×";
+                color: close-ta.has-hover ? #FFFFFF : Theme.text-secondary;
+                font-size: 16px;
+                font-weight: 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.border-subtle;
+    }
+}

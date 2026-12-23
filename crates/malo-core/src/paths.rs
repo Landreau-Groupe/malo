@@ -735,23 +735,26 @@ mod tests {
         std::os::unix::fs::symlink(&vault_sub, &link_dir)?;
 
         // `<symlink>/../secret.env` MUST resolve to `<tmp>/vault/secret.env`, NOT `<tmp>/work/secret.env`!
-        let resolved =
-            canonicalize_best_effort(&link_dir.join("../secret.env"), OsPathFlavor::Linux)?;
-        assert_eq!(resolved, real_secret);
+        let flavor = OsPathFlavor::current();
+        let expected_secret = std::fs::canonicalize(&real_secret)?;
+        let resolved = canonicalize_best_effort(&link_dir.join("../secret.env"), flavor)?;
+        assert_eq!(resolved, expected_secret);
 
         // Dangling symlink pointing to non-existent file inside vault!
         let missing_secret = tmp.path().join("vault").join("new_secret.env");
+        let expected_missing =
+            std::fs::canonicalize(tmp.path().join("vault"))?.join("new_secret.env");
         let dangling = work.join("innocent");
         std::os::unix::fs::symlink(&missing_secret, &dangling)?;
-        let resolved_dangling = canonicalize_best_effort(&dangling, OsPathFlavor::Linux)?;
-        assert_eq!(resolved_dangling, missing_secret);
+        let resolved_dangling = canonicalize_best_effort(&dangling, flavor)?;
+        assert_eq!(resolved_dangling, expected_missing);
 
         // Symlink loop must fail closed!
         let a = work.join("loop_a");
         let b = work.join("loop_b");
         std::os::unix::fs::symlink(&b, &a)?;
         std::os::unix::fs::symlink(&a, &b)?;
-        assert!(canonicalize_best_effort(&a, OsPathFlavor::Linux).is_err());
+        assert!(canonicalize_best_effort(&a, flavor).is_err());
         Ok(())
     }
 
