@@ -68,7 +68,7 @@ pub struct GuardPolicy {
 }
 
 /// Returns immutable OS anti-deadlock exclusions for the selected platform.
-/// Note: `/proc` is intentionally NOT broadly excluded; `FAN_MARK_MOUNT` must never target `procfs`.
+/// Note: `/proc` is intentionally NOT broadly excluded; `FAN_MARK_FILESYSTEM` must never target `procfs`.
 #[must_use]
 pub fn immutable_os_exclusions(flavor: OsPathFlavor) -> Vec<PathBuf> {
     match flavor {

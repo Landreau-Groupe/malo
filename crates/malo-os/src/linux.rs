@@ -320,8 +320,8 @@ pub fn extract_safe_display_env(pid: u32, caller_uid: u32) -> Vec<(String, Strin
     if file.take(262_144).read_to_end(&mut raw).is_err() {
         return Vec::new();
     }
-    let expected_runtime = format!("/run/user/{caller_uid}");
     let mut out = Vec::new();
+    let is_wsl2 = detect_wsl2();
     let mut seen_display = false;
     let mut seen_wayland = false;
     let mut seen_runtime = false;
@@ -342,7 +342,9 @@ pub fn extract_safe_display_env(pid: u32, caller_uid: u32) -> Vec<(String, Strin
                 seen_wayland = true;
                 out.push((k.to_owned(), v.to_owned()));
             }
-            "XDG_RUNTIME_DIR" if !seen_runtime && v == expected_runtime => {
+            "XDG_RUNTIME_DIR"
+                if !seen_runtime && is_allowed_runtime_dir_for_uid(v, caller_uid, is_wsl2) =>
+            {
                 seen_runtime = true;
                 out.push((k.to_owned(), v.to_owned()));
             }
@@ -356,6 +358,39 @@ pub fn extract_safe_display_env(pid: u32, caller_uid: u32) -> Vec<(String, Strin
         }
     }
     out
+}
+
+/// Validates `XDG_RUNTIME_DIR` for a target user UID.
+/// Standard Linux accepts only `/run/user/<uid>`. On WSL2 (`WSLg`) only, `/mnt/wslg/runtime-dir`
+/// is also accepted when every path component is a real non-symlink directory and the leaf is
+/// owned by `uid` or `root` (note: `WSLg` mounts `/mnt/wslg/runtime-dir` with mode `0777`, an
+/// inherent `WSLg` limitation documented in `docs/INSTALL_LEVEL3.md`).
+fn is_allowed_runtime_dir_for_uid(val: &str, uid: u32, is_wsl2: bool) -> bool {
+    if val == format!("/run/user/{uid}") {
+        return true;
+    }
+    if is_wsl2 && val == "/mnt/wslg/runtime-dir" {
+        return is_valid_wslg_runtime_dir(uid);
+    }
+    false
+}
+
+fn is_valid_wslg_runtime_dir(expected_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    for component in ["/mnt", "/mnt/wslg"] {
+        let Ok(meta) = std::fs::symlink_metadata(component) else {
+            return false;
+        };
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    let Ok(leaf) = std::fs::symlink_metadata("/mnt/wslg/runtime-dir") else {
+        return false;
+    };
+    leaf.file_type().is_dir()
+        && !leaf.file_type().is_symlink()
+        && (leaf.uid() == expected_uid || leaf.uid() == 0)
 }
 
 fn is_valid_xauthority_for_uid(path: &Path, expected_uid: u32) -> bool {
@@ -767,16 +802,18 @@ impl FanotifyGuard {
         Ok(())
     }
 
-    /// Marks the mountpoint containing `path` directly on its verified `O_RDONLY | O_NOFOLLOW`
-    /// descriptor (`pathname == NULL`, zero path TOCTOU, non-`O_PATH`) and returns `st.st_dev`.
+    /// Marks the filesystem superblock containing `path` directly on its verified
+    /// `O_RDONLY | O_NOFOLLOW` descriptor (`pathname == NULL`, zero path TOCTOU, non-`O_PATH`) and
+    /// returns `st.st_dev`. Uses `FAN_MARK_FILESYSTEM` (Linux >= 4.20) so events stay visible across
+    /// private mount namespaces created by systemd `ProtectSystem=strict` / `ProtectHome=read-only`.
     ///
     /// # Errors
     /// Returns an error if `path` is a symlink, forbidden path, pseudo-FS, or `fanotify_mark` fails.
     pub fn mark_mount(&self, path: &Path, extra_exclusions: &[PathBuf]) -> Result<u64> {
         let (check_fd, st) = Self::open_verified_mark_fd(path, extra_exclusions)?;
-        let flags = libc::FAN_MARK_ADD | libc::FAN_MARK_MOUNT | libc::FAN_MARK_DONT_FOLLOW;
+        let flags = libc::FAN_MARK_ADD | libc::FAN_MARK_FILESYSTEM | libc::FAN_MARK_DONT_FOLLOW;
         // SAFETY: `self.fd` and `check_fd` are live non-`O_PATH` descriptors; `pathname == NULL`
-        // marks the exact mount backing `check_fd` without re-traversing path components.
+        // marks the exact filesystem superblock backing `check_fd` without re-traversing paths.
         let rc = unsafe {
             libc::fanotify_mark(
                 self.fd.as_raw_fd(),
@@ -789,7 +826,7 @@ impl FanotifyGuard {
         if rc != 0 {
             return Err(MaloError::io(
                 format!(
-                    "fanotify_mark FAN_MARK_MOUNT {}",
+                    "fanotify_mark FAN_MARK_FILESYSTEM {}",
                     strip_unsafe_display_chars(&path.display().to_string())
                 ),
                 std::io::Error::last_os_error(),
@@ -1052,7 +1089,7 @@ fn filter_validated_display_env(
             }
             "XDG_RUNTIME_DIR" if !seen_runtime => {
                 let valid = if let Some((uid, _)) = target_uid_gid {
-                    val == format!("/run/user/{uid}")
+                    is_allowed_runtime_dir_for_uid(val, uid, detect_wsl2())
                 } else {
                     malo_core::paths::validate_xdg_abs_path(
                         val,
@@ -1334,5 +1371,38 @@ mod tests {
         assert!(FanotifyGuard::open_verified_mark_fd(Path::new("/proc/version"), &[]).is_err());
         assert!(FanotifyGuard::open_verified_mark_fd(Path::new("/"), &[]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn wslg_runtime_dir_is_strictly_gated_on_wsl2_and_uid() {
+        let uid = get_euid();
+        assert!(is_allowed_runtime_dir_for_uid(
+            &format!("/run/user/{uid}"),
+            uid,
+            false
+        ));
+        assert!(!is_allowed_runtime_dir_for_uid(
+            "/mnt/wslg/runtime-dir",
+            uid,
+            false
+        ));
+        assert!(!is_allowed_runtime_dir_for_uid("/tmp", uid, true));
+        assert!(!is_allowed_runtime_dir_for_uid(
+            "/mnt/wslg/runtime-dir/extra",
+            uid,
+            true
+        ));
+        assert!(!is_allowed_runtime_dir_for_uid(
+            &format!("/run/user/{}", uid.saturating_add(1)),
+            uid,
+            true
+        ));
+        if detect_wsl2() && Path::new("/mnt/wslg/runtime-dir").is_dir() {
+            assert!(is_allowed_runtime_dir_for_uid(
+                "/mnt/wslg/runtime-dir",
+                uid,
+                true
+            ));
+        }
     }
 }

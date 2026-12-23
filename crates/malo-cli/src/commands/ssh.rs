@@ -586,6 +586,34 @@ fn split_command_groups(raw_args: &[String]) -> Result<Vec<String>> {
 
 #[allow(
     clippy::print_stderr,
+    reason = "affichage déterministe d'un blocage SSH et de ses alternatives sûres"
+)]
+pub(crate) fn print_ssh_blocked(
+    ctx: &AppContext,
+    label: &str,
+    host_alias: &str,
+    reason: &str,
+    commands: &[String],
+) {
+    eprintln!("{label} : {}", strip_unsafe_display_chars(reason));
+    if reason.to_ascii_lowercase().contains("hôte ssh inconnu") {
+        eprintln!(
+            "Config active : {}",
+            crate::context::safe_disp(&ctx.paths.config_file)
+        );
+    }
+    let alts =
+        malo_core::ssh::suggest_ssh_alternatives(&ctx.config.ssh, host_alias, reason, commands);
+    if !alts.is_empty() {
+        eprintln!("[ALTERNATIVES SÛRES]");
+        for alt in alts {
+            eprintln!("  - {alt}");
+        }
+    }
+}
+
+#[allow(
+    clippy::print_stderr,
     reason = "retour de blocage ou refus humain lors de l'enregistrement interactif d'un hôte SSH"
 )]
 fn ensure_host_registered_if_needed(
@@ -614,7 +642,7 @@ fn ensure_host_registered_if_needed(
             ) {
                 eprintln!("ALERTE audit : {}", safe_err(&err));
             }
-            eprintln!("malo ssh BLOQUÉ : {}", strip_unsafe_display_chars(&reason));
+            print_ssh_blocked(ctx, "malo ssh BLOQUÉ", &args.host, &reason, commands);
             return Ok(Some(EXIT_ALERT));
         }
     };
@@ -683,10 +711,7 @@ fn evaluate_batch_for_targets(
                         eprintln!("ALERTE audit : {}", safe_err(&err));
                     }
                 }
-                #[allow(clippy::print_stderr, reason = "sortie de blocage SSH CLI")]
-                {
-                    eprintln!("malo ssh BLOQUÉ : {}", strip_unsafe_display_chars(&why));
-                }
+                print_ssh_blocked(ctx, "malo ssh BLOQUÉ", &host.alias, &why, commands);
                 return Err(EXIT_ALERT);
             }
             SshFilterOutcome::AllowedForApproval(req) => prepared_batch.push(req),
@@ -704,7 +729,7 @@ fn run_exec(ctx: &mut AppContext, args: &SshExecArgs) -> Result<i32> {
     let commands = match split_command_groups(&args.raw_args) {
         Ok(cmds) => cmds,
         Err(err) => {
-            eprintln!("malo ssh BLOQUÉ : {}", safe_err(&err));
+            print_ssh_blocked(ctx, "malo ssh BLOQUÉ", &args.host, &safe_err(&err), &[]);
             return Ok(EXIT_ALERT);
         }
     };
@@ -715,7 +740,13 @@ fn run_exec(ctx: &mut AppContext, args: &SshExecArgs) -> Result<i32> {
     let targets: Vec<SshHost> = match resolve_host_selectors(&ctx.config.ssh, &args.host) {
         Ok(list) => list.into_iter().cloned().collect(),
         Err(err) => {
-            eprintln!("malo ssh BLOQUÉ : {}", safe_err(&err));
+            print_ssh_blocked(
+                ctx,
+                "malo ssh BLOQUÉ",
+                &args.host,
+                &safe_err(&err),
+                &commands,
+            );
             return Ok(EXIT_ALERT);
         }
     };

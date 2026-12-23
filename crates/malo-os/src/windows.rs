@@ -979,9 +979,15 @@ impl WindowsNamedPipeServer {
 fn verify_named_pipe_server_identity(handle: HANDLE) -> Result<()> {
     let expected_user_sid = current_user_sid_string()?;
     let pipe_owner_sid = owner_sid_of_handle(handle, SE_KERNEL_OBJECT)?;
-    if pipe_owner_sid != expected_user_sid && pipe_owner_sid != LOCAL_SYSTEM_SID {
+    // Elevated admin tokens (e.g. Windows Administrators / CI runners) default newly created
+    // kernel object owners to `BUILTIN\Administrators` (`S-1-5-32-544`), matching the kill-switch
+    // owner check above. Unprivileged squatters cannot produce any of these three owner SIDs.
+    if pipe_owner_sid != expected_user_sid
+        && pipe_owner_sid != LOCAL_SYSTEM_SID
+        && pipe_owner_sid != BUILTIN_ADMINS_SID
+    {
         return Err(MaloError::Policy(format!(
-            "serveur Named Pipe non fiable (propriétaire {pipe_owner_sid}, attendu {expected_user_sid} ou {LOCAL_SYSTEM_SID})"
+            "serveur Named Pipe non fiable (propriétaire {pipe_owner_sid}, attendu {expected_user_sid}, {LOCAL_SYSTEM_SID} ou {BUILTIN_ADMINS_SID})"
         )));
     }
     let mut server_pid = 0_u32;

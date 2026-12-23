@@ -752,7 +752,7 @@ fn run_level3_daemon(ctx: &AppContext) -> Result<i32> {
     let mut last_ks_log: Option<Instant> = None;
 
     println!(
-        "Démon Malo Niveau 3 actif (fanotify FAN_OPEN_PERM | FAN_MARK_MOUNT, {mounted_count} point(s) de montage marqué(s) — couvre aussi les sous-dossiers créés à chaud et `protected_files` sur ces montages)."
+        "Démon Malo Niveau 3 actif (fanotify FAN_OPEN_PERM | FAN_MARK_FILESYSTEM, {mounted_count} système(s) de fichiers marqué(s) — couvre les espaces de montage hôte, les sous-dossiers créés à chaud et `protected_files`)."
     );
     loop {
         let ks = malo_os::check_killswitch_level3();

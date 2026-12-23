@@ -69,7 +69,7 @@ pub fn require_existing_config_override(ctx: &AppContext) -> Result<()> {
 }
 
 /// Prints the fail-closed human denial/timeout reason AND an explicit deterministic directive for
-/// calling AI assistants so they never loop on prompts when the human is not ready.
+/// calling AI assistants (never loop on prompts + concrete non-blocking alternatives).
 #[allow(
     clippy::print_stderr,
     reason = "directive agent IA déterministe sur stderr"
@@ -101,6 +101,24 @@ pub fn print_human_denial_for_agent(kind: &str, target: &str, why: &str) {
         eprintln!(
             "[DIRECTIVE AGENT IA] Action refusée par l'humain pour {kind} ('{clean_target}'). Arrêtez cette action sans insister et respectez le motif indiqué."
         );
+    }
+    eprintln!("[ALTERNATIVES] {}", denial_alternatives_for_kind(kind));
+}
+
+fn denial_alternatives_for_kind(kind: &str) -> &'static str {
+    let lower = kind.to_ascii_lowercase();
+    if lower.contains("enregistrer l'hôte") {
+        "vérifiez les alias déjà déclarés avec `malo ssh host list`, travaillez sur les tâches locales indépendantes, ou invitez l'humain à enregistrer l'hôte via `malo gui` / `malo ssh host add`."
+    } else if lower.contains("ssh")
+        || lower.contains("tunnel")
+        || lower.contains("scp")
+        || lower.contains("connectivité")
+    {
+        "vérifiez les alias autorisés (`malo ssh host list`), diagnostiquez en local sans réseau, utilisez une autre voie autorisée (`malo ssh cp`, `malo ssh tunnel` ou `malo ssh ping`), ou fournissez la commande exacte à l'humain pour exécution directe."
+    } else if lower.contains("secret") || lower.contains("coffre") {
+        "vérifiez les noms déjà disponibles avec `malo vault list`, poursuivez tout ce qui est possible en local/hors-ligne (code, build, tests, commit local), ou préparez la commande exacte `malo vault exec` en attendant la disponibilité de l'humain."
+    } else {
+        "poursuivez sur les tâches locales indépendantes ou proposez à l'humain la commande exacte à exécuter manuellement lorsqu'il sera prêt."
     }
 }
 

@@ -1,5 +1,5 @@
 //! Générateurs de scripts d'installation manuelle Niveau 3 (jamais exécutés automatiquement).
-//! Zéro `curl | sh`, zéro `base64 -d | bash`, zéro `eval`, zéro `powershell -EncodedCommand`.
+//! Zéro téléchargement pipé vers un shell, zéro décodage encodé vers un interpréteur, zéro `eval`, zéro commande PowerShell encodée.
 
 use malo_core::error::{MaloError, Result};
 use malo_core::sanitize::is_strict_printable_ascii;
@@ -83,9 +83,12 @@ IPAddressDeny=any
 LockPersonality=yes
 # Note : PrivateTmp reste désactivé afin que `/tmp/.X11-unix` reste joignable pour `malo popup` X11.
 UMask=0077
-# CAP_SYS_ADMIN requis pour fanotify FAN_OPEN_PERM ; CAP_SETUID/CAP_SETGID uniquement si ce démon
-# spawn directement malo popup avec abaissement de privilèges.
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID
+# Moindre privilège :
+# - CAP_SYS_ADMIN : requis pour fanotify FAN_OPEN_PERM | FAN_MARK_FILESYSTEM (traverse Protect*).
+# - CAP_DAC_READ_SEARCH : lecture/traversée des dossiers protégés utilisateur en 0700.
+# - CAP_SYS_PTRACE : lecture de /proc/<pid>/environ (0400) pour transmettre DISPLAY/WAYLAND_DISPLAY.
+# - CAP_SETUID/CAP_SETGID : abaissement de privilèges avant de lancer malo popup.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_SETUID CAP_SETGID
 
 [Install]
 WantedBy=multi-user.target
@@ -189,6 +192,8 @@ mod tests {
         }
         assert!(linux.contains("RestrictAddressFamilies=AF_UNIX"));
         assert!(linux.contains("IPAddressDeny=any"));
+        assert!(linux.contains("CAP_DAC_READ_SEARCH"));
+        assert!(linux.contains("CAP_SYS_PTRACE"));
         assert!(linux.contains("CAP_SETUID"));
         assert!(win.contains("$LASTEXITCODE"));
         assert!(win.contains("/save"));

@@ -484,6 +484,41 @@ fn dispatch_approval_request(req: &ApprovalRequest) -> Result<ApprovalResponse> 
     }
 }
 
+fn block_ssh_op(ctx: &AppContext, label: &str, alias: &str, reason: &str) -> i32 {
+    crate::commands::ssh::print_ssh_blocked(ctx, label, alias, reason, &[]);
+    EXIT_ALERT
+}
+
+fn exec_openssh_with_host_secret(
+    ctx: &AppContext,
+    host_alias: &str,
+    unix_bin: &str,
+    win_bin: &str,
+    argv: &[String],
+    err_label: &str,
+) -> Result<i32> {
+    let bin = openssh_bin_path(unix_bin, win_bin);
+    let mut cmd = Command::new(&bin);
+    cmd.args(argv);
+    let _askpass = match ctx
+        .config
+        .ssh
+        .hosts
+        .iter()
+        .find(|h| h.alias == host_alias)
+        .and_then(|h| h.password_secret.as_deref())
+    {
+        Some(sec) => {
+            let guard = crate::commands::ssh_askpass::AskpassGuard::start_for_secret(ctx, sec)?;
+            guard.apply_to(&mut cmd);
+            Some(guard)
+        }
+        None => None,
+    };
+    let status = cmd.status().map_err(|err| MaloError::io(err_label, err))?;
+    Ok(status.code().unwrap_or(EXIT_ALERT))
+}
+
 #[allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -499,16 +534,20 @@ pub fn run_connect(ctx: &AppContext, args: &SshConnectArgs) -> Result<i32> {
     let host = match resolve_host_exact_or_prefix(&ctx.config.ssh, &args.alias) {
         Ok(h) => h,
         Err(err) => {
-            eprintln!("malo ssh connect BLOQUÉ : {}", safe_err(&err));
-            return Ok(EXIT_ALERT);
+            return Ok(block_ssh_op(
+                ctx,
+                "malo ssh connect BLOQUÉ",
+                &args.alias,
+                &safe_err(&err),
+            ));
         }
     };
     if host.environment.is_prod() {
-        eprintln!(
-            "malo ssh BLOQUÉ : session interactive refusée par défaut sur l'hôte PROD '{}'.",
+        let msg = format!(
+            "session interactive refusée par défaut sur l'hôte PROD '{}'.",
             strip_unsafe_display_chars(&host.alias)
         );
-        return Ok(EXIT_ALERT);
+        return Ok(block_ssh_op(ctx, "malo ssh BLOQUÉ", &host.alias, &msg));
     }
     let ssh_cmd = build_host_ssh_argv(&ctx.config.ssh, host, true)?;
     let preview = format!("ssh {}", ssh_cmd.join(" "));
@@ -796,8 +835,12 @@ pub fn run_cp(ctx: &AppContext, args: &SshCpArgs) -> Result<i32> {
     let op = match build_scp_operation(&ctx.config.ssh, &args.src, &args.dst) {
         Ok(op) => op,
         Err(err) => {
-            eprintln!("malo ssh cp BLOQUÉ : {}", safe_err(&err));
-            return Ok(EXIT_ALERT);
+            return Ok(block_ssh_op(
+                ctx,
+                "malo ssh cp BLOQUÉ",
+                "<alias>",
+                &safe_err(&err),
+            ));
         }
     };
     let preview = strip_unsafe_display_chars(&format!("scp {}", op.argv.join(" ")));
@@ -896,15 +939,23 @@ pub fn run_tunnel(ctx: &AppContext, args: &SshTunnelArgs) -> Result<i32> {
     let host = match resolve_host_exact_or_prefix(&ctx.config.ssh, &args.alias) {
         Ok(h) => h,
         Err(err) => {
-            eprintln!("malo ssh tunnel BLOQUÉ : {}", safe_err(&err));
-            return Ok(EXIT_ALERT);
+            return Ok(block_ssh_op(
+                ctx,
+                "malo ssh tunnel BLOQUÉ",
+                &args.alias,
+                &safe_err(&err),
+            ));
         }
     };
     let op = match build_tunnel_operation(&ctx.config.ssh, host, &args.spec) {
         Ok(op) => op,
         Err(err) => {
-            eprintln!("malo ssh tunnel BLOQUÉ : {}", safe_err(&err));
-            return Ok(EXIT_ALERT);
+            return Ok(block_ssh_op(
+                ctx,
+                "malo ssh tunnel BLOQUÉ",
+                &host.alias,
+                &safe_err(&err),
+            ));
         }
     };
     let preview = format!("ssh {}", op.argv.join(" "));
@@ -964,28 +1015,14 @@ pub fn run_tunnel(ctx: &AppContext, args: &SshTunnelArgs) -> Result<i32> {
         AuditRisk::High,
         &format!("tunnel {} approuvé", op.forward_spec),
     )?;
-    let bin = openssh_bin_path("/usr/bin/ssh", r"C:\Windows\System32\OpenSSH\ssh.exe");
-    let mut cmd = Command::new(&bin);
-    cmd.args(&op.argv);
-    let _askpass = match ctx
-        .config
-        .ssh
-        .hosts
-        .iter()
-        .find(|h| h.alias == op.host_alias)
-        .and_then(|h| h.password_secret.as_deref())
-    {
-        Some(sec) => {
-            let guard = crate::commands::ssh_askpass::AskpassGuard::start_for_secret(ctx, sec)?;
-            guard.apply_to(&mut cmd);
-            Some(guard)
-        }
-        None => None,
-    };
-    let status = cmd
-        .status()
-        .map_err(|err| MaloError::io("lancement tunnel OpenSSH", err))?;
-    Ok(status.code().unwrap_or(EXIT_ALERT))
+    exec_openssh_with_host_secret(
+        ctx,
+        &op.host_alias,
+        "/usr/bin/ssh",
+        r"C:\Windows\System32\OpenSSH\ssh.exe",
+        &op.argv,
+        "lancement tunnel OpenSSH",
+    )
 }
 
 #[allow(
@@ -1003,15 +1040,23 @@ pub fn run_copy_id(ctx: &AppContext, args: &SshCopyIdArgs) -> Result<i32> {
     let host = match resolve_host_exact_or_prefix(&ctx.config.ssh, &args.alias) {
         Ok(h) => h,
         Err(err) => {
-            eprintln!("malo ssh copy-id BLOQUÉ : {}", safe_err(&err));
-            return Ok(EXIT_ALERT);
+            return Ok(block_ssh_op(
+                ctx,
+                "malo ssh copy-id BLOQUÉ",
+                &args.alias,
+                &safe_err(&err),
+            ));
         }
     };
     let copy_cmd = match build_copy_id_argv(&ctx.config.ssh, host) {
         Ok(a) => a,
         Err(err) => {
-            eprintln!("malo ssh copy-id BLOQUÉ : {}", safe_err(&err));
-            return Ok(EXIT_ALERT);
+            return Ok(block_ssh_op(
+                ctx,
+                "malo ssh copy-id BLOQUÉ",
+                &host.alias,
+                &safe_err(&err),
+            ));
         }
     };
     let preview = format!("ssh-copy-id {}", copy_cmd.join(" "));
@@ -1071,24 +1116,14 @@ pub fn run_copy_id(ctx: &AppContext, args: &SshCopyIdArgs) -> Result<i32> {
         AuditRisk::High,
         "ssh-copy-id approuvé",
     )?;
-    let bin = openssh_bin_path(
+    exec_openssh_with_host_secret(
+        ctx,
+        &host.alias,
         "/usr/bin/ssh-copy-id",
         r"C:\Windows\System32\OpenSSH\ssh-copy-id.exe",
-    );
-    let mut cmd = Command::new(&bin);
-    cmd.args(&copy_cmd);
-    let _askpass = match host.password_secret.as_deref() {
-        Some(sec) => {
-            let guard = crate::commands::ssh_askpass::AskpassGuard::start_for_secret(ctx, sec)?;
-            guard.apply_to(&mut cmd);
-            Some(guard)
-        }
-        None => None,
-    };
-    let status = cmd
-        .status()
-        .map_err(|err| MaloError::io("lancement ssh-copy-id", err))?;
-    Ok(status.code().unwrap_or(EXIT_ALERT))
+        &copy_cmd,
+        "lancement ssh-copy-id",
+    )
 }
 
 #[allow(clippy::print_stdout, reason = "sortie CLI `malo ssh log`")]
