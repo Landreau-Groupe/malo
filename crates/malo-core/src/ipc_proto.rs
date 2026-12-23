@@ -28,6 +28,10 @@ pub enum ApprovalKind {
     /// Human-approved PROD SSH execution (opt-in `ssh.allow_prod_approved`, critical red UI,
     /// doubled countdown, mandatory checkbox, strictly zero TTL).
     ProdSshExec,
+    /// Human-approved advanced SSH command bypassing the strict lexical filter (opt-in
+    /// `ssh.allow_raw_approved`, critical red UI, doubled countdown, mandatory checkbox,
+    /// strictly zero TTL; still blocks non-ASCII/ANSI/bidi and opaque encoded payloads).
+    RawSshExec,
     /// Human-approved local `sudo -A -k` execution (opt-in `sudo.allow_sudo_approved`, critical
     /// red UI, doubled countdown, mandatory checkbox, strictly zero TTL, blind vault askpass).
     SudoExec,
@@ -40,7 +44,7 @@ pub enum ApprovalKind {
 impl ApprovalKind {
     #[must_use]
     pub const fn is_critical(self) -> bool {
-        matches!(self, Self::ProdSshExec | Self::SudoExec)
+        matches!(self, Self::ProdSshExec | Self::RawSshExec | Self::SudoExec)
     }
 }
 
@@ -630,6 +634,7 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
         req.kind,
         ApprovalKind::SshExec
             | ApprovalKind::ProdSshExec
+            | ApprovalKind::RawSshExec
             | ApprovalKind::SudoExec
             | ApprovalKind::SshOp
             | ApprovalKind::VaultExec
@@ -674,6 +679,7 @@ fn validate_approval_commands(req: &ApprovalRequest) -> Result<()> {
         req.kind,
         ApprovalKind::SshExec
             | ApprovalKind::ProdSshExec
+            | ApprovalKind::RawSshExec
             | ApprovalKind::SudoExec
             | ApprovalKind::SshOp
     ) && total_cmd_bytes > HARD_MAX_SSH_TOTAL_CHARS
@@ -703,7 +709,10 @@ fn validate_approval_commands(req: &ApprovalRequest) -> Result<()> {
         }
         if matches!(
             req.kind,
-            ApprovalKind::SshExec | ApprovalKind::ProdSshExec | ApprovalKind::SudoExec
+            ApprovalKind::SshExec
+                | ApprovalKind::ProdSshExec
+                | ApprovalKind::RawSshExec
+                | ApprovalKind::SudoExec
         ) && !crate::sanitize::is_strict_printable_ascii(cmd)
         {
             return Err(MaloError::Ipc(
@@ -984,7 +993,11 @@ mod tests {
 
     #[test]
     fn validates_critical_approval_requests_zero_ttl_and_doubled_timeout() -> TestResult {
-        for kind in [ApprovalKind::ProdSshExec, ApprovalKind::SudoExec] {
+        for kind in [
+            ApprovalKind::ProdSshExec,
+            ApprovalKind::RawSshExec,
+            ApprovalKind::SudoExec,
+        ] {
             let ok_req = ApprovalRequest {
                 version: IPC_PROTOCOL_VERSION,
                 id: "crit-1".to_owned(),

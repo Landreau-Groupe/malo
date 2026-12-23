@@ -14,7 +14,7 @@ use malo_core::ipc_proto::{
 use malo_core::sanitize::{sanitize_log_field, strip_unsafe_display_chars};
 use malo_core::ssh::{
     MAX_CALLER_REASON_BYTES, SshFilterOutcome, SshPreparedRequest, evaluate_ssh_for_host,
-    validate_single_command,
+    validate_raw_approved_command, validate_single_command,
 };
 use malo_core::ssh_ops::{resolve_host_exact_or_prefix, resolve_host_selectors};
 use zeroize::Zeroizing;
@@ -551,10 +551,19 @@ fn precheck_commands_for_missing_host(
     }
     for (idx, raw) in commands.iter().enumerate() {
         if let Err(err) = validate_single_command(raw) {
-            return Err(format!(
-                "commande #{} bloquée : {err}",
-                idx.saturating_add(1)
-            ));
+            if ctx.config.ssh.allow_raw_approved {
+                if let Err(raw_err) = validate_raw_approved_command(raw) {
+                    return Err(format!(
+                        "commande #{} bloquée (même en mode raw approuvé) : {raw_err}",
+                        idx.saturating_add(1)
+                    ));
+                }
+            } else {
+                return Err(format!(
+                    "commande #{} bloquée : {err}",
+                    idx.saturating_add(1)
+                ));
+            }
         }
     }
     let preview = commands.join(" && ");
@@ -835,6 +844,10 @@ fn combine_approval_request(
         .map(|p| p.overall_risk)
         .max()
         .unwrap_or(first.overall_risk);
+    combined.requires_critical_popup = prepared_batch.iter().any(|p| p.requires_critical_popup);
+    if prepared_batch.iter().any(|p| p.environment.is_prod()) {
+        combined.environment = Environment::Prod;
+    }
     combined
 }
 
@@ -894,10 +907,15 @@ fn execute_approved_batch(
 #[allow(clippy::print_stdout, reason = "résumé dry-run SSH")]
 fn print_prepared_summary(prepared: &SshPreparedRequest, exec_argv: &[String]) {
     println!(
-        "Hôte : {} [{}] · risque global : {}",
+        "Hôte : {} [{}] · risque global : {}{}",
         strip_unsafe_display_chars(&prepared.host_alias),
         prepared.environment.as_str(),
-        prepared.overall_risk.label_fr()
+        prepared.overall_risk.label_fr(),
+        if prepared.requires_critical_popup {
+            " · FENÊTRE CRITIQUE ROUGE (timer doublé, 0 TTL)"
+        } else {
+            ""
+        }
     );
     for cmd in &prepared.commands {
         println!(
@@ -973,21 +991,25 @@ fn build_ssh_exec_approval_request(
     id: String,
     nonce: String,
     is_prod_critical: bool,
+    is_raw_critical: bool,
     timeout_secs: u64,
 ) -> ApprovalRequest {
     let self_info = malo_os::read_process_info(std::process::id());
+    let is_critical = is_prod_critical || is_raw_critical;
     ApprovalRequest {
         version: IPC_PROTOCOL_VERSION,
         id,
         nonce,
         kind: if is_prod_critical {
             ApprovalKind::ProdSshExec
+        } else if is_raw_critical {
+            ApprovalKind::RawSshExec
         } else {
             ApprovalKind::SshExec
         },
         target: prepared.host_alias.clone(),
         action: format!("ssh [{}]", prepared.environment.as_str()),
-        risk: if is_prod_critical {
+        risk: if is_critical {
             malo_core::ssh::RiskLevel::Dangereux
         } else {
             prepared.overall_risk
@@ -1010,13 +1032,17 @@ fn request_human_approval(
     let short_nonce = nonce.get(..8).unwrap_or(&nonce);
     let id = format!("ssh-{short_nonce}-{}", malo_core::time::now_epoch_secs());
     let is_prod_critical = prepared.environment.is_prod() && ctx.config.ssh.allow_prod_approved;
-    let timeout_secs = if is_prod_critical {
+    let is_raw_critical = prepared.requires_critical_popup && !is_prod_critical;
+    let is_critical = is_prod_critical || is_raw_critical;
+    let timeout_secs = if is_critical {
         malo_core::config::critical_approval_timeout(ctx.config.guard.timeout_seconds)
     } else {
         ctx.config.guard.timeout_seconds
     };
     let notif_title = if is_prod_critical {
         "ACTION CRITIQUE — PROD"
+    } else if is_raw_critical {
+        "ACTION CRITIQUE — SSH AVANCÉ"
     } else {
         "Demande SSH"
     };
@@ -1036,7 +1062,14 @@ fn request_human_approval(
             human_reason: deny_reason,
         });
     }
-    let req = build_ssh_exec_approval_request(prepared, id, nonce, is_prod_critical, timeout_secs);
+    let req = build_ssh_exec_approval_request(
+        prepared,
+        id,
+        nonce,
+        is_prod_critical,
+        is_raw_critical,
+        timeout_secs,
+    );
 
     #[cfg(target_os = "linux")]
     {

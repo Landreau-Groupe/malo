@@ -151,6 +151,7 @@ export component MaloMainWindow inherits Window {
     in-out property <string> timeout-input: "120";
     in-out property <bool> notify-before-popup: true;
     in-out property <bool> allow-prod-approved: false;
+    in-out property <bool> allow-raw-approved: false;
     in-out property <bool> allow-sudo-approved: false;
     in-out property <string> sudo-secret-input: "";
 
@@ -179,6 +180,7 @@ export component MaloMainWindow inherits Window {
     callback save-timeout(string);
     callback toggle-notify-before-popup(bool);
     callback toggle-allow-prod-approved(bool);
+    callback toggle-allow-raw-approved(bool);
     callback toggle-allow-sudo-approved(bool);
     callback save-sudo-secret-name(string);
     in property <bool> show-wsl-titlebar: false;
@@ -1756,13 +1758,13 @@ export component MaloMainWindow inherits Window {
                 }
 
                 TwCard {
-                    border-color: (root.allow-prod-approved || root.allow-sudo-approved) ? Theme.danger-border : Theme.border-subtle;
+                    border-color: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved) ? Theme.danger-border : Theme.border-subtle;
                     VerticalLayout {
                         padding: 0px;
                         spacing: 0px;
                         Rectangle {
                             height: 3px;
-                            background: (root.allow-prod-approved || root.allow-sudo-approved)
+                            background: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved)
                                 ? @linear-gradient(90deg, #B91C1C 0%, #EF4444 100%)
                                 : Theme.border-subtle;
                         }
@@ -1771,13 +1773,13 @@ export component MaloMainWindow inherits Window {
                             spacing: 10px;
                             HorizontalLayout {
                                 spacing: 8px;
-                                VerticalLayout { alignment: center; MaloIcon { name: "shield-alert"; size: 17px; tint: (root.allow-prod-approved || root.allow-sudo-approved) ? Theme.danger-fg : Theme.text-muted; } }
+                                VerticalLayout { alignment: center; MaloIcon { name: "shield-alert"; size: 17px; tint: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved) ? Theme.danger-fg : Theme.text-muted; } }
                                 Text { text: "Opérations critiques (opt-in, désactivées par défaut)"; color: Theme.text; font-size: 13px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
                                 TwBadge {
-                                    text: (root.allow-prod-approved || root.allow-sudo-approved) ? "Fenêtre rouge · 0 TTL" : "Bloquées";
-                                    fg: (root.allow-prod-approved || root.allow-sudo-approved) ? Theme.danger-fg : Theme.text-secondary;
-                                    bg: (root.allow-prod-approved || root.allow-sudo-approved) ? Theme.danger-bg : Theme.surface-muted;
-                                    stroke: (root.allow-prod-approved || root.allow-sudo-approved) ? Theme.danger-border : Theme.border-subtle;
+                                    text: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved) ? "Fenêtre rouge · 0 TTL" : "Bloquées";
+                                    fg: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved) ? Theme.danger-fg : Theme.text-secondary;
+                                    bg: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved) ? Theme.danger-bg : Theme.surface-muted;
+                                    stroke: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved) ? Theme.danger-border : Theme.border-subtle;
                                 }
                             }
                             Text {
@@ -1787,9 +1789,14 @@ export component MaloMainWindow inherits Window {
                                 wrap: word-wrap;
                             }
                             TwSwitch {
-                                label: "Autoriser SSH PROD sur fenêtre critique (allow_prod_approved)";
+                                label: "Autoriser SSH PROD (`exec`, `connect`, `ping`) sur fenêtre critique (allow_prod_approved)";
                                 checked <=> root.allow-prod-approved;
                                 toggled(val) => { root.toggle-allow-prod-approved(val); }
+                            }
+                            TwSwitch {
+                                label: "Autoriser SSH avancé (`sudo docker`, SQL, `;`, `*`) sur fenêtre critique (allow_raw_approved)";
+                                checked <=> root.allow-raw-approved;
+                                toggled(val) => { root.toggle-allow-raw-approved(val); }
                             }
                             TwSwitch {
                                 label: "Autoriser `malo sudo exec` local via coffre (allow_sudo_approved)";

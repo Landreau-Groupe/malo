@@ -211,6 +211,12 @@ pub struct SshConfig {
     /// (doubled countdown, mandatory acknowledgement checkbox, strictly zero TTL).
     #[serde(default)]
     pub allow_prod_approved: bool,
+    /// Opt-in flag routing commands blocked by the strict lexical filter (e.g. remote `sudo`,
+    /// SQL clients like `mariadb -e`, `;`, `*`, `>`, parentheses) to the critical red alert
+    /// window instead of hard-blocking them. Still enforces strict printable ASCII (no ANSI,
+    /// bidi, newlines) and rejects opaque encoded-execution obfuscation.
+    #[serde(default)]
+    pub allow_raw_approved: bool,
     #[serde(default = "default_prod_readonly_allowlist")]
     pub prod_readonly_allowlist: Vec<String>,
     #[serde(default)]
@@ -224,6 +230,7 @@ impl Default for SshConfig {
             max_total_chars: HARD_MAX_SSH_TOTAL_CHARS,
             allow_prod_readonly: false,
             allow_prod_approved: false,
+            allow_raw_approved: false,
             prod_readonly_allowlist: default_prod_readonly_allowlist(),
             hosts: Vec::new(),
         }

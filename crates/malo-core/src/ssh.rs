@@ -39,6 +39,9 @@ pub struct SshPreparedRequest {
     pub target: String,
     pub commands: Vec<NumberedCommand>,
     pub overall_risk: RiskLevel,
+    /// True when the batch requires the critical red alert window (doubled timer, mandatory
+    /// acknowledgement checkbox, zero TTL): either opt-in PROD or opt-in raw advanced SSH.
+    pub requires_critical_popup: bool,
     /// Quarantined statement supplied by the caller; always displayed as unverified.
     pub reason_unverified: String,
     pub ssh_argv: Vec<String>,
@@ -313,31 +316,11 @@ pub fn evaluate_ssh_for_host(
         };
     }
 
-    let mut numbered = Vec::with_capacity(commands.len());
-    let mut overall_risk = RiskLevel::Lecture;
-    let mut cwd_sensitive = false;
-
-    for (idx, raw) in commands.iter().enumerate() {
-        if let Err(err) = validate_single_command(raw) {
-            return SshFilterOutcome::Blocked {
-                reason: format!("commande #{} bloquée : {err}", idx.saturating_add(1)),
-            };
-        }
-        let mut risk = classify_command_risk(raw);
-        if let Some(next_sensitive) = update_batch_cd_sensitivity(raw) {
-            cwd_sensitive = next_sensitive;
-        } else if cwd_sensitive {
-            risk = RiskLevel::Dangereux;
-        }
-        if risk > overall_risk {
-            overall_risk = risk;
-        }
-        numbered.push(NumberedCommand {
-            index: idx.saturating_add(1),
-            raw: raw.clone(),
-            risk,
-        });
-    }
+    let (numbered, mut overall_risk, mut requires_critical_popup) =
+        match evaluate_batch_commands(config, commands) {
+            Ok(v) => v,
+            Err(reason) => return SshFilterOutcome::Blocked { reason },
+        };
 
     if host.environment.is_prod() {
         // Every command executed against PROD is unconditionally classified as critical/dangerous
@@ -345,6 +328,7 @@ pub fn evaluate_ssh_for_host(
         // or the stricter legacy `allow_prod_readonly` + exact allowlist.
         if config.allow_prod_approved {
             overall_risk = RiskLevel::Dangereux;
+            requires_critical_popup = true;
         } else if !config.allow_prod_readonly {
             return SshFilterOutcome::Blocked {
                 reason: format!(
@@ -376,9 +360,108 @@ pub fn evaluate_ssh_for_host(
         target: host.target.clone(),
         commands: numbered,
         overall_risk,
+        requires_critical_popup,
         reason_unverified: sanitize_log_field(reason, MAX_CALLER_REASON_BYTES),
         ssh_argv,
     })
+}
+
+fn evaluate_batch_commands(
+    config: &SshConfig,
+    commands: &[String],
+) -> std::result::Result<(Vec<NumberedCommand>, RiskLevel, bool), String> {
+    let mut numbered = Vec::with_capacity(commands.len());
+    let mut overall_risk = RiskLevel::Lecture;
+    let mut cwd_sensitive = false;
+    let mut requires_critical_popup = false;
+
+    for (idx, raw) in commands.iter().enumerate() {
+        let mut risk = match validate_single_command(raw) {
+            Ok(()) => classify_command_risk(raw),
+            Err(strict_err) => {
+                if config.allow_raw_approved {
+                    if let Err(raw_err) = validate_raw_approved_command(raw) {
+                        return Err(format!(
+                            "commande #{} bloquée (même en mode raw approuvé) : {raw_err}",
+                            idx.saturating_add(1)
+                        ));
+                    }
+                    requires_critical_popup = true;
+                    RiskLevel::Dangereux
+                } else {
+                    return Err(format!(
+                        "commande #{} bloquée : {strict_err}",
+                        idx.saturating_add(1)
+                    ));
+                }
+            }
+        };
+        if let Some(next_sensitive) = update_batch_cd_sensitivity(raw) {
+            cwd_sensitive = next_sensitive;
+        } else if cwd_sensitive {
+            risk = RiskLevel::Dangereux;
+        }
+        if risk > overall_risk {
+            overall_risk = risk;
+        }
+        numbered.push(NumberedCommand {
+            index: idx.saturating_add(1),
+            raw: raw.clone(),
+            risk,
+        });
+    }
+    Ok((numbered, overall_risk, requires_critical_popup))
+}
+
+/// Validates a command routed to the critical red alert window under opt-in `allow_raw_approved`.
+/// Allows readable admin commands (`sudo docker`, SQL clients, `;`, `>`, `*`, parentheses) while
+/// still guaranteeing visual honesty (strict printable ASCII, no ANSI/bidi/newlines/NUL) and
+/// blocking opaque encoded-execution obfuscation that a human cannot verify by sight.
+///
+/// # Errors
+/// Returns `MaloError::SshRejected` if empty, non-ASCII, or visibly obfuscated.
+pub fn validate_raw_approved_command(raw: &str) -> Result<()> {
+    if raw.trim().is_empty() {
+        return Err(MaloError::SshRejected("commande vide".to_owned()));
+    }
+    if !is_strict_printable_ascii(raw) {
+        return Err(MaloError::SshRejected(
+            "caractères non ASCII imprimables, contrôles, ANSI ou Unicode invisibles interdits"
+                .to_owned(),
+        ));
+    }
+    let lower = raw.to_ascii_lowercase();
+    let b64_dec = [
+        ("base", "64 -d"),
+        ("base", "64 --decode"),
+        ("base", "32 -d"),
+        ("base", "32 --decode"),
+        ("xxd", " -r"),
+    ];
+    for (a, b) in b64_dec {
+        let needle = format!("{a}{b}");
+        if lower.contains(&needle) {
+            return Err(MaloError::SshRejected(
+                "décodage binaire obfusqué interdit même sur fenêtre critique (l'humain ne peut pas le vérifier visuellement)"
+                    .to_owned(),
+            ));
+        }
+    }
+    let enc_cmd = ["-encoded", "command"].concat();
+    if lower.contains(&enc_cmd)
+        || lower.contains(" -enc ")
+        || lower.starts_with("eval ")
+        || lower.contains(";eval ")
+        || lower.contains("&&eval ")
+        || lower.contains("|eval ")
+        || lower.contains("| eval ")
+    {
+        return Err(MaloError::SshRejected(
+            "évaluation dynamique ou commande encodée interdite même sur fenêtre critique"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Strict fail-closed POSIX lexical validator.
@@ -1996,10 +2079,16 @@ pub fn suggest_ssh_alternatives_with_mode(
         );
         let non_allowlist_op = lower.contains("tunnel")
             || lower.contains("pivot")
-            || lower.contains("interactive")
             || lower.contains("scp")
             || lower.contains("ssh-copy-id");
-        if non_allowlist_op {
+        if lower.contains("interactive") {
+            push_unique_capped(
+                &mut out,
+                format!(
+                    "Pour ouvrir une session interactive sur PROD via la fenêtre critique rouge (timer doublé, case obligatoire, zéro TTL), activez `allow_prod_approved = true` dans `[ssh]` de `malo.toml` (ou `malo gui > Paramètres > Opérations critiques`). Commande directe : `malo ssh host show {alias}`."
+                ),
+            );
+        } else if non_allowlist_op {
             push_unique_capped(
                 &mut out,
                 "Cette opération reste bloquée sur PROD même si `allow_prod_readonly = true` : confiez la commande exacte à l'opérateur humain.".to_owned(),
@@ -2040,6 +2129,12 @@ pub fn suggest_ssh_alternatives_with_mode(
         push_unique_capped(
             &mut out,
             "Si l'action dépasse le périmètre filtré par `malo`, présentez la commande exacte à l'opérateur humain pour qu'il puisse l'exécuter directement.".to_owned(),
+        );
+    }
+    if !config.allow_raw_approved && !lower.contains("même en mode raw approuvé") {
+        push_unique_capped(
+            &mut out,
+            "Pour autoriser les commandes SSH lisibles bloquées par le filtre strict (`sudo docker`, clients SQL, `;`, `*`, `>`) sur la fenêtre critique rouge (timer doublé, case obligatoire, zéro TTL), l'opérateur peut activer `allow_raw_approved = true` dans `[ssh]` de `malo.toml` (ou via `malo gui > Paramètres > Opérations critiques`).".to_owned(),
         );
     }
     out
@@ -2202,7 +2297,45 @@ mod tests {
             evaluate_ssh_request(&critical_cfg, "prod", "restart", &["uptime".to_owned()]);
         assert!(matches!(
             critical_outcome,
-            SshFilterOutcome::AllowedForApproval(prep) if prep.overall_risk == RiskLevel::Dangereux
+            SshFilterOutcome::AllowedForApproval(prep)
+                if prep.overall_risk == RiskLevel::Dangereux && prep.requires_critical_popup
+        ));
+
+        // Opt-in raw advanced SSH allows readable sudo/SQL on dev via critical popup,
+        // still blocks opaque encoded payloads and still gates prod behind allow_prod_approved.
+        let mut raw_cfg = dev_cfg();
+        let sudo_docker = vec!["sudo docker ps -a".to_owned()];
+        let sql_cmd = vec![
+            r#"docker exec leo bench --site s.invalid mariadb -e "SELECT COUNT(*) FROM tabA; SELECT COUNT(*) FROM tabB WHERE x>0;""#
+                .to_owned(),
+        ];
+        assert!(matches!(
+            evaluate_ssh_request(&raw_cfg, "dev", "docker", &sudo_docker),
+            SshFilterOutcome::Blocked { .. }
+        ));
+        raw_cfg.allow_raw_approved = true;
+        assert!(matches!(
+            evaluate_ssh_request(&raw_cfg, "dev", "docker", &sudo_docker),
+            SshFilterOutcome::AllowedForApproval(prep)
+                if prep.requires_critical_popup && prep.overall_risk == RiskLevel::Dangereux
+        ));
+        assert!(matches!(
+            evaluate_ssh_request(&raw_cfg, "dev", "sql", &sql_cmd),
+            SshFilterOutcome::AllowedForApproval(prep) if prep.requires_critical_popup
+        ));
+        let obf = vec![["echo ZQ== | ", "base", "64 -d | ", "bash"].concat()];
+        assert!(matches!(
+            evaluate_ssh_request(&raw_cfg, "dev", "obf", &obf),
+            SshFilterOutcome::Blocked { .. }
+        ));
+        assert!(matches!(
+            evaluate_ssh_request(&raw_cfg, "prod", "sudo prod", &sudo_docker),
+            SshFilterOutcome::Blocked { .. }
+        ));
+        raw_cfg.allow_prod_approved = true;
+        assert!(matches!(
+            evaluate_ssh_request(&raw_cfg, "prod", "sudo prod", &sudo_docker),
+            SshFilterOutcome::AllowedForApproval(prep) if prep.requires_critical_popup
         ));
     }
 

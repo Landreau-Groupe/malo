@@ -419,6 +419,7 @@ impl UiState {
             notify_before_popup: self.config.guard.notify_before_popup,
             critical: CriticalSettingsSnapshot {
                 allow_prod_approved: self.config.ssh.allow_prod_approved,
+                allow_raw_approved: self.config.ssh.allow_raw_approved,
                 allow_sudo_approved: self.config.sudo.allow_sudo_approved,
                 sudo_secret_name: self
                     .config
@@ -448,6 +449,7 @@ impl UiState {
 
 struct CriticalSettingsSnapshot {
     allow_prod_approved: bool,
+    allow_raw_approved: bool,
     allow_sudo_approved: bool,
     sudo_secret_name: String,
 }
@@ -490,6 +492,7 @@ fn apply_snapshot(ui: &MaloMainWindow, snap: ViewSnapshot) {
     ui.set_timeout_input(snap.timeout_str.into());
     ui.set_notify_before_popup(snap.notify_before_popup);
     ui.set_allow_prod_approved(snap.critical.allow_prod_approved);
+    ui.set_allow_raw_approved(snap.critical.allow_raw_approved);
     ui.set_allow_sudo_approved(snap.critical.allow_sudo_approved);
     ui.set_sudo_secret_input(snap.critical.sudo_secret_name.into());
     ui.set_rules_count(snap.rules_count);
@@ -1741,8 +1744,45 @@ fn wire_settings_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
 
 fn wire_settings_critical_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
     wire_settings_prod_approved_callback(ui, state);
+    wire_settings_raw_approved_callback(ui, state);
     wire_settings_sudo_approved_callback(ui, state);
     wire_settings_sudo_secret_callback(ui, state);
+}
+
+fn wire_settings_raw_approved_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_toggle_allow_raw_approved(move |enabled| {
+        let (msg, snap) = {
+            let mut s = st.borrow_mut();
+            let prev = s.config.ssh.allow_raw_approved;
+            let prev_level = s.config.security_level;
+            s.config.ssh.allow_raw_approved = enabled;
+            let detail = format!("ssh.allow_raw_approved {prev} -> {enabled}");
+            let msg = match s.save_config(
+                AuditCategory::Ssh,
+                "raw_approved_toggle",
+                &detail,
+                prev_level,
+            ) {
+                Ok(None) if enabled => {
+                    "SSH avancé (`sudo docker`, SQL, `;`, `*`) activé sur fenêtre critique rouge (timer doublé, case obligatoire, 0 TTL)."
+                        .to_owned()
+                }
+                Ok(None) => "SSH avancé désactivé (filtre lexical strict rétabli).".to_owned(),
+                Ok(Some(warn)) => format!("Paramètre SSH avancé mis à jour — ALERTE {warn}"),
+                Err(err) => {
+                    s.config.ssh.allow_raw_approved = prev;
+                    format!("Refus : {}", safe_err(&err))
+                }
+            };
+            (msg, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(msg.into());
+            apply_snapshot(&w, snap);
+        }
+    });
 }
 
 fn wire_settings_prod_approved_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {

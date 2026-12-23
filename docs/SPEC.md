@@ -127,7 +127,8 @@ label = "Configuration site"
 max_commands = 5         # Plafond dur : 1..=5
 max_total_chars = 1000   # Plafond dur : 1..=1000
 allow_prod_readonly = false
-allow_prod_approved = false # Opt-in : autorise SSH PROD sur fenêtre critique rouge (timer doublé, case obligatoire, 0 TTL)
+allow_prod_approved = false # Opt-in : autorise SSH PROD (`exec`, `connect`, `ping`) sur fenêtre critique rouge (timer doublé, case obligatoire, 0 TTL)
+allow_raw_approved = false  # Opt-in : route les commandes hors filtre strict (`sudo docker`, SQL, `;`, `*`, `>`) vers la fenêtre critique rouge (ASCII strict + zéro obfuscation encodée)
 prod_readonly_allowlist = ["uptime", "df -h", "uname -a"]
 
 [sudo]

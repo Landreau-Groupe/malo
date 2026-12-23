@@ -230,6 +230,7 @@ fn populate_popup_window(win: &ApprovalPopupWindow, req: &ApprovalRequest) {
         ApprovalKind::FileAccess => ("Accès fichier protégé", "folder"),
         ApprovalKind::SshExec => ("Exécution SSH distante", "ssh"),
         ApprovalKind::ProdSshExec => ("ACTION CRITIQUE — PROD SSH", "shield-alert"),
+        ApprovalKind::RawSshExec => ("ACTION CRITIQUE — SSH AVANCÉ", "shield-alert"),
         ApprovalKind::SudoExec => ("ACTION CRITIQUE — SUDO LOCAL", "shield-alert"),
         ApprovalKind::SshOp => ("Opération SSH distante", "ssh"),
         ApprovalKind::VaultExec => ("Exécution aveugle avec secret", "vault"),
@@ -239,6 +240,11 @@ fn populate_popup_window(win: &ApprovalPopupWindow, req: &ApprovalRequest) {
     if req.kind == ApprovalKind::ProdSshExec {
         win.set_critical_warning(
             "Exécution distante sur un serveur de PRODUCTION (minuteur doublé, autorisation unique uniquement, aucun TTL). Vérifiez chaque mot avant de cocher."
+                .into(),
+        );
+    } else if req.kind == ApprovalKind::RawSshExec {
+        win.set_critical_warning(
+            "Commande SSH avancée hors filtre strict (ex. sudo distant, client SQL, métacaractère shell ; minuteur doublé, aucun TTL). Vérifiez chaque caractère avant de cocher."
                 .into(),
         );
     } else if req.kind == ApprovalKind::SudoExec {
@@ -260,6 +266,7 @@ fn populate_popup_window(win: &ApprovalPopupWindow, req: &ApprovalRequest) {
     win.set_action_text(human_action.into());
     let risk_badge = match req.kind {
         ApprovalKind::ProdSshExec => "PROD — CRITIQUE",
+        ApprovalKind::RawSshExec => "RAW — CRITIQUE",
         ApprovalKind::SudoExec => "SUDO — CRITIQUE",
         _ => req.risk.label_fr(),
     };

@@ -2321,5 +2321,97 @@ fn critical_mock_decisions_and_prod_ssh_opt_in_behave_safely() -> TestResult {
         "{}",
         stdout_str(&prod_dry)
     );
+
+    let prod_connect = run_malo(
+        &cfg,
+        &[
+            "ssh",
+            "connect",
+            "prod-lab",
+            "-n",
+            "-m",
+            "session humaine prod",
+        ],
+    )?;
+    assert_eq!(
+        prod_connect.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&prod_connect)
+    );
+    assert!(stdout_str(&prod_connect).contains("Mode critique PROD"));
+
+    let prod_ping = run_malo(
+        &cfg,
+        &["ssh", "ping", "--host", "prod-lab", "-n", "-m", "ping prod"],
+    )?;
+    assert_eq!(
+        prod_ping.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&prod_ping)
+    );
+    Ok(())
+}
+
+#[test]
+fn raw_ssh_approved_routes_sudo_docker_to_critical_preview() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("malo").join("malo.toml");
+    seed_critical_opt_in_config(&cfg)?;
+    let mut malo_cfg =
+        malo_core::config::MaloConfig::from_toml_str(&std::fs::read_to_string(&cfg)?)?;
+    malo_cfg.ssh.allow_raw_approved = true;
+    malo_cfg.ssh.hosts.push(malo_core::config::SshHost::simple(
+        "dev-lab".to_owned(),
+        malo_core::Environment::Dev,
+        "dev.example.invalid".to_owned(),
+    ));
+    std::fs::write(&cfg, malo_cfg.to_toml_string()?)?;
+    let raw_dry = run_malo(
+        &cfg,
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "dev-lab",
+            "-n",
+            "-m",
+            "sudo docker dev",
+            "--",
+            "sudo docker ps -a",
+        ],
+    )?;
+    assert_eq!(raw_dry.status.code(), Some(0), "{}", stderr_str(&raw_dry));
+    assert!(
+        stdout_str(&raw_dry).contains("CRITIQUE"),
+        "{}",
+        stdout_str(&raw_dry)
+    );
+    let raw_prod_dry = run_malo(
+        &cfg,
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "prod-lab",
+            "-n",
+            "-m",
+            "sudo docker prod",
+            "--",
+            "sudo docker ps -a",
+        ],
+    )?;
+    assert_eq!(
+        raw_prod_dry.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&raw_prod_dry)
+    );
+    assert!(
+        stdout_str(&raw_prod_dry).contains("CRITIQUE"),
+        "{}",
+        stdout_str(&raw_prod_dry)
+    );
     Ok(())
 }

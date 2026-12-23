@@ -384,6 +384,25 @@ fn request_ssh_op_approval(
     commands: Vec<String>,
     reason: &str,
 ) -> Result<ApprovalResponse> {
+    request_ssh_op_approval_mode(
+        ctx, id_prefix, target, action, risk, commands, reason, false,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "demande d'approbation générique SSH (connect/ping/cp/tunnel/copy-id)"
+)]
+fn request_ssh_op_approval_mode(
+    ctx: &AppContext,
+    id_prefix: &str,
+    target: &str,
+    action: &str,
+    risk: RiskLevel,
+    commands: Vec<String>,
+    reason: &str,
+    is_prod_critical: bool,
+) -> Result<ApprovalResponse> {
     let nonce = malo_os::generate_nonce_hex()?;
     let short_nonce = nonce.get(..8).unwrap_or(&nonce);
     let id = format!(
@@ -391,11 +410,20 @@ fn request_ssh_op_approval(
         malo_core::time::now_epoch_secs()
     );
     let self_info = malo_os::read_process_info(std::process::id());
-    let timeout_secs = ctx.config.guard.timeout_seconds;
+    let timeout_secs = if is_prod_critical {
+        malo_core::config::critical_approval_timeout(ctx.config.guard.timeout_seconds)
+    } else {
+        ctx.config.guard.timeout_seconds
+    };
+    let notif_title = if is_prod_critical {
+        "ACTION CRITIQUE — PROD"
+    } else {
+        "Demande SSH"
+    };
     let notif_body =
         crate::context::notification_body_from_reason(reason, format!("{target} ({action})"));
     if let Some(deny_reason) =
-        gate_with_system_notification(ctx, "Demande SSH", &notif_body, timeout_secs)
+        gate_with_system_notification(ctx, notif_title, &notif_body, timeout_secs)
     {
         return Ok(ApprovalResponse {
             version: IPC_PROTOCOL_VERSION,
@@ -409,10 +437,18 @@ fn request_ssh_op_approval(
         version: IPC_PROTOCOL_VERSION,
         id,
         nonce,
-        kind: ApprovalKind::SshOp,
+        kind: if is_prod_critical {
+            ApprovalKind::ProdSshExec
+        } else {
+            ApprovalKind::SshOp
+        },
         target: target.to_owned(),
         action: action.to_owned(),
-        risk,
+        risk: if is_prod_critical {
+            RiskLevel::Dangereux
+        } else {
+            risk
+        },
         caller_pid: self_info.pid,
         caller_ppid: self_info.ppid,
         caller_cmd_untrusted: format!("malo ssh {id_prefix}"),
@@ -542,7 +578,8 @@ pub fn run_connect(ctx: &AppContext, args: &SshConnectArgs) -> Result<i32> {
             ));
         }
     };
-    if host.environment.is_prod() {
+    let is_prod_critical = host.environment.is_prod();
+    if is_prod_critical && !ctx.config.ssh.allow_prod_approved {
         let msg = format!(
             "session interactive refusée par défaut sur l'hôte PROD '{}'.",
             strip_unsafe_display_chars(&host.alias)
@@ -559,6 +596,9 @@ pub fn run_connect(ctx: &AppContext, args: &SshConnectArgs) -> Result<i32> {
             strip_unsafe_display_chars(&host.target)
         );
         println!("Commande OpenSSH prévue : {preview}");
+        if is_prod_critical {
+            println!("Mode critique PROD (minuteur doublé, case obligatoire, zéro TTL).");
+        }
         println!("Mode --dry-run : aucun pop-up ouvert, aucune connexion.");
         return Ok(EXIT_OK);
     }
@@ -571,17 +611,26 @@ pub fn run_connect(ctx: &AppContext, args: &SshConnectArgs) -> Result<i32> {
             mock,
         ));
     }
-    let resp = request_ssh_op_approval(
+    let popup_cmds = if is_prod_critical {
+        vec![
+            preview,
+            "Session interactive PROD (active jusqu'a fermeture)".to_owned(),
+        ]
+    } else {
+        vec![
+            preview,
+            "ATTENTION : une session interactive reste active jusqu'à sa fermeture.".to_owned(),
+        ]
+    };
+    let resp = request_ssh_op_approval_mode(
         ctx,
         "connect",
         &format!("{} ({})", host.alias, host.target),
         &format!("session interactive [{}]", host.environment.as_str()),
         RiskLevel::Dangereux,
-        vec![
-            preview,
-            "ATTENTION : une session interactive reste active jusqu'à sa fermeture.".to_owned(),
-        ],
+        popup_cmds,
         &args.reason,
+        is_prod_critical,
     )?;
     if resp.decision == ApprovalDecision::Deny {
         let why = fallback_reason(&resp.human_reason);
@@ -606,9 +655,13 @@ pub fn run_connect(ctx: &AppContext, args: &SshConnectArgs) -> Result<i32> {
         AuditRisk::High,
         "session interactive approuvée",
     )?;
+    launch_interactive_ssh(ctx, host, &ssh_cmd)
+}
+
+fn launch_interactive_ssh(ctx: &AppContext, host: &SshHost, ssh_cmd: &[String]) -> Result<i32> {
     let bin = openssh_bin_path("/usr/bin/ssh", r"C:\Windows\System32\OpenSSH\ssh.exe");
     let mut cmd = Command::new(&bin);
-    cmd.args(&ssh_cmd);
+    cmd.args(ssh_cmd);
     let _askpass = match host.password_secret.as_deref() {
         Some(sec) => {
             let guard = crate::commands::ssh_askpass::AskpassGuard::start_for_secret(ctx, sec)?;
@@ -749,23 +802,22 @@ pub fn run_ping(ctx: &AppContext, args: &SshPingArgs) -> Result<i32> {
             mock,
         ));
     }
-    // Keep popup `commands` strictly <= 5 entries (`HARD_MAX_SSH_COMMANDS`).
-    let popup_lines: Vec<String> = if summary_full.len() <= 5 {
-        summary_full
-    } else {
-        summary_full
-            .chunks(2)
-            .map(|pair| pair.join(" | "))
-            .collect()
-    };
-    let resp = request_ssh_op_approval(
+    let popup_lines = group_ping_popup_lines(summary_full);
+    let has_prod_probe = probes.iter().any(|p| p.env.is_prod());
+    let is_prod_critical = has_prod_probe && !ctx.config.ssh.allow_prod_readonly;
+    let resp = request_ssh_op_approval_mode(
         ctx,
         "ping",
         &format!("{} hôte(s)", probes.len()),
         "test connectivité SSH",
-        RiskLevel::Lecture,
+        if is_prod_critical {
+            RiskLevel::Dangereux
+        } else {
+            RiskLevel::Lecture
+        },
         popup_lines,
         &args.reason,
+        is_prod_critical,
     )?;
     if resp.decision == ApprovalDecision::Deny {
         let why = fallback_reason(&resp.human_reason);
@@ -791,6 +843,18 @@ pub fn run_ping(ctx: &AppContext, args: &SshPingArgs) -> Result<i32> {
         "ping SSH approuvé",
     )?;
     Ok(run_ping_probes_parallel(ctx, probes))
+}
+
+fn group_ping_popup_lines(summary_full: Vec<String>) -> Vec<String> {
+    // Keep popup `commands` strictly <= 5 entries (`HARD_MAX_SSH_COMMANDS`).
+    if summary_full.len() <= 5 {
+        summary_full
+    } else {
+        summary_full
+            .chunks(2)
+            .map(|pair| pair.join(" | "))
+            .collect()
+    }
 }
 
 struct PingProbe {

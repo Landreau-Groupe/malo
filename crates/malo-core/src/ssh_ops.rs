@@ -301,11 +301,11 @@ pub fn build_host_ssh_argv(
 /// Builds hardened non-interactive OpenSSH connectivity probe arguments (`malo ssh ping`).
 ///
 /// # Errors
-/// Returns an error if the host is `prod` (with `allow_prod_readonly = false`) or metadata fails validation.
+/// Returns an error if the host is `prod` (with both `allow_prod_readonly` and `allow_prod_approved` false) or metadata fails validation.
 pub fn build_ping_argv(config: &SshConfig, host: &SshHost) -> Result<Vec<String>> {
-    if host.environment.is_prod() && !config.allow_prod_readonly {
+    if host.environment.is_prod() && !config.allow_prod_readonly && !config.allow_prod_approved {
         return Err(MaloError::SshRejected(format!(
-            "ping SSH sur l'hôte PROD '{}' bloqué par défaut (allow_prod_readonly = false)",
+            "ping SSH sur l'hôte PROD '{}' bloqué par défaut (activez allow_prod_readonly ou allow_prod_approved)",
             strip_unsafe_display_chars(&host.alias)
         )));
     }
