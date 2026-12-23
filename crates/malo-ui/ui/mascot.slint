@@ -33,23 +33,21 @@ export component MaloIcon inherits Rectangle {
     }
 }
 
-// Emblème minimaliste de marque Malo avec dégradé indigo-cyan moderne.
+// Emblème officiel Malo dans la barre latérale (icône bouclier obsidian-cyan haute netteté).
 export component MaloBrandMark inherits Rectangle {
     in property <length> box-size: 34px;
 
     width: root.box-size;
     height: root.box-size;
     border-radius: 10px;
-    background: @linear-gradient(135deg, #3B82F6 0%, #06B6D4 100%);
-    border-width: 1px;
-    border-color: Theme.dark-mode ? #60A5FA : #2563EB;
+    background: transparent;
+    clip: true;
 
-    MaloIcon {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        name: "mark";
-        size: root.box-size * 0.58;
-        tint: #FFFFFF;
+    Image {
+        width: root.box-size;
+        height: root.box-size;
+        image-fit: contain;
+        source: @image-url("../assets/malo-icon-64.png");
     }
 }
 

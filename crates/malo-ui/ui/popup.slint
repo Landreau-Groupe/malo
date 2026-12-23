@@ -77,6 +77,7 @@ export component ApprovalPopupWindow inherits Window {
     callback decide-allow-ttl();
 
     title: "Malo — Approbation requise";
+    icon: @image-url("../assets/malo-icon-64.png");
     preferred-width: 590px;
     preferred-height: 540px;
     min-width: 540px;
@@ -316,6 +317,7 @@ export component SecretPromptWindow inherits Window {
     callback validate-live(string);
 
     title: "Malo — Saisie sécurisée d'un secret";
+    icon: @image-url("../assets/malo-icon-64.png");
     preferred-width: 590px;
     preferred-height: 620px;
     min-width: 540px;
@@ -604,6 +606,7 @@ export component SshHostPromptWindow inherits Window {
     callback validate-target(string);
 
     title: "Malo — Enregistrement d'un hôte SSH";
+    icon: @image-url("../assets/malo-icon-64.png");
     preferred-width: 590px;
     preferred-height: 650px;
     min-width: 540px;

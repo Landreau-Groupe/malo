@@ -33,8 +33,17 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WinitKey, NamedKey};
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
-use winit::platform::wayland::EventLoopBuilderExtWayland;
-use winit::window::{Window as WinitWindow, WindowId, WindowLevel};
+use winit::platform::wayland::{EventLoopBuilderExtWayland, WindowAttributesExtWayland};
+use winit::window::{
+    Icon as WinitIcon, Theme as WinitTheme, Window as WinitWindow, WindowId, WindowLevel,
+};
+
+/// Pre-decoded 32x32 RGBA Malo shield icon (~4 KB) for Wayland/WSLg window & taskbar identity.
+const MALO_WINDOW_ICON_RGBA: &[u8] = include_bytes!("../assets/malo-icon-32.rgba");
+
+fn load_malo_window_icon() -> Option<WinitIcon> {
+    WinitIcon::from_rgba(MALO_WINDOW_ICON_RGBA.to_vec(), 32, 32).ok()
+}
 
 type SoftSurface = softbuffer::Surface<Rc<WinitWindow>, Rc<WinitWindow>>;
 
@@ -68,6 +77,7 @@ struct ManagedWindow {
     visible: Cell<bool>,
     needs_redraw: Cell<bool>,
     always_on_top: Cell<bool>,
+    dark_theme: Cell<bool>,
     title: RefCell<String>,
     preferred_size: Cell<(u32, u32)>,
     min_size: Cell<Option<(u32, u32)>>,
@@ -93,6 +103,7 @@ impl ManagedWindow {
                 visible: Cell::new(false),
                 needs_redraw: Cell::new(true),
                 always_on_top: Cell::new(false),
+                dark_theme: Cell::new(true),
                 title: RefCell::new("Malo".to_owned()),
                 preferred_size: Cell::new((1140, 740)),
                 min_size: Cell::new(None),
@@ -147,8 +158,16 @@ impl ManagedWindow {
             return true;
         }
         let (pw, ph) = self.preferred_size.get();
+        let theme = if self.dark_theme.get() {
+            WinitTheme::Dark
+        } else {
+            WinitTheme::Light
+        };
         let mut attrs = WinitWindow::default_attributes()
             .with_title(self.title.borrow().clone())
+            .with_name("malo", "Malo")
+            .with_theme(Some(theme))
+            .with_window_icon(load_malo_window_icon())
             .with_inner_size(WinitLogicalSize::new(f64::from(pw), f64::from(ph)))
             .with_transparent(false)
             .with_visible(true);
@@ -292,6 +311,20 @@ impl WindowAdapter for ManagedWindow {
                 });
             }
             *self.title.borrow_mut() = title;
+        }
+        let bg = properties.background().color();
+        let is_dark = u16::from(bg.red())
+            .saturating_add(u16::from(bg.green()))
+            .saturating_add(u16::from(bg.blue()))
+            < 384;
+        if self.dark_theme.replace(is_dark) != is_dark
+            && let Some(ref w) = *self.winit_win.borrow()
+        {
+            w.set_theme(Some(if is_dark {
+                WinitTheme::Dark
+            } else {
+                WinitTheme::Light
+            }));
         }
         let constraints = properties.layout_constraints();
         let pref_w = f32_to_u32_clamped(constraints.preferred.width, 560);

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/media/malo-icon.png" alt="Icône Malo" width="84" />
+</p>
+
 # malo
 
 ![Malo — Bouclier déterministe local pour agents IA](docs/media/malo-hero.jpg)
@@ -28,9 +32,30 @@ L'interface native (`malo gui` et `malo popup`) utilise un design system moderne
 
 ![Coffre à secrets Malo en mode sombre](docs/media/malo-vault-dark.png)
 
-### Pop-ups d'approbation, notification système native, saisie masquée et hôte SSH
+### Garde SSH & remplacement intégral de `sshm` (mode sombre)
 
-Par défaut (`guard.notify_before_popup = true`, réglable dans *Paramètres*), toute demande d'un agent déclenche d'abord une **notification système native de l'OS** (Centre de notifications Windows 10/11 sous Windows et WSL2 via WinRT natif, D-Bus `org.freedesktop.Notifications` sous Linux bureau, Centre de notifications macOS) **sans aucun bouton interne et sans seconde fenêtre** ; un clic sur cette notification ouvre la fenêtre Malo complète. Le focus clavier y est placé par défaut sur **Refuser** (ou directement dans le champ masqué pour la saisie de secret, avec `Échap` refusant instantanément), les boutons d'autorisation sont verrouillés pendant un délai anti-réflexe de `500 ms`, les comptes à rebours étendus (`120 s` par défaut pour les approbations, `180 s` pour les saisies de secrets/hôtes, réglables jusqu'à `300 s`) refusent automatiquement à expiration en émettant `[DIRECTIVE AGENT IA]` sur `stderr`, et le motif fourni par l'appelant est mis en évidence dans un encart distinct (*« POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ) »*).
+![Garde SSH Malo : inventaire enrichi avec rebonds -J, tags et simulateur anti-obfuscation](docs/media/malo-ssh-dark.png)
+
+### Journal d'audit chaîné SHA-256 et niveaux de sécurité
+
+![Journal d'audit chaîné SHA-256 vérifié](docs/media/malo-audit-dark.png)
+
+![Paramètres et niveaux progressifs de sécurité](docs/media/malo-levels-dark.png)
+
+### Notifications système natives multi-OS et pop-ups d'approbation
+
+![Chaîne de validation : notification système native, fenêtre d'approbation Malo et exécution aveugle](docs/media/malo-notification-flow.jpg)
+
+Par défaut (`guard.notify_before_popup = true`, réglable dans *Paramètres*), toute demande d'un agent déclenche d'abord une **notification système native de l'OS** signée **Malo** (avec l'icône Malo, **zéro bouton interne** et **zéro seconde fenêtre**) ; un clic sur cette notification ouvre la fenêtre Malo complète :
+
+| Système | Mécanisme de notification système | Identité & icône | Comportement au clic |
+|---|---|---|---|
+| **Windows 10 / 11** | WinRT `ToastNotification` + délégué pur CLR (`MaloToastSink`, zéro `-EncodedCommand`) | **Malo** + icône bouclier (`HKCU` hors `--portable`, zéro registre en `--portable`) | Clic ouvre la fenêtre Malo ; fermeture/expiration -> refus fail-closed |
+| **WSL2 (Linux sous Windows)** | Interop directe vers le Centre de notifications Windows 10/11 | **Malo** + icône bouclier (sans aucune dépendance tierce) | Clic ouvre la fenêtre Wayland sombre native Malo |
+| **Linux bureau** | D-Bus `org.freedesktop.Notifications` via `notify-send --app-name=Malo --action=default` | **Malo** + icône bouclier (`libnotify` + repli propre < 0.8) | Clic sur le corps de la notification ouvre la fenêtre Malo |
+| **macOS** | `terminal-notifier` (`com.landreau.malo` + icône) ou Centre de notifications `osascript` | **Malo** + icône `Malo.icns` dans `Malo.app` | Notification Centre de notifications puis fenêtre Malo |
+
+Dans chaque fenêtre Malo, le focus clavier est placé par défaut sur **Refuser** (ou directement dans le champ masqué pour la saisie de secret, avec `Échap` refusant instantanément), les boutons d'autorisation sont verrouillés pendant `500 ms` (anti-réflexe), les comptes à rebours étendus (`120 s` par défaut pour les approbations, `180 s` pour les saisies de secrets/hôtes, réglables jusqu'à `300 s`) refusent automatiquement à expiration en émettant `[DIRECTIVE AGENT IA]` sur `stderr`, et le motif fourni par l'appelant est mis en évidence dans un encart distinct (*« POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ) »*).
 
 ![Pop-ups Malo : approbation SSH, saisie masquée d'un secret et enregistrement d'un hôte SSH](docs/media/malo-popups.png)
 
@@ -98,6 +123,8 @@ sequenceDiagram
 ---
 
 ## Niveaux de sécurité progressifs
+
+![Trois niveaux de sécurité progressifs Malo : Portable, Renforcé espace utilisateur, Bouclier Système OS](docs/media/malo-levels-architecture.jpg)
 
 | Niveau | Nom | Privilèges | Effet sur le système | Support par OS |
 |---|---|---|---|---|

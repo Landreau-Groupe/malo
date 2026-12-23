@@ -84,7 +84,13 @@ pub fn gate_with_system_notification(
     if !ctx.config.guard.notify_before_popup || !malo_os::current_platform_info().has_gui_session {
         return None;
     }
-    match malo_os::notify::wait_system_notification_before_popup(title, body, timeout_secs) {
+    match malo_os::notify::wait_system_notification_before_popup(
+        title,
+        body,
+        timeout_secs,
+        ctx.paths.portable,
+        &ctx.paths.state_dir,
+    ) {
         malo_os::notify::SystemNotifyOutcome::Clicked
         | malo_os::notify::SystemNotifyOutcome::Unavailable => None,
         malo_os::notify::SystemNotifyOutcome::TimedOut => Some(format!(
