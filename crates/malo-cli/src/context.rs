@@ -104,6 +104,15 @@ pub fn print_human_denial_for_agent(kind: &str, target: &str, why: &str) {
     }
 }
 
+/// Formats a concise, readable OS notification body prioritizing the caller's reason (`-m`).
+/// Security boundary: clicking the notification only opens the full Malo window, which always
+/// displays the authoritative raw target/command separately from the unverified reason.
+#[must_use]
+pub fn notification_body_from_reason(reason: &str, fallback: String) -> String {
+    let clean = strip_unsafe_display_chars(reason).trim().to_owned();
+    if clean.is_empty() { fallback } else { clean }
+}
+
 /// If `guard.notify_before_popup` is active and a GUI session exists, displays a real OS system
 /// notification (zero buttons inside the notification, zero extra window) and waits for the user
 /// to click it before opening the full Malo window. Returns `Some(reason)` on dismiss/timeout.

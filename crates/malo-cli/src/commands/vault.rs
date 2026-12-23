@@ -1450,17 +1450,11 @@ fn request_vault_exec_approval(
         .collect::<Vec<_>>()
         .join(", ");
     let timeout_secs = ctx.config.guard.timeout_seconds;
-    let notif_body = if reason.is_empty() {
-        format!("{target} · {cmd_preview}")
-    } else {
-        format!("{cmd_preview} — {reason}")
-    };
-    if let Some(deny_reason) = gate_with_system_notification(
-        ctx,
-        "Malo — Approbation demandée",
-        &notif_body,
-        timeout_secs,
-    ) {
+    let notif_body =
+        crate::context::notification_body_from_reason(reason, format!("{target} · {cmd_preview}"));
+    if let Some(deny_reason) =
+        gate_with_system_notification(ctx, "Approbation demandée", &notif_body, timeout_secs)
+    {
         return Ok(ApprovalResponse {
             version: IPC_PROTOCOL_VERSION,
             id: format!("vault-{short_nonce}-{}", malo_core::time::now_epoch_secs()),
@@ -1556,17 +1550,13 @@ fn prompt_missing_secret(
         malo_core::config::DEFAULT_INPUT_PROMPT_TIMEOUT_SECONDS,
         malo_core::config::MAX_TIMEOUT_SECONDS,
     );
-    let notif_body = if reason.is_empty() {
-        format!("Secret demandé : {secret_name} (${env_var})")
-    } else {
-        format!("{secret_name} (${env_var}) — {reason}")
-    };
-    if let Some(deny_reason) = gate_with_system_notification(
-        ctx,
-        "Malo — Saisie d'un secret demandée",
-        &notif_body,
-        timeout_secs,
-    ) {
+    let notif_body = crate::context::notification_body_from_reason(
+        reason,
+        format!("Secret demandé : {secret_name} (${env_var})"),
+    );
+    if let Some(deny_reason) =
+        gate_with_system_notification(ctx, "Secret demandé", &notif_body, timeout_secs)
+    {
         return Ok(SecretPromptResponse {
             version: IPC_PROTOCOL_VERSION,
             id: format!("sec-{short_nonce}-{}", malo_core::time::now_epoch_secs()),

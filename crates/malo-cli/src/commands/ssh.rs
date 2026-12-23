@@ -805,13 +805,12 @@ fn request_human_approval(
     let self_info = malo_os::read_process_info(std::process::id());
     let timeout_secs = ctx.config.guard.timeout_seconds;
     let first_cmd = prepared.commands.first().map_or("", |c| c.raw.as_str());
-    let notif_body = if prepared.reason_unverified.is_empty() {
-        format!("{} : {first_cmd}", prepared.host_alias)
-    } else {
-        format!("{} — {}", prepared.host_alias, prepared.reason_unverified)
-    };
+    let notif_body = crate::context::notification_body_from_reason(
+        &prepared.reason_unverified,
+        format!("{} : {first_cmd}", prepared.host_alias),
+    );
     if let Some(deny_reason) =
-        gate_with_system_notification(ctx, "Malo — Demande SSH", &notif_body, timeout_secs)
+        gate_with_system_notification(ctx, "Demande SSH", &notif_body, timeout_secs)
     {
         return Ok(ApprovalResponse {
             version: IPC_PROTOCOL_VERSION,
@@ -912,17 +911,13 @@ fn request_human_ssh_host_registration(
         malo_core::config::DEFAULT_INPUT_PROMPT_TIMEOUT_SECONDS,
         malo_core::config::MAX_TIMEOUT_SECONDS,
     );
-    let notif_body = if reason.is_empty() {
-        format!("Nouvel hôte SSH demandé : {alias}")
-    } else {
-        format!("{alias} — {reason}")
-    };
-    if let Some(deny_reason) = gate_with_system_notification(
-        ctx,
-        "Malo — Enregistrement hôte SSH",
-        &notif_body,
-        timeout_secs,
-    ) {
+    let notif_body = crate::context::notification_body_from_reason(
+        reason,
+        format!("Nouvel hôte SSH demandé : {alias}"),
+    );
+    if let Some(deny_reason) =
+        gate_with_system_notification(ctx, "Enregistrement hôte SSH", &notif_body, timeout_secs)
+    {
         return Ok(SshHostPromptResponse {
             version: IPC_PROTOCOL_VERSION,
             id,

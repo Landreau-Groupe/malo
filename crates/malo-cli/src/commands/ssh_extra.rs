@@ -326,13 +326,10 @@ fn request_ssh_op_approval(
     );
     let self_info = malo_os::read_process_info(std::process::id());
     let timeout_secs = ctx.config.guard.timeout_seconds;
-    let notif_body = if reason.is_empty() {
-        format!("{target} ({action})")
-    } else {
-        format!("{target} — {reason}")
-    };
+    let notif_body =
+        crate::context::notification_body_from_reason(reason, format!("{target} ({action})"));
     if let Some(deny_reason) =
-        gate_with_system_notification(ctx, "Malo — Demande SSH", &notif_body, timeout_secs)
+        gate_with_system_notification(ctx, "Demande SSH", &notif_body, timeout_secs)
     {
         return Ok(ApprovalResponse {
             version: IPC_PROTOCOL_VERSION,
