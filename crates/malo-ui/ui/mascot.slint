@@ -33,52 +33,54 @@ export component MaloIcon inherits Rectangle {
     }
 }
 
-// Emblème minimaliste de marque Malo dans la barre latérale.
+// Emblème minimaliste de marque Malo avec dégradé indigo-cyan moderne.
 export component MaloBrandMark inherits Rectangle {
-    in property <length> box-size: 32px;
+    in property <length> box-size: 34px;
 
     width: root.box-size;
     height: root.box-size;
-    border-radius: Theme.radius-md;
-    background: Theme.primary-bg;
+    border-radius: 10px;
+    background: @linear-gradient(135deg, #3B82F6 0%, #06B6D4 100%);
+    border-width: 1px;
+    border-color: Theme.dark-mode ? #60A5FA : #2563EB;
 
     MaloIcon {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         name: "mark";
-        size: root.box-size * 0.62;
-        tint: Theme.primary-fg;
+        size: root.box-size * 0.58;
+        tint: #FFFFFF;
     }
 }
 
-// Pastille d'état sémantique sobre (remplace les anciens badges/sprites 3D).
+// Pastille d'état sémantique moderne (squircle teinté + bordure fine).
 export component MaloStatusIcon inherits Rectangle {
     in property <string> state: "calm"; // "calm" | "shield" | "question" | "alert"
-    in property <length> box-size: 40px;
+    in property <length> box-size: 42px;
 
     width: root.box-size;
     height: root.box-size;
-    border-radius: Theme.radius-md;
+    border-radius: 11px;
     background: root.state == "alert" ? Theme.danger-bg
         : root.state == "question" ? Theme.warning-bg
         : root.state == "shield" ? Theme.success-bg
-        : Theme.surface-muted;
+        : Theme.accent-bg;
     border-width: 1px;
     border-color: root.state == "alert" ? Theme.danger-border
         : root.state == "question" ? Theme.warning-border
         : root.state == "shield" ? Theme.success-border
-        : Theme.border-subtle;
+        : Theme.accent-border;
 
     MaloIcon {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        size: root.box-size * 0.52;
+        size: root.box-size * 0.50;
         name: root.state == "alert" ? "shield-alert"
             : root.state == "shield" ? "shield-check"
             : "shield";
         tint: root.state == "alert" ? Theme.danger-fg
             : root.state == "question" ? Theme.warning-fg
             : root.state == "shield" ? Theme.success-fg
-            : Theme.text-secondary;
+            : Theme.accent-fg;
     }
 }

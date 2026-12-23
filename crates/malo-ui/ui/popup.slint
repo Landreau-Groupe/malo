@@ -11,6 +11,48 @@ import {
     SecondaryButton,
 } from "components.slint";
 
+// Encart ambre réutilisable pour afficher clairement le "Pourquoi" déclaré par l'appelant.
+component UnverifiedReasonBanner inherits Rectangle {
+    in property <string> text: "";
+    in property <string> empty-hint: "Aucun motif fourni par l'appelant — vérifiez attentivement avant d'autoriser.";
+
+    border-radius: Theme.radius-md;
+    background: Theme.warning-bg;
+    border-width: 1px;
+    border-color: Theme.warning-border;
+
+    VerticalLayout {
+        padding: 13px;
+        spacing: 5px;
+        HorizontalLayout {
+            spacing: 7px;
+            alignment: start;
+            VerticalLayout {
+                alignment: center;
+                MaloIcon {
+                    name: "shield-alert";
+                    size: 14px;
+                    tint: Theme.warning-fg;
+                }
+            }
+            Text {
+                text: "POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ)";
+                color: Theme.warning-fg;
+                font-size: 10.5px;
+                font-weight: 700;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        Text {
+            text: root.text != "" ? root.text : root.empty-hint;
+            color: root.text != "" ? Theme.text : Theme.text-muted;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+    }
+}
+
 export component ApprovalPopupWindow inherits Window {
     in property <string> title-text: "Demande d'approbation";
     in property <string> kind-icon: "shield";
@@ -22,11 +64,11 @@ export component ApprovalPopupWindow inherits Window {
     in property <string> commands-text: "";
     in property <string> reason-unverified: "";
     in property <float> remaining-ratio: 1.0;
-    in property <int> remaining-seconds: 30;
+    in property <int> remaining-seconds: 120;
     in property <bool> allow-enabled: false;
     in property <bool> can-allow-ttl: false;
     in property <string> allow-ttl-label: "Autoriser temporairement";
-    in-out property <bool> dark-mode: false;
+    in-out property <bool> dark-mode: true;
     changed dark-mode => { Theme.dark-mode = root.dark-mode; }
     in-out property <string> refusal-reason: "";
 
@@ -35,16 +77,16 @@ export component ApprovalPopupWindow inherits Window {
     callback decide-allow-ttl();
 
     title: "Malo — Approbation requise";
-    preferred-width: 580px;
-    preferred-height: 520px;
+    preferred-width: 590px;
+    preferred-height: 540px;
     min-width: 540px;
-    min-height: 490px;
+    min-height: 500px;
     always-on-top: true;
     background: Theme.bg;
     forward-focus: deny-btn;
 
     init => {
-        root.dark-mode = Palette.color-scheme == ColorScheme.dark;
+        root.dark-mode = Palette.color-scheme != ColorScheme.light;
         Theme.dark-mode = root.dark-mode;
         deny-btn.focus();
     }
@@ -59,28 +101,34 @@ export component ApprovalPopupWindow inherits Window {
         }
 
         VerticalLayout {
-            padding: 20px;
-            spacing: 12px;
+            padding: 22px;
+            spacing: 14px;
 
-            // Header
+            // Header moderne avec squircle sémantique
             HorizontalLayout {
-                spacing: 12px;
+                spacing: 13px;
 
                 VerticalLayout {
                     alignment: center;
                     Rectangle {
-                        width: 40px;
-                        height: 40px;
-                        border-radius: Theme.radius-md;
-                        background: Theme.surface;
+                        width: 42px;
+                        height: 42px;
+                        border-radius: 11px;
+                        background: root.risk-label == "DANGEREUX" ? Theme.danger-bg
+                            : root.risk-label == "ÉCRITURE" ? Theme.warning-bg
+                            : Theme.accent-bg;
                         border-width: 1px;
-                        border-color: Theme.border-subtle;
+                        border-color: root.risk-label == "DANGEREUX" ? Theme.danger-border
+                            : root.risk-label == "ÉCRITURE" ? Theme.warning-border
+                            : Theme.accent-border;
                         MaloIcon {
                             x: 11px;
                             y: 11px;
                             name: root.kind-icon;
-                            size: 18px;
-                            tint: Theme.text;
+                            size: 20px;
+                            tint: root.risk-label == "DANGEREUX" ? Theme.danger-fg
+                                : root.risk-label == "ÉCRITURE" ? Theme.warning-fg
+                                : Theme.accent-fg;
                         }
                     }
                 }
@@ -90,12 +138,12 @@ export component ApprovalPopupWindow inherits Window {
                     spacing: 3px;
                     horizontal-stretch: 1;
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: 9px;
                         alignment: start;
                         Text {
                             text: root.title-text;
                             color: Theme.text;
-                            font-size: 16px;
+                            font-size: 16.5px;
                             font-weight: 700;
                             vertical-alignment: center;
                             overflow: elide;
@@ -125,43 +173,47 @@ export component ApprovalPopupWindow inherits Window {
                 }
             }
 
-            // Countdown bar
+            // Barre de compte à rebours dégradée
             Rectangle {
-                height: 4px;
-                border-radius: 2px;
+                height: 5px;
+                border-radius: 2.5px;
                 background: Theme.surface-muted;
                 clip: true;
                 Rectangle {
                     x: 0px;
                     y: 0px;
-                    height: 4px;
+                    height: 5px;
                     width: parent.width * max(0.0, min(1.0, root.remaining-ratio));
-                    border-radius: 2px;
-                    background: root.remaining-seconds <= 5 ? Theme.danger-solid : Theme.accent;
+                    border-radius: 2.5px;
+                    background: (root.remaining-seconds <= 5 || root.risk-label == "DANGEREUX")
+                        ? @linear-gradient(90deg, #DC2626 0%, #FB7185 100%)
+                        : root.risk-label == "ÉCRITURE"
+                        ? @linear-gradient(90deg, #D97706 0%, #FBBF24 100%)
+                        : @linear-gradient(90deg, #2563EB 0%, #38BDF8 100%);
                 }
             }
 
-            // Authoritative target & commands
+            // Carte cible et commandes (puits terminal sombre)
             TwCard {
                 vertical-stretch: 1;
-                min-height: 110px;
+                min-height: 120px;
                 ScrollView {
                     VerticalLayout {
                         width: parent.visible-width;
                         alignment: start;
-                        padding: 14px;
-                        spacing: 8px;
+                        padding: 15px;
+                        spacing: 9px;
 
                         Text {
                             text: "CIBLE EXACTE (" + root.action-text + ")";
                             color: Theme.text-muted;
-                            font-size: 11px;
-                            font-weight: 600;
+                            font-size: 10.5px;
+                            font-weight: 700;
                         }
                         Text {
                             text: root.target-text;
                             color: Theme.text;
-                            font-size: 13.5px;
+                            font-size: 14px;
                             font-weight: 600;
                             wrap: word-wrap;
                         }
@@ -172,12 +224,12 @@ export component ApprovalPopupWindow inherits Window {
                             wrap: word-wrap;
                         }
                         if root.commands-text != "": Rectangle {
-                            border-radius: Theme.radius-sm;
-                            background: Theme.surface-muted;
+                            border-radius: 9px;
+                            background: Theme.surface-well;
                             border-width: 1px;
                             border-color: Theme.border-subtle;
                             VerticalLayout {
-                                padding: 10px;
+                                padding: 11px;
                                 alignment: start;
                                 Text {
                                     text: root.commands-text;
@@ -191,33 +243,12 @@ export component ApprovalPopupWindow inherits Window {
                 }
             }
 
-            // Unverified caller declaration (always visible so the "Pourquoi" is immediately obvious)
-            Rectangle {
-                border-radius: Theme.radius-md;
-                background: Theme.warning-bg;
-                border-width: 1px;
-                border-color: Theme.warning-border;
-                VerticalLayout {
-                    padding: 12px;
-                    spacing: 4px;
-                    Text {
-                        text: "POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ)";
-                        color: Theme.warning-fg;
-                        font-size: 10.5px;
-                        font-weight: 700;
-                    }
-                    Text {
-                        text: root.reason-unverified != ""
-                            ? root.reason-unverified
-                            : "Aucun motif fourni par l'appelant — vérifiez attentivement la cible et la commande avant d'autoriser.";
-                        color: root.reason-unverified != "" ? Theme.text : Theme.text-muted;
-                        font-size: 12.5px;
-                        wrap: word-wrap;
-                    }
-                }
+            UnverifiedReasonBanner {
+                text: root.reason-unverified;
+                empty-hint: "Aucun motif fourni par l'appelant — vérifiez attentivement la cible et la commande avant d'autoriser.";
             }
 
-            // Optional refusal reason
+            // Motif de refus optionnel avec pastille Esc
             VerticalLayout {
                 vertical-stretch: 0;
                 spacing: 6px;
@@ -230,13 +261,14 @@ export component ApprovalPopupWindow inherits Window {
                 TwInput {
                     text <=> root.refusal-reason;
                     placeholder: "Ex. opération non demandée";
+                    key-hint: "Esc";
                     accepted => { root.decide-deny(root.refusal-reason); }
                 }
             }
 
-            // Action footer
+            // Pied d'action moderne
             HorizontalLayout {
-                spacing: 8px;
+                spacing: 9px;
                 alignment: end;
 
                 if root.can-allow-ttl: SecondaryButton {
@@ -270,9 +302,9 @@ export component SecretPromptWindow inherits Window {
     in property <bool> allow-save: true;
     in property <bool> allow-use-once: true;
     in property <float> remaining-ratio: 1.0;
-    in property <int> remaining-seconds: 60;
+    in property <int> remaining-seconds: 180;
     in property <bool> allow-enabled: false;
-    in-out property <bool> dark-mode: false;
+    in-out property <bool> dark-mode: true;
     changed dark-mode => { Theme.dark-mode = root.dark-mode; }
     in-out property <string> secret-input: "";
     in-out property <string> refusal-reason: "";
@@ -284,16 +316,16 @@ export component SecretPromptWindow inherits Window {
     callback validate-live(string);
 
     title: "Malo — Saisie sécurisée d'un secret";
-    preferred-width: 580px;
-    preferred-height: 600px;
+    preferred-width: 590px;
+    preferred-height: 620px;
     min-width: 540px;
-    min-height: 560px;
+    min-height: 570px;
     always-on-top: true;
     background: Theme.bg;
     forward-focus: secret-field;
 
     init => {
-        root.dark-mode = Palette.color-scheme == ColorScheme.dark;
+        root.dark-mode = Palette.color-scheme != ColorScheme.light;
         Theme.dark-mode = root.dark-mode;
         secret-field.focus();
     }
@@ -309,28 +341,28 @@ export component SecretPromptWindow inherits Window {
         }
 
         VerticalLayout {
-            padding: 20px;
-            spacing: 12px;
+            padding: 22px;
+            spacing: 14px;
 
-            // Header
+            // Header cyan / coffre
             HorizontalLayout {
-                spacing: 12px;
+                spacing: 13px;
 
                 VerticalLayout {
                     alignment: center;
                     Rectangle {
-                        width: 40px;
-                        height: 40px;
-                        border-radius: Theme.radius-md;
-                        background: Theme.accent-bg;
+                        width: 42px;
+                        height: 42px;
+                        border-radius: 11px;
+                        background: Theme.cyan-bg;
                         border-width: 1px;
-                        border-color: Theme.accent-border;
+                        border-color: Theme.cyan-border;
                         MaloIcon {
                             x: 11px;
                             y: 11px;
                             name: "vault";
-                            size: 18px;
-                            tint: Theme.accent-fg;
+                            size: 20px;
+                            tint: Theme.cyan-fg;
                         }
                     }
                 }
@@ -340,12 +372,12 @@ export component SecretPromptWindow inherits Window {
                     spacing: 3px;
                     horizontal-stretch: 1;
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: 9px;
                         alignment: start;
                         Text {
                             text: "Identifiant demandé (absent du coffre)";
                             color: Theme.text;
-                            font-size: 15.5px;
+                            font-size: 16px;
                             font-weight: 700;
                             vertical-alignment: center;
                             overflow: elide;
@@ -354,9 +386,9 @@ export component SecretPromptWindow inherits Window {
                             alignment: center;
                             TwBadge {
                                 text: root.kind-label;
-                                fg: Theme.accent-fg;
-                                bg: Theme.accent-bg;
-                                stroke: Theme.accent-border;
+                                fg: Theme.cyan-fg;
+                                bg: Theme.cyan-bg;
+                                stroke: Theme.cyan-border;
                             }
                         }
                     }
@@ -369,39 +401,41 @@ export component SecretPromptWindow inherits Window {
                 }
             }
 
-            // Countdown bar
+            // Barre de compte à rebours cyan-bleu
             Rectangle {
-                height: 4px;
-                border-radius: 2px;
+                height: 5px;
+                border-radius: 2.5px;
                 background: Theme.surface-muted;
                 clip: true;
                 Rectangle {
                     x: 0px;
                     y: 0px;
-                    height: 4px;
+                    height: 5px;
                     width: parent.width * max(0.0, min(1.0, root.remaining-ratio));
-                    border-radius: 2px;
-                    background: root.remaining-seconds <= 5 ? Theme.danger-solid : Theme.accent;
+                    border-radius: 2.5px;
+                    background: root.remaining-seconds <= 5
+                        ? @linear-gradient(90deg, #DC2626 0%, #FB7185 100%)
+                        : @linear-gradient(90deg, #2563EB 0%, #22D3EE 100%);
                 }
             }
 
-            // Target & blind-injection context
+            // Contexte d'injection aveugle
             TwCard {
                 vertical-stretch: 1;
-                min-height: 110px;
+                min-height: 120px;
                 ScrollView {
                     VerticalLayout {
                         width: parent.visible-width;
                         alignment: start;
-                        padding: 14px;
-                        spacing: 8px;
+                        padding: 15px;
+                        spacing: 9px;
 
                         HorizontalLayout {
                             spacing: 8px;
                             Text {
                                 text: "Secret : " + root.secret-name;
                                 color: Theme.text;
-                                font-size: 14px;
+                                font-size: 14.5px;
                                 font-weight: 700;
                                 horizontal-stretch: 1;
                                 vertical-alignment: center;
@@ -410,34 +444,34 @@ export component SecretPromptWindow inherits Window {
                             TwBadge {
                                 max-width: 220px;
                                 text: "$" + root.env-var;
-                                fg: Theme.accent-fg;
-                                bg: Theme.accent-bg;
-                                stroke: Theme.accent-border;
+                                fg: Theme.cyan-fg;
+                                bg: Theme.cyan-bg;
+                                stroke: Theme.cyan-border;
                             }
                         }
 
                         Text {
                             text: "La valeur collée ci-dessous ne sera jamais lisible par l'agent ni écrite dans les journaux.";
-                            color: Theme.success-fg;
+                            color: Theme.cyan-fg;
                             font-size: 12px;
                             font-weight: 500;
                             wrap: word-wrap;
                         }
 
                         if root.command-preview != "": Rectangle {
-                            border-radius: Theme.radius-sm;
-                            background: Theme.surface-muted;
+                            border-radius: 9px;
+                            background: Theme.surface-well;
                             border-width: 1px;
                             border-color: Theme.border-subtle;
                             VerticalLayout {
-                                padding: 10px;
+                                padding: 11px;
                                 alignment: start;
                                 spacing: 4px;
                                 Text {
                                     text: "COMMANDE DESTINATAIRE (INJECTION AVEUGLE)";
                                     color: Theme.text-muted;
-                                    font-size: 10.5px;
-                                    font-weight: 600;
+                                    font-size: 10px;
+                                    font-weight: 700;
                                 }
                                 Text {
                                     text: root.command-preview;
@@ -458,33 +492,12 @@ export component SecretPromptWindow inherits Window {
                 }
             }
 
-            // Unverified caller declaration (always visible so the "Pourquoi" is immediately obvious)
-            Rectangle {
-                border-radius: Theme.radius-md;
-                background: Theme.warning-bg;
-                border-width: 1px;
-                border-color: Theme.warning-border;
-                VerticalLayout {
-                    padding: 12px;
-                    spacing: 4px;
-                    Text {
-                        text: "POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ)";
-                        color: Theme.warning-fg;
-                        font-size: 10.5px;
-                        font-weight: 700;
-                    }
-                    Text {
-                        text: root.reason-unverified != ""
-                            ? root.reason-unverified
-                            : "Aucun motif fourni par l'appelant — vérifiez l'identifiant demandé avant de saisir.";
-                        color: root.reason-unverified != "" ? Theme.text : Theme.text-muted;
-                        font-size: 12.5px;
-                        wrap: word-wrap;
-                    }
-                }
+            UnverifiedReasonBanner {
+                text: root.reason-unverified;
+                empty-hint: "Aucun motif fourni par l'appelant — vérifiez l'identifiant demandé avant de saisir.";
             }
 
-            // Masked secret input (focused directly for instant Ctrl/Cmd+V; Escape always denies)
+            // Champ secret masqué
             VerticalLayout {
                 vertical-stretch: 0;
                 spacing: 6px;
@@ -519,10 +532,10 @@ export component SecretPromptWindow inherits Window {
                 }
             }
 
-            // Primary actions placed immediately after secret-input for clean Tab order
+            // Actions principales
             HorizontalLayout {
                 vertical-stretch: 0;
-                spacing: 8px;
+                spacing: 9px;
                 alignment: end;
 
                 if root.allow-use-once: SecondaryButton {
@@ -545,7 +558,7 @@ export component SecretPromptWindow inherits Window {
                 }
             }
 
-            // Optional refusal reason below actions
+            // Motif de refus optionnel
             VerticalLayout {
                 vertical-stretch: 0;
                 spacing: 6px;
@@ -558,6 +571,7 @@ export component SecretPromptWindow inherits Window {
                 TwInput {
                     text <=> root.refusal-reason;
                     placeholder: "Ex. clé non autorisée pour cet outil";
+                    key-hint: "Esc";
                     accepted => {
                         root.secret-input = "";
                         root.decide-deny(root.refusal-reason);
@@ -576,9 +590,9 @@ export component SshHostPromptWindow inherits Window {
     in property <string> caller-cmd: "";
     in property <string> reason-unverified: "";
     in property <float> remaining-ratio: 1.0;
-    in property <int> remaining-seconds: 60;
+    in property <int> remaining-seconds: 180;
     in property <bool> allow-enabled: false;
-    in-out property <bool> dark-mode: false;
+    in-out property <bool> dark-mode: true;
     changed dark-mode => { Theme.dark-mode = root.dark-mode; }
     in-out property <int> env-index: 0;
     in-out property <string> target-input: "";
@@ -590,16 +604,16 @@ export component SshHostPromptWindow inherits Window {
     callback validate-target(string);
 
     title: "Malo — Enregistrement d'un hôte SSH";
-    preferred-width: 580px;
-    preferred-height: 630px;
+    preferred-width: 590px;
+    preferred-height: 650px;
     min-width: 540px;
-    min-height: 590px;
+    min-height: 600px;
     always-on-top: true;
     background: Theme.bg;
     forward-focus: ssh-deny-btn;
 
     init => {
-        root.dark-mode = Palette.color-scheme == ColorScheme.dark;
+        root.dark-mode = Palette.color-scheme != ColorScheme.light;
         Theme.dark-mode = root.dark-mode;
         ssh-deny-btn.focus();
     }
@@ -614,19 +628,19 @@ export component SshHostPromptWindow inherits Window {
         }
 
         VerticalLayout {
-            padding: 20px;
-            spacing: 12px;
+            padding: 22px;
+            spacing: 13px;
 
-            // Header
+            // Header SSH indigo
             HorizontalLayout {
-                spacing: 12px;
+                spacing: 13px;
 
                 VerticalLayout {
                     alignment: center;
                     Rectangle {
-                        width: 40px;
-                        height: 40px;
-                        border-radius: Theme.radius-md;
+                        width: 42px;
+                        height: 42px;
+                        border-radius: 11px;
                         background: Theme.accent-bg;
                         border-width: 1px;
                         border-color: Theme.accent-border;
@@ -634,7 +648,7 @@ export component SshHostPromptWindow inherits Window {
                             x: 11px;
                             y: 11px;
                             name: "ssh";
-                            size: 18px;
+                            size: 20px;
                             tint: Theme.accent-fg;
                         }
                     }
@@ -645,12 +659,12 @@ export component SshHostPromptWindow inherits Window {
                     spacing: 3px;
                     horizontal-stretch: 1;
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: 9px;
                         alignment: start;
                         Text {
                             text: "Nouvel hôte SSH demandé";
                             color: Theme.text;
-                            font-size: 15.5px;
+                            font-size: 16px;
                             font-weight: 700;
                             vertical-alignment: center;
                             overflow: elide;
@@ -675,23 +689,25 @@ export component SshHostPromptWindow inherits Window {
                 }
             }
 
-            // Countdown bar
+            // Barre de compte à rebours indigo-cyan
             Rectangle {
-                height: 4px;
-                border-radius: 2px;
+                height: 5px;
+                border-radius: 2.5px;
                 background: Theme.surface-muted;
                 clip: true;
                 Rectangle {
                     x: 0px;
                     y: 0px;
-                    height: 4px;
+                    height: 5px;
                     width: parent.width * max(0.0, min(1.0, root.remaining-ratio));
-                    border-radius: 2px;
-                    background: root.remaining-seconds <= 5 ? Theme.danger-solid : Theme.accent;
+                    border-radius: 2.5px;
+                    background: root.remaining-seconds <= 5
+                        ? @linear-gradient(90deg, #DC2626 0%, #FB7185 100%)
+                        : @linear-gradient(90deg, #4F46E5 0%, #38BDF8 100%);
                 }
             }
 
-            // Context card
+            // Carte contexte hôte
             TwCard {
                 vertical-stretch: 1;
                 min-height: 110px;
@@ -699,8 +715,8 @@ export component SshHostPromptWindow inherits Window {
                     VerticalLayout {
                         width: parent.visible-width;
                         alignment: start;
-                        padding: 14px;
-                        spacing: 8px;
+                        padding: 15px;
+                        spacing: 9px;
 
                         Text {
                             text: "Cet alias SSH n'est pas encore déclaré dans malo.toml. Vérifiez la cible avant de l'enregistrer ; aucune commande ne sera exécutée sans une approbation explicite distincte.";
@@ -715,7 +731,7 @@ export component SshHostPromptWindow inherits Window {
                             border-width: 1px;
                             border-color: Theme.danger-border;
                             VerticalLayout {
-                                padding: 8px;
+                                padding: 9px;
                                 Text {
                                     text: "Profil PROD : cet hôte sera enregistré, mais toute commande en attente restera bloquée par défaut.";
                                     color: Theme.danger-fg;
@@ -727,19 +743,19 @@ export component SshHostPromptWindow inherits Window {
                         }
 
                         if root.command-preview != "": Rectangle {
-                            border-radius: Theme.radius-sm;
-                            background: Theme.surface-muted;
+                            border-radius: 9px;
+                            background: Theme.surface-well;
                             border-width: 1px;
                             border-color: Theme.border-subtle;
                             VerticalLayout {
-                                padding: 10px;
+                                padding: 11px;
                                 alignment: start;
                                 spacing: 4px;
                                 Text {
                                     text: "COMMANDE(S) EN ATTENTE D'APPROBATION";
                                     color: Theme.text-muted;
-                                    font-size: 10.5px;
-                                    font-weight: 600;
+                                    font-size: 10px;
+                                    font-weight: 700;
                                 }
                                 Text {
                                     text: root.command-preview;
@@ -760,33 +776,12 @@ export component SshHostPromptWindow inherits Window {
                 }
             }
 
-            // Unverified caller declaration (always visible so the "Pourquoi" is immediately obvious)
-            Rectangle {
-                border-radius: Theme.radius-md;
-                background: Theme.warning-bg;
-                border-width: 1px;
-                border-color: Theme.warning-border;
-                VerticalLayout {
-                    padding: 12px;
-                    spacing: 4px;
-                    Text {
-                        text: "POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ)";
-                        color: Theme.warning-fg;
-                        font-size: 10.5px;
-                        font-weight: 700;
-                    }
-                    Text {
-                        text: root.reason-unverified != ""
-                            ? root.reason-unverified
-                            : "Aucun motif fourni par l'appelant — vérifiez l'identifiant demandé avant de saisir.";
-                        color: root.reason-unverified != "" ? Theme.text : Theme.text-muted;
-                        font-size: 12.5px;
-                        wrap: word-wrap;
-                    }
-                }
+            UnverifiedReasonBanner {
+                text: root.reason-unverified;
+                empty-hint: "Aucun motif fourni par l'appelant — vérifiez l'adresse de l'hôte avant de l'enregistrer.";
             }
 
-            // Environment + Target inputs
+            // Environnement et cible SSH
             VerticalLayout {
                 vertical-stretch: 0;
                 spacing: 8px;
@@ -841,10 +836,10 @@ export component SshHostPromptWindow inherits Window {
                 }
             }
 
-            // Primary actions placed right after target input
+            // Actions principales
             HorizontalLayout {
                 vertical-stretch: 0;
-                spacing: 8px;
+                spacing: 9px;
                 alignment: end;
 
                 PrimaryButton {
@@ -859,7 +854,7 @@ export component SshHostPromptWindow inherits Window {
                 }
             }
 
-            // Optional refusal reason below actions
+            // Motif de refus optionnel
             VerticalLayout {
                 vertical-stretch: 0;
                 spacing: 6px;
@@ -872,6 +867,7 @@ export component SshHostPromptWindow inherits Window {
                 TwInput {
                     text <=> root.refusal-reason;
                     placeholder: "Ex. serveur non reconnu ou accès interdit";
+                    key-hint: "Esc";
                     accepted => { root.decide-deny(root.refusal-reason); }
                 }
             }

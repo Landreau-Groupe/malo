@@ -64,7 +64,7 @@ export component MaloMainWindow inherits Window {
     changed current-page => {
         root.new-secret-value = "";
     }
-    in-out property <bool> dark-mode: false;
+    in-out property <bool> dark-mode: true;
     changed dark-mode => {
         Theme.dark-mode = root.dark-mode;
     }
@@ -129,7 +129,7 @@ export component MaloMainWindow inherits Window {
     // Settings page (Page 6)
     in property <int> selected-preview-level: 1;
     in property <string> level-preview-text: "";
-    in-out property <string> timeout-input: "30";
+    in-out property <string> timeout-input: "120";
     in-out property <bool> notify-before-popup: true;
 
     // Callbacks wired to Rust controller
@@ -163,7 +163,7 @@ export component MaloMainWindow inherits Window {
     background: Theme.bg;
 
     init => {
-        root.dark-mode = Palette.color-scheme == ColorScheme.dark;
+        root.dark-mode = Palette.color-scheme != ColorScheme.light;
         Theme.dark-mode = root.dark-mode;
     }
 
@@ -236,7 +236,7 @@ export component MaloMainWindow inherits Window {
                 // Storage mode card
                 Rectangle {
                     border-radius: Theme.radius-sm;
-                    background: Theme.surface-muted;
+                    background: Theme.surface-well;
                     border-width: 1px;
                     border-color: Theme.border-subtle;
                     VerticalLayout {
@@ -407,53 +407,80 @@ export component MaloMainWindow inherits Window {
                     }
                 }
 
-                // 4 KPI Cards
+                // 4 KPI Cards with subtle top semantic accent bars
                 HorizontalLayout {
+                    height: 86px;
+                    vertical-stretch: 0;
                     spacing: 12px;
 
                     TwCard {
                         horizontal-stretch: 1;
                         VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            Text { text: "NIVEAU DE SÉCURITÉ"; color: Theme.text-muted; font-size: 10.5px; font-weight: 600; }
-                            Text { text: root.security-level + " — " + root.level-label; color: Theme.text; font-size: 17px; font-weight: 700; overflow: elide; }
+                            padding: 0px;
+                            spacing: 0px;
+                            Rectangle { height: 2px; background: @linear-gradient(90deg, #3B82F6 0%, #38BDF8 100%); }
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+                                Text { text: "NIVEAU DE SÉCURITÉ"; color: Theme.text-muted; font-size: 10.5px; font-weight: 700; }
+                                Text { text: root.security-level + " — " + root.level-label; color: Theme.text; font-size: 17px; font-weight: 700; overflow: elide; }
+                            }
                         }
                     }
 
                     TwCard {
                         horizontal-stretch: 1;
                         VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            Text { text: "RÈGLES ACTIVES"; color: Theme.text-muted; font-size: 10.5px; font-weight: 600; }
-                            Text { text: root.rules-count + " règle(s)"; color: Theme.text; font-size: 17px; font-weight: 700; overflow: elide; }
+                            padding: 0px;
+                            spacing: 0px;
+                            Rectangle { height: 2px; background: @linear-gradient(90deg, #D97706 0%, #FBBF24 100%); }
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+                                Text { text: "RÈGLES ACTIVES"; color: Theme.text-muted; font-size: 10.5px; font-weight: 700; }
+                                Text { text: root.rules-count + " règle(s)"; color: Theme.text; font-size: 17px; font-weight: 700; overflow: elide; }
+                            }
                         }
                     }
 
                     TwCard {
                         horizontal-stretch: 1;
                         VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            Text { text: "COFFRE SECRETS"; color: Theme.text-muted; font-size: 10.5px; font-weight: 600; }
-                            Text { text: root.vault-count + " secret(s)"; color: Theme.text; font-size: 17px; font-weight: 700; overflow: elide; }
+                            padding: 0px;
+                            spacing: 0px;
+                            Rectangle { height: 2px; background: @linear-gradient(90deg, #0284C7 0%, #22D3EE 100%); }
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+                                Text { text: "COFFRE SECRETS"; color: Theme.text-muted; font-size: 10.5px; font-weight: 700; }
+                                Text { text: root.vault-count + " secret(s)"; color: Theme.text; font-size: 17px; font-weight: 700; overflow: elide; }
+                            }
                         }
                     }
 
                     TwCard {
                         horizontal-stretch: 1;
                         VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            Text { text: "INTÉGRITÉ AUDIT"; color: Theme.text-muted; font-size: 10.5px; font-weight: 600; }
-                            HorizontalLayout {
-                                alignment: start;
-                                TwBadge {
-                                    text: root.audit-status-label;
-                                    fg: root.audit-ok ? Theme.success-fg : Theme.danger-fg;
-                                    bg: root.audit-ok ? Theme.success-bg : Theme.danger-bg;
-                                    stroke: root.audit-ok ? Theme.success-border : Theme.danger-border;
+                            padding: 0px;
+                            spacing: 0px;
+                            Rectangle {
+                                height: 2px;
+                                background: root.audit-ok
+                                    ? @linear-gradient(90deg, #059669 0%, #34D399 100%)
+                                    : @linear-gradient(90deg, #DC2626 0%, #FB7185 100%);
+                            }
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+                                Text { text: "INTÉGRITÉ AUDIT"; color: Theme.text-muted; font-size: 10.5px; font-weight: 700; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    TwBadge {
+                                        text: root.audit-status-label;
+                                        fg: root.audit-ok ? Theme.success-fg : Theme.danger-fg;
+                                        bg: root.audit-ok ? Theme.success-bg : Theme.danger-bg;
+                                        stroke: root.audit-ok ? Theme.success-border : Theme.danger-border;
+                                    }
                                 }
                             }
                         }

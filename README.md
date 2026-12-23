@@ -1,19 +1,26 @@
 # malo
 
-Suite locale de sécurité déterministe pour encadrer les agents de développement IA (fichiers sensibles, accès SSH, secrets/API, gouvernance de dépôts et journal d'audit SHA-256).
+![Malo — Bouclier déterministe local pour agents IA](docs/media/malo-hero.jpg)
+
+Suite locale de sécurité déterministe pour encadrer les agents de développement IA (fichiers sensibles, gestionnaire & garde SSH remplaçant `sshm`, coffre à secrets/API, gouvernance de dépôts et journal d'audit SHA-256).
 
 - **Binaire unique** (`malo`, Rust édition 2024) : les commandes CLI s'exécutent en quelques millisecondes sans charger l'interface graphique ; `malo gui` et `malo popup` initialisent Slint à la demande (rendu logiciel pur Rust, sans WebView ni GPU).
 - **100 % déterministe** : aucune IA embarquée, aucun appel réseau sortant, aucune télémétrie (vérifié à la compilation par [`deny.toml`](deny.toml)).
 - **Mode portable par défaut (Niveau 1)** : aucun privilège administrateur, aucune modification du système d'exploitation.
 - **Échec sécurisé (*fail-closed*)** : tout dépassement de délai, chemin suspect, commande obfusquée ou absence de session graphique aboutit automatiquement à un refus.
+- **Autonome pour les agents IA** : `malo --help` résume en un seul appel le workflow lecture seule, les commandes encadrées (`-m` / `--reason`, `-n` / `--dry-run`), les codes retour (`0`/`1`/`2`/`3`) et la règle anti-boucle `[DIRECTIVE AGENT IA]`.
 
 ---
 
 ## Interface graphique et pop-ups
 
-L'interface native (`malo gui` et `malo popup`) repose sur un design system inspiré de Tailwind CSS / shadcn-ui (palette Zinc, modes clair et sombre cohérents sur tous les contrôles, contrastes WCAG AA/AAA, icônes vectorielles SVG monochromes, `0 %` CPU au repos).
+L'interface native (`malo gui` et `malo popup`) utilise un design system moderne (thème sombre **Obsidian Slate** et thème clair **Snow Slate**, contrastes WCAG AA/AAA, puits terminal sombres, barres de compte à rebours dégradées, icônes vectorielles SVG monochromes, `0 %` CPU au repos).
 
-### Tableau de bord (mode clair)
+### Tableau de bord (mode sombre Obsidian Slate)
+
+![Tableau de bord Malo en mode sombre](docs/media/malo-dashboard-dark.png)
+
+### Tableau de bord (mode clair Snow Slate)
 
 ![Tableau de bord Malo en mode clair](docs/media/malo-dashboard-light.png)
 
@@ -23,13 +30,15 @@ L'interface native (`malo gui` et `malo popup`) repose sur un design system insp
 
 ### Pop-ups d'approbation, notification système native, saisie masquée et hôte SSH
 
-Par défaut (`guard.notify_before_popup = true`, réglable dans *Paramètres*), toute demande d'un agent déclenche d'abord une **notification système native de l'OS** (Centre de notifications Windows 10/11 sous Windows et WSL2, D-Bus `org.freedesktop.Notifications` sous Linux bureau, Centre de notifications macOS) **sans aucun bouton interne et sans seconde fenêtre** ; un clic sur cette notification ouvre la fenêtre Malo complète. Le focus clavier y est placé par défaut sur **Refuser** (ou directement dans le champ masqué pour la saisie de secret, avec `Échap` refusant instantanément), les boutons d'autorisation sont verrouillés pendant un délai anti-réflexe de `500 ms`, les comptes à rebours étendus (`120 s` par défaut pour les approbations, `180 s` pour les saisies de secrets/hôtes, réglables jusqu'à `300 s`) refusent automatiquement à expiration en émettant `[DIRECTIVE AGENT IA]` sur `stderr`, et le motif fourni par l'appelant est mis en évidence dans un encart distinct (*« POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ) »*).
+Par défaut (`guard.notify_before_popup = true`, réglable dans *Paramètres*), toute demande d'un agent déclenche d'abord une **notification système native de l'OS** (Centre de notifications Windows 10/11 sous Windows et WSL2 via WinRT natif, D-Bus `org.freedesktop.Notifications` sous Linux bureau, Centre de notifications macOS) **sans aucun bouton interne et sans seconde fenêtre** ; un clic sur cette notification ouvre la fenêtre Malo complète. Le focus clavier y est placé par défaut sur **Refuser** (ou directement dans le champ masqué pour la saisie de secret, avec `Échap` refusant instantanément), les boutons d'autorisation sont verrouillés pendant un délai anti-réflexe de `500 ms`, les comptes à rebours étendus (`120 s` par défaut pour les approbations, `180 s` pour les saisies de secrets/hôtes, réglables jusqu'à `300 s`) refusent automatiquement à expiration en émettant `[DIRECTIVE AGENT IA]` sur `stderr`, et le motif fourni par l'appelant est mis en évidence dans un encart distinct (*« POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ) »*).
 
 ![Pop-ups Malo : approbation SSH, saisie masquée d'un secret et enregistrement d'un hôte SSH](docs/media/malo-popups.png)
 
 ---
 
 ## Fonctionnalités principales
+
+![Quatre piliers déterministes Malo : Coffre à secrets, Garde SSH, Protection fichiers et Journal d'audit SHA-256](docs/media/malo-security-pillars.jpg)
 
 ### 1. Coffre à secrets chiffré et injection aveugle (`malo vault`)
 

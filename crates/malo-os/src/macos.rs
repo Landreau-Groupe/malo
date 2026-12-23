@@ -53,7 +53,7 @@ fn c_char_array_to_string(buf: &[libc::c_char]) -> String {
     let bytes: Vec<u8> = buf
         .iter()
         .take_while(|&&ch| ch != 0)
-        .map(|&ch| ch.to_ne_bytes()[0])
+        .map(|&ch| u8::from_ne_bytes(ch.to_ne_bytes()))
         .collect();
     strip_unsafe_display_chars(&String::from_utf8_lossy(&bytes))
         .trim()

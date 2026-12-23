@@ -3,7 +3,7 @@ import { MaloIcon } from "mascot.slint";
 
 export component TwCard inherits Rectangle {
     border-radius: Theme.radius-md;
-    background: Theme.surface;
+    background: @linear-gradient(180deg, Theme.surface-top 0%, Theme.surface 100%);
     border-width: 1px;
     border-color: Theme.border-subtle;
     clip: true;
@@ -16,15 +16,15 @@ export component TwBadge inherits Rectangle {
     in property <color> stroke: Theme.border-subtle;
 
     height: 22px;
-    border-radius: Theme.radius-sm;
+    border-radius: Theme.radius-pill;
     background: root.bg;
     border-width: 1px;
     border-color: root.stroke;
     clip: true;
 
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
+        padding-left: 9px;
+        padding-right: 9px;
         alignment: center;
         Text {
             text: root.text;
@@ -37,16 +37,17 @@ export component TwBadge inherits Rectangle {
     }
 }
 
-// Champ de saisie 100 % custom (remplace std-widgets::LineEdit pour un vrai rendu Tailwind clair/sombre).
+// Champ de saisie 100 % custom (rendu moderne clair/sombre + pastille raccourci clavier optionnelle).
 export component TwInput inherits Rectangle {
     in-out property <string> text: "";
     in property <string> placeholder: "";
+    in property <string> key-hint: "";
     in property <InputType> input-type: InputType.text;
     in property <bool> enabled: true;
     callback accepted();
     callback edited(string);
 
-    height: 36px;
+    height: 38px;
     min-width: 110px;
     border-radius: Theme.radius-sm;
     background: Theme.input-bg;
@@ -62,9 +63,9 @@ export component TwInput inherits Rectangle {
     }
 
     if root.text == "" && root.placeholder != "": Text {
-        x: 11px;
+        x: 12px;
         y: 0px;
-        width: parent.width - 22px;
+        width: parent.width - (root.key-hint != "" ? 60px : 24px);
         height: parent.height;
         text: root.placeholder;
         color: Theme.placeholder;
@@ -74,9 +75,9 @@ export component TwInput inherits Rectangle {
     }
 
     ti := TextInput {
-        x: 11px;
+        x: 12px;
         y: 0px;
-        width: parent.width - 22px;
+        width: parent.width - (root.key-hint != "" ? 60px : 24px);
         height: parent.height;
         text <=> root.text;
         input-type: root.input-type;
@@ -90,6 +91,27 @@ export component TwInput inherits Rectangle {
         accepted => { root.accepted(); }
         edited => { root.edited(self.text); }
     }
+
+    if root.key-hint != "": Rectangle {
+        x: parent.width - 42px;
+        y: 8px;
+        width: 34px;
+        height: 22px;
+        border-radius: 5px;
+        background: Theme.surface-muted;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        Text {
+            width: 100%;
+            height: 100%;
+            text: root.key-hint;
+            color: Theme.text-muted;
+            font-size: 10.5px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
 }
 
 export component PrimaryButton inherits Rectangle {
@@ -98,14 +120,14 @@ export component PrimaryButton inherits Rectangle {
     in property <bool> compact: false;
     callback clicked();
 
-    height: root.compact ? 32px : 36px;
+    height: root.compact ? 32px : 38px;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.45;
-    background: !root.enabled ? Theme.surface-muted
-        : (ta.pressed || ta.has-hover) ? Theme.primary-hover
-        : Theme.primary-bg;
+    background: !root.enabled ? @linear-gradient(180deg, Theme.surface-muted 0%, Theme.surface-muted 100%)
+        : (ta.pressed || ta.has-hover) ? @linear-gradient(180deg, Theme.primary-hover 0%, Theme.primary-bg 100%)
+        : @linear-gradient(180deg, Theme.primary-top 0%, Theme.primary-bg 100%);
     border-width: fs.has-focus ? 2px : 1px;
-    border-color: fs.has-focus ? Theme.ring : (!root.enabled ? Theme.border-subtle : Theme.primary-bg);
+    border-color: fs.has-focus ? Theme.ring : (!root.enabled ? Theme.border-subtle : Theme.primary-border);
     accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
@@ -129,8 +151,8 @@ export component PrimaryButton inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: root.compact ? 12px : 14px;
-        padding-right: root.compact ? 12px : 14px;
+        padding-left: root.compact ? 12px : 16px;
+        padding-right: root.compact ? 12px : 16px;
         alignment: center;
         Text {
             text: root.text;
@@ -148,13 +170,13 @@ export component SecondaryButton inherits Rectangle {
     in property <bool> compact: false;
     callback clicked();
 
-    height: root.compact ? 30px : 36px;
+    height: root.compact ? 30px : 38px;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.45;
     background: !root.enabled ? Theme.surface-muted
         : ta.pressed ? Theme.surface-hover
-        : ta.has-hover ? Theme.surface-muted
-        : Theme.surface;
+        : ta.has-hover ? Theme.surface-hover
+        : (Theme.dark-mode ? Theme.surface-muted : Theme.surface);
     border-width: fs.has-focus ? 2px : 1px;
     border-color: fs.has-focus ? Theme.ring : Theme.border-input;
     accessible-role: button;
@@ -199,15 +221,15 @@ export component DangerButton inherits Rectangle {
     in property <bool> emphasized: false;
     callback clicked();
 
-    height: 36px;
+    height: 38px;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.45;
-    background: !root.enabled ? Theme.surface-muted
-        : fs.has-focus ? #991B1B
-        : (ta.pressed || ta.has-hover) ? Theme.danger-hover
-        : Theme.danger-solid;
+    background: !root.enabled ? @linear-gradient(180deg, Theme.surface-muted 0%, Theme.surface-muted 100%)
+        : fs.has-focus ? @linear-gradient(180deg, #DC2626 0%, #991B1B 100%)
+        : (ta.pressed || ta.has-hover) ? @linear-gradient(180deg, Theme.danger-hover 0%, Theme.danger-solid 100%)
+        : @linear-gradient(180deg, Theme.danger-top 0%, Theme.danger-solid 100%);
     border-width: fs.has-focus ? 2px : (root.emphasized ? 1px : 0px);
-    border-color: fs.has-focus ? Theme.danger-focus-ring : Theme.danger-hover;
+    border-color: fs.has-focus ? Theme.danger-focus-ring : #F87171;
     accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
@@ -244,7 +266,7 @@ export component DangerButton inherits Rectangle {
     }
 }
 
-// Bouton segment interne pour sélecteurs de type shadcn TabsList (remplace ComboBox).
+// Bouton segment interne pour sélecteurs modernes (remplace ComboBox).
 component SegmentCell inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
@@ -253,7 +275,7 @@ component SegmentCell inherits Rectangle {
     callback move-next();
 
     height: 30px;
-    border-radius: 5px;
+    border-radius: 6px;
     background: root.active ? Theme.segmented-active : (ta.has-hover ? Theme.surface-hover : transparent);
     border-width: fs.has-focus ? 2px : (root.active ? 1px : 0px);
     border-color: fs.has-focus ? Theme.ring : Theme.border-input;
@@ -285,8 +307,8 @@ component SegmentCell inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
+        padding-left: 11px;
+        padding-right: 11px;
         alignment: center;
         Text {
             text: root.label;
@@ -418,7 +440,7 @@ export component TwSegmented4 inherits Rectangle {
     }
 }
 
-// Interrupteur Tailwind / shadcn (remplace std-widgets::CheckBox).
+// Interrupteur moderne (remplace std-widgets::CheckBox).
 export component TwSwitch inherits Rectangle {
     in property <string> label;
     in-out property <bool> checked: false;
@@ -456,26 +478,26 @@ export component TwSwitch inherits Rectangle {
     HorizontalLayout {
         padding-left: 4px;
         padding-right: 4px;
-        spacing: 8px;
+        spacing: 9px;
         alignment: start;
 
         VerticalLayout {
             alignment: center;
             Rectangle {
-                width: 36px;
-                height: 20px;
-                border-radius: 10px;
+                width: 38px;
+                height: 22px;
+                border-radius: 11px;
                 background: root.checked ? Theme.primary-bg : Theme.surface-muted;
                 border-width: 1px;
-                border-color: root.checked ? Theme.primary-bg : Theme.border-input;
+                border-color: root.checked ? Theme.primary-border : Theme.border-input;
 
                 Rectangle {
-                    x: root.checked ? 17px : 2px;
+                    x: root.checked ? 18px : 2px;
                     y: 2px;
-                    width: 14px;
-                    height: 14px;
-                    border-radius: 7px;
-                    background: root.checked ? Theme.primary-fg : Theme.text-muted;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 8px;
+                    background: root.checked ? #FFFFFF : Theme.text-muted;
                 }
             }
         }
@@ -483,7 +505,7 @@ export component TwSwitch inherits Rectangle {
         Text {
             text: root.label;
             color: Theme.text-secondary;
-            font-size: 12px;
+            font-size: 12.5px;
             font-weight: 500;
             vertical-alignment: center;
         }
@@ -498,11 +520,11 @@ export component NavItem inherits Rectangle {
 
     height: 36px;
     border-radius: Theme.radius-sm;
-    background: root.active ? Theme.surface-muted
-        : ta.has-hover ? (Theme.dark-mode ? #18181B : #F4F4F5)
+    background: root.active ? Theme.accent-bg
+        : ta.has-hover ? Theme.surface-muted
         : transparent;
     border-width: fs.has-focus ? 2px : (root.active ? 1px : 0px);
-    border-color: fs.has-focus ? Theme.ring : Theme.border-subtle;
+    border-color: fs.has-focus ? Theme.ring : Theme.accent-border;
     accessible-role: button;
     accessible-label: root.label;
     forward-focus: fs;
@@ -522,8 +544,17 @@ export component NavItem inherits Rectangle {
         clicked => { root.clicked(); }
     }
 
+    if root.active: Rectangle {
+        x: 3px;
+        y: 8px;
+        width: 3px;
+        height: 20px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+
     HorizontalLayout {
-        padding-left: 10px;
+        padding-left: 12px;
         padding-right: 10px;
         spacing: 10px;
         alignment: start;
@@ -533,7 +564,7 @@ export component NavItem inherits Rectangle {
             MaloIcon {
                 name: root.icon-name;
                 size: 16px;
-                tint: root.active ? Theme.text : Theme.text-muted;
+                tint: root.active ? Theme.accent-fg : Theme.text-muted;
             }
         }
 
@@ -553,23 +584,23 @@ export component PageHeader inherits HorizontalLayout {
     in property <string> title;
     in property <string> subtitle;
 
-    spacing: 12px;
+    spacing: 13px;
 
     VerticalLayout {
         alignment: center;
         Rectangle {
-            width: 38px;
-            height: 38px;
-            border-radius: Theme.radius-md;
-            background: Theme.surface;
+            width: 40px;
+            height: 40px;
+            border-radius: 10px;
+            background: Theme.accent-bg;
             border-width: 1px;
-            border-color: Theme.border-subtle;
+            border-color: Theme.accent-border;
             MaloIcon {
-                x: 10px;
-                y: 10px;
+                x: 11px;
+                y: 11px;
                 name: root.icon-name;
                 size: 18px;
-                tint: Theme.text;
+                tint: Theme.accent-fg;
             }
         }
     }

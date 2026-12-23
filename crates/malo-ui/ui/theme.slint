@@ -1,62 +1,73 @@
-// Design system inspiré de Tailwind CSS v4 / shadcn-ui (palette Zinc + sémantiques WCAG AA/AAA).
+// Design system moderne Malo (Obsidian Slate sombre + Snow Slate clair, contrastes WCAG AA/AAA).
 export global Theme {
-    in-out property <bool> dark-mode: false;
+    in-out property <bool> dark-mode: true;
 
-    // Surfaces (Tailwind Zinc)
-    out property <color> bg: dark-mode ? #09090B : #FAFAFA;               // zinc-950 / zinc-50
-    out property <color> sidebar-bg: dark-mode ? #0C0C0F : #FFFFFF;       // elevated rail / white
-    out property <color> surface: dark-mode ? #18181B : #FFFFFF;          // zinc-900 / white
-    out property <color> surface-muted: dark-mode ? #27272A : #F4F4F5;    // zinc-800 / zinc-100
-    out property <color> surface-hover: dark-mode ? #2E2E33 : #E4E4E7;    // hover state
-    out property <color> input-bg: dark-mode ? #09090B : #FFFFFF;         // zinc-950 / white
+    // Surfaces principales (Midnight Obsidian Slate / Snow Slate)
+    out property <color> bg: dark-mode ? #0B0F17 : #F8FAFC;
+    out property <color> sidebar-bg: dark-mode ? #0D121C : #FFFFFF;
+    out property <color> surface: dark-mode ? #121826 : #FFFFFF;
+    out property <color> surface-top: dark-mode ? #161E2F : #FFFFFF;
+    out property <color> surface-well: dark-mode ? #080C13 : #F1F5F9;
+    out property <color> surface-muted: dark-mode ? #1A2336 : #F1F5F9;
+    out property <color> surface-hover: dark-mode ? #232E45 : #E2E8F0;
+    out property <color> input-bg: dark-mode ? #0D131F : #FFFFFF;
 
-    // Segmented control elevation (active tab always rises above rail in both themes)
-    out property <color> segmented-rail: dark-mode ? #141418 : #F4F4F5;
-    out property <color> segmented-active: dark-mode ? #2E2E36 : #FFFFFF;
+    // Segmented control (rail profond + pilule active lumineuse)
+    out property <color> segmented-rail: dark-mode ? #0A0E17 : #F1F5F9;
+    out property <color> segmented-active: dark-mode ? #1F2A40 : #FFFFFF;
 
-    // Borders & focus rings (WCAG 1.4.11 non-text contrast >= 3:1)
-    out property <color> border-subtle: dark-mode ? #3F3F46 : #E4E4E7;    // zinc-700 / zinc-200
-    out property <color> border-input: dark-mode ? #71717A : #71717A;     // zinc-500 (>= 3.9:1 both modes)
-    out property <color> border-strong: dark-mode ? #A1A1AA : #52525B;    // zinc-400 / zinc-600
-    out property <color> ring: dark-mode ? #3B82F6 : #2563EB;             // blue-500 / blue-600
-    out property <color> danger-focus-ring: dark-mode ? #FAFAFA : #18181B; // high-contrast ring on red CTA
+    // Bordures & anneaux de focus (WCAG 1.4.11 contraste non-texte >= 3:1)
+    out property <color> border-subtle: dark-mode ? #1F2B42 : #E2E8F0;
+    out property <color> border-input: dark-mode ? #364766 : #94A3B8;
+    out property <color> border-strong: dark-mode ? #556A90 : #475569;
+    out property <color> ring: dark-mode ? #38BDF8 : #2563EB;
+    out property <color> danger-focus-ring: dark-mode ? #F8FAFC : #0F172A;
 
-    // Typography (AAA on primary/secondary, AA+ on muted/placeholder)
-    out property <color> text: dark-mode ? #FAFAFA : #09090B;             // zinc-50 / zinc-950
-    out property <color> text-secondary: dark-mode ? #D4D4D8 : #3F3F46;   // zinc-300 / zinc-700
-    out property <color> text-muted: dark-mode ? #A1A1AA : #52525B;       // zinc-400 / zinc-600
-    out property <color> placeholder: dark-mode ? #8A8A94 : #71717A;      // >= 4.8:1 on input-bg
+    // Typographie (contraste AAA principal, AA+ secondaire et hints)
+    out property <color> text: dark-mode ? #F1F5F9 : #0F172A;
+    out property <color> text-secondary: dark-mode ? #CBD5E1 : #334155;
+    out property <color> text-muted: dark-mode ? #8D9DB8 : #55657D;
+    out property <color> placeholder: dark-mode ? #6E82A1 : #64748B;
 
-    // Primary inverted CTA (shadcn signature)
-    out property <color> primary-bg: dark-mode ? #FAFAFA : #18181B;       // zinc-50 / zinc-900
-    out property <color> primary-hover: dark-mode ? #E4E4E7 : #27272A;    // zinc-200 / zinc-800
-    out property <color> primary-fg: dark-mode ? #09090B : #FAFAFA;       // zinc-950 / zinc-50
+    // CTA principal électrique (Indigo / Bleu moderne)
+    out property <color> primary-bg: dark-mode ? #2563EB : #2563EB;
+    out property <color> primary-top: dark-mode ? #3B82F6 : #3B82F6;
+    out property <color> primary-hover: dark-mode ? #3B82F6 : #1D4ED8;
+    out property <color> primary-border: dark-mode ? #60A5FA : #1D4ED8;
+    out property <color> primary-fg: #FFFFFF;
 
-    // Accent (Tailwind Blue)
-    out property <color> accent: dark-mode ? #60A5FA : #2563EB;           // blue-400 / blue-600
-    out property <color> accent-bg: dark-mode ? #172554 : #EFF6FF;        // blue-950 / blue-50
-    out property <color> accent-border: dark-mode ? #1E40AF : #BFDBFE;    // blue-800 / blue-200
-    out property <color> accent-fg: dark-mode ? #93C5FD : #1D4ED8;        // blue-300 / blue-700
+    // Accent bleu / indigo
+    out property <color> accent: dark-mode ? #3B82F6 : #2563EB;
+    out property <color> accent-bg: dark-mode ? #13223F : #EFF6FF;
+    out property <color> accent-border: dark-mode ? #254885 : #BFDBFE;
+    out property <color> accent-fg: dark-mode ? #60A5FA : #1D4ED8;
 
-    // Semantic: Success (Tailwind Emerald)
-    out property <color> success-bg: dark-mode ? #052E16 : #ECFDF5;       // emerald-950 / emerald-50
-    out property <color> success-border: dark-mode ? #166534 : #A7F3D0;   // emerald-800 / emerald-200
-    out property <color> success-fg: dark-mode ? #6EE7B7 : #047857;       // emerald-300 / emerald-700
+    // Accent cyan (Coffre à secrets / variables d'environnement)
+    out property <color> cyan-bg: dark-mode ? #0B2538 : #ECFEFF;
+    out property <color> cyan-border: dark-mode ? #155E75 : #A5F3FC;
+    out property <color> cyan-fg: dark-mode ? #38BDF8 : #0369A1;
 
-    // Semantic: Warning (Tailwind Amber)
-    out property <color> warning-bg: dark-mode ? #451A03 : #FFFBEB;       // amber-950 / amber-50
-    out property <color> warning-border: dark-mode ? #92400E : #FDE68A;   // amber-800 / amber-200
-    out property <color> warning-fg: dark-mode ? #FCD34D : #B45309;       // amber-300 / amber-700
+    // Sémantique : Succès (Émeraude)
+    out property <color> success-bg: dark-mode ? #09261E : #ECFDF5;
+    out property <color> success-border: dark-mode ? #115E49 : #A7F3D0;
+    out property <color> success-fg: dark-mode ? #34D399 : #047857;
 
-    // Semantic: Danger (Tailwind Red)
-    out property <color> danger-solid: dark-mode ? #DC2626 : #DC2626;     // red-600
-    out property <color> danger-hover: dark-mode ? #EF4444 : #B91C1C;     // red-500 / red-700
-    out property <color> danger-bg: dark-mode ? #450A0A : #FEF2F2;        // red-950 / red-50
-    out property <color> danger-border: dark-mode ? #991B1B : #FECACA;    // red-800 / red-200
-    out property <color> danger-fg: dark-mode ? #FCA5A5 : #B91C1C;        // red-300 / red-700
+    // Sémantique : Avertissement (Ambre chaud translucide)
+    out property <color> warning-bg: dark-mode ? #2B1B0D : #FFFBEB;
+    out property <color> warning-border: dark-mode ? #784212 : #FCD34D;
+    out property <color> warning-fg: dark-mode ? #FBBF24 : #B45309;
 
-    // Radius & spacing scale (Tailwind)
-    out property <length> radius-sm: 6px;     // rounded-md
-    out property <length> radius-md: 8px;     // rounded-lg
-    out property <length> radius-lg: 12px;    // rounded-xl
+    // Sémantique : Danger (Rouge cramoisi moderne)
+    out property <color> danger-solid: dark-mode ? #DC2626 : #DC2626;
+    out property <color> danger-top: dark-mode ? #EF4444 : #EF4444;
+    out property <color> danger-hover: dark-mode ? #F43F5E : #B91C1C;
+    out property <color> danger-bg: dark-mode ? #2B0F18 : #FEF2F2;
+    out property <color> danger-border: dark-mode ? #881337 : #FECACA;
+    out property <color> danger-fg: dark-mode ? #FDA4AF : #B91C1C;
+
+    // Échelle de rayons modernes
+    out property <length> radius-sm: 8px;
+    out property <length> radius-md: 12px;
+    out property <length> radius-lg: 16px;
+    out property <length> radius-pill: 11px;
 }

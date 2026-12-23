@@ -36,6 +36,34 @@ const MAX_NOTIF_BODY_BYTES: usize = 240;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 const WINDOWS_TOAST_PS_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.Threading;
+
+public sealed class MaloToastSink {
+    public readonly ManualResetEventSlim Done = new ManualResetEventSlim(false);
+    public volatile string Outcome = "TIMEOUT";
+    public void OnActivated<TS, TA>(TS s, TA e) {
+        Outcome = "CLICKED";
+        Done.Set();
+    }
+    public void OnDismissed<TS, TA>(TS s, TA e) {
+        string r = "";
+        try {
+            var p = e.GetType().GetProperty("Reason");
+            if (p != null) { var v = p.GetValue(e, null); if (v != null) r = v.ToString(); }
+        } catch {}
+        if (r == "UserCanceled") {
+            Outcome = "DISMISSED";
+            Done.Set();
+        }
+    }
+    public void OnFailed<TS, TA>(TS s, TA e) {
+        Outcome = "UNAVAILABLE";
+        Done.Set();
+    }
+}
+"@
 [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
 [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
 $aumid = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
@@ -49,33 +77,30 @@ $toast.Tag = 'm-' + $PID
 $toast.Group = 'malo'
 $sec = [int]$env:MALO_NOTIF_TIMEOUT
 if ($sec -lt 5) { $sec = 5 }
+if ($sec -gt 300) { $sec = 300 }
 $toast.ExpirationTime = [DateTimeOffset]::Now.AddSeconds($sec)
-$null = Register-ObjectEvent -InputObject $toast -EventName Activated -SourceIdentifier 'MaloAct'
-$null = Register-ObjectEvent -InputObject $toast -EventName Dismissed -SourceIdentifier 'MaloDis'
-$null = Register-ObjectEvent -InputObject $toast -EventName Failed -SourceIdentifier 'MaloFail'
+$sink = New-Object MaloToastSink
+$tToast = [Windows.UI.Notifications.ToastNotification]
+$tDis = [Windows.UI.Notifications.ToastDismissedEventArgs]
+$tFail = [Windows.UI.Notifications.ToastFailedEventArgs]
+$actType = [Windows.Foundation.TypedEventHandler[Windows.UI.Notifications.ToastNotification, System.Object]]
+$disType = [Windows.Foundation.TypedEventHandler[Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications.ToastDismissedEventArgs]]
+$failType = [Windows.Foundation.TypedEventHandler[Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications.ToastFailedEventArgs]]
+$mAct = $sink.GetType().GetMethod('OnActivated').MakeGenericMethod($tToast, [System.Object])
+$mDis = $sink.GetType().GetMethod('OnDismissed').MakeGenericMethod($tToast, $tDis)
+$mFail = $sink.GetType().GetMethod('OnFailed').MakeGenericMethod($tToast, $tFail)
+$null = $toast.add_Activated([Delegate]::CreateDelegate($actType, $sink, $mAct))
+$null = $toast.add_Dismissed([Delegate]::CreateDelegate($disType, $sink, $mDis))
+$null = $toast.add_Failed([Delegate]::CreateDelegate($failType, $sink, $mFail))
 $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid)
-$notifier.Show($toast)
-$deadline = [DateTime]::UtcNow.AddSeconds($sec)
-$result = 'TIMEOUT'
-while ([DateTime]::UtcNow -lt $deadline) {
-  $rem = [int][Math]::Ceiling(($deadline - [DateTime]::UtcNow).TotalSeconds)
-  if ($rem -lt 1) { break }
-  $ev = Wait-Event -Timeout $rem
-  if ($null -eq $ev) { break }
-  Remove-Event -EventIdentifier $ev.EventIdentifier
-  if ($ev.SourceIdentifier -eq 'MaloAct') { $result = 'CLICKED'; break }
-  if ($ev.SourceIdentifier -eq 'MaloFail') { $result = 'UNAVAILABLE'; break }
-  if ($ev.SourceIdentifier -eq 'MaloDis') {
-    $reason = ''
-    if ($null -ne $ev.SourceEventArgs) { $reason = $ev.SourceEventArgs.Reason.ToString() }
-    if ($reason -eq 'UserCanceled') { $result = 'DISMISSED'; break }
-  }
+if ($notifier.Setting.ToString() -ne 'Enabled') {
+  Write-Output 'UNAVAILABLE'
+  exit 0
 }
+$notifier.Show($toast)
+$null = $sink.Done.Wait($sec * 1000)
 try { $notifier.Hide($toast) } catch {}
-Unregister-Event -SourceIdentifier 'MaloAct' -ErrorAction SilentlyContinue
-Unregister-Event -SourceIdentifier 'MaloDis' -ErrorAction SilentlyContinue
-Unregister-Event -SourceIdentifier 'MaloFail' -ErrorAction SilentlyContinue
-Write-Output $result
+Write-Output $sink.Outcome
 "#;
 
 fn sanitize_notif_field(raw: &str, max_bytes: usize) -> String {
