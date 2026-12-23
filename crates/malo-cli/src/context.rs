@@ -49,8 +49,8 @@ pub fn require_reason_if_noninteractive(
         return Ok(());
     }
     if strip_unsafe_display_chars(reason).trim().is_empty() {
-        return Err(MaloError::SshRejected(
-            "motif obligatoire en mode non interactif (agent IA) : précisez `--reason` / `-m \"<pourquoi>\"`".to_owned(),
+        return Err(MaloError::Policy(
+            "motif obligatoire en mode non interactif (agent IA) : précisez `--reason` / `-m \"<pourquoi>\"` (ou `-n` / `--dry-run` pour tester sans notification)".to_owned(),
         ));
     }
     Ok(())
@@ -79,7 +79,13 @@ pub fn print_human_denial_for_agent(kind: &str, target: &str, why: &str) {
     let clean_target = strip_unsafe_display_chars(target);
     eprintln!("Refus humain : {clean_why}");
     let lower = clean_why.to_ascii_lowercase();
-    if lower.contains("erreur") || lower.contains("indisponible") {
+    if lower.contains("erreur")
+        || lower.contains("indisponible")
+        || lower.contains("absente ou corrompue")
+        || lower.contains("échec initialisation")
+        || lower.contains("invalide (fail-closed)")
+        || lower.contains("octets résiduels")
+    {
         eprintln!(
             "[DIRECTIVE AGENT IA] Interface graphique indisponible ou en erreur pour {kind} ('{clean_target}'). Ne relancez pas en boucle ; signalez l'erreur à l'humain."
         );
@@ -102,21 +108,32 @@ pub fn print_human_denial_for_agent(kind: &str, target: &str, why: &str) {
             "[DIRECTIVE AGENT IA] Action refusée par l'humain pour {kind} ('{clean_target}'). Arrêtez cette action sans insister et respectez le motif indiqué."
         );
     }
-    eprintln!("[ALTERNATIVES] {}", denial_alternatives_for_kind(kind));
+    let gui_unavailable = lower.contains("indisponible") || lower.contains("échec initialisation");
+    eprintln!(
+        "[ALTERNATIVES] {}",
+        denial_alternatives_for_kind(kind, gui_unavailable)
+    );
 }
 
-fn denial_alternatives_for_kind(kind: &str) -> &'static str {
+fn denial_alternatives_for_kind(kind: &str, gui_unavailable: bool) -> &'static str {
     let lower = kind.to_ascii_lowercase();
     if lower.contains("enregistrer l'hôte") {
-        "vérifiez les alias déjà déclarés avec `malo ssh host list`, travaillez sur les tâches locales indépendantes, ou invitez l'humain à enregistrer l'hôte via `malo gui` / `malo ssh host add`."
+        "vérifiez les alias déjà déclarés avec `malo ssh host list`, travaillez sur les tâches locales indépendantes, ou invitez l'humain à enregistrer l'hôte via `malo gui` / `malo ssh host add` (en Niveau 3 système : édition administrateur dans `/etc/malo/malo.toml`)."
     } else if lower.contains("ssh")
         || lower.contains("tunnel")
         || lower.contains("scp")
         || lower.contains("connectivité")
     {
-        "vérifiez les alias autorisés (`malo ssh host list`), diagnostiquez en local sans réseau, utilisez une autre voie autorisée (`malo ssh cp`, `malo ssh tunnel` ou `malo ssh ping`), ou fournissez la commande exacte à l'humain pour exécution directe."
-    } else if lower.contains("secret") || lower.contains("coffre") {
-        "vérifiez les noms déjà disponibles avec `malo vault list`, poursuivez tout ce qui est possible en local/hors-ligne (code, build, tests, commit local), ou préparez la commande exacte `malo vault exec` en attendant la disponibilité de l'humain."
+        "vérifiez les alias déclarés (`malo ssh host list`), poursuivez les diagnostics locaux sans réseau, ou fournissez la commande exacte à l'humain pour exécution directe lorsqu'il sera prêt."
+    } else if lower.contains("secret")
+        || lower.contains("coffre")
+        || lower.contains("injection aveugle")
+    {
+        if gui_unavailable {
+            "session graphique indisponible : invitez l'humain à ajouter/valider le secret dans un terminal interactif (`malo vault set <nom>`) ou depuis une session graphique, et poursuivez tout ce qui est faisable hors-ligne."
+        } else {
+            "vérifiez les noms déjà disponibles avec `malo vault list`, poursuivez tout ce qui est possible en local/hors-ligne (code, build, tests, commit local), ou préparez la commande exacte `malo vault exec` en attendant la disponibilité de l'humain."
+        }
     } else {
         "poursuivez sur les tâches locales indépendantes ou proposez à l'humain la commande exacte à exécuter manuellement lorsqu'il sera prêt."
     }
@@ -264,10 +281,10 @@ pub fn resolve_paths_for_gui(
 ) -> Result<AppPaths> {
     if let Some((sys_paths, _)) = system_level3_is_active()? {
         if portable_flag || config_override.is_some() {
-            return Err(MaloError::Config(
-                "le mode portable et --config sont interdits lorsqu'un déploiement Niveau 3 système est actif"
-                    .to_owned(),
-            ));
+            return Err(MaloError::Config(format!(
+                "le mode portable et --config sont interdits lorsqu'un déploiement Niveau 3 système est actif ({})",
+                safe_disp(&sys_paths.config_file)
+            )));
         }
         return Ok(sys_paths);
     }
@@ -295,10 +312,10 @@ pub fn resolve_paths(
 ) -> Result<(AppPaths, Option<MaloConfig>)> {
     if let Some((sys_paths, sys_cfg)) = system_level3_is_active()? {
         if portable_flag || config_override.is_some() {
-            return Err(MaloError::Config(
-                "le mode portable et --config sont interdits lorsqu'un déploiement Niveau 3 système est actif"
-                    .to_owned(),
-            ));
+            return Err(MaloError::Config(format!(
+                "le mode portable et --config sont interdits lorsqu'un déploiement Niveau 3 système est actif ({})",
+                safe_disp(&sys_paths.config_file)
+            )));
         }
         return Ok((sys_paths, Some(sys_cfg)));
     }
@@ -330,7 +347,7 @@ pub fn resolve_paths(
         .is_some_and(|c| c.security_level == SecurityLevel::SystemShield)
     {
         return Err(MaloError::Config(
-            "security_level = 3 (Bouclier Système) détecté dans une configuration utilisateur/portable sans déploiement système actif (utilisez `malo level set 3` selon docs/INSTALL_LEVEL3.md)"
+            "security_level = 3 (Bouclier Système) détecté dans une configuration utilisateur/portable sans déploiement système actif (générez le script via `malo level script --os <linux|macos|windows>` selon docs/INSTALL_LEVEL3.md)"
                 .to_owned(),
         ));
     }

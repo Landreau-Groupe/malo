@@ -318,7 +318,7 @@ impl TermiosEchoGuard {
         // SAFETY: `fd` is stdin (0); `orig` is valid aligned out-pointer.
         if unsafe { libc::tcgetattr(fd, orig.as_mut_ptr()) } != 0 {
             return Err(MaloError::Vault(
-                "impossible de masquer l'écho terminal (stdin non-TTY) ; utilisez --from-stdin"
+                "impossible de masquer l'écho terminal (stdin non-TTY) ; utilisez `malo vault request --name <nom> -m \"<pourquoi>\"`, `malo gui`, ou `--from-stdin` (tube humain uniquement)"
                     .to_owned(),
             ));
         }

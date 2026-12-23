@@ -324,7 +324,7 @@ fn run_host_list(ctx: &AppContext, tag_filter: Option<&str>) -> i32 {
             );
         } else {
             println!(
-                "Aucun hôte SSH configuré. Ajoutez-en un avec `malo ssh host add --alias <nom> --env dev --target user@hote` ou `malo ssh host import`."
+                "Aucun hôte SSH configuré. Ajoutez-en un avec `malo ssh host add --alias <nom> --env dev --user <user> --host <ip>` (ou `--target user@hote`) ou `malo ssh host import`."
             );
         }
         return EXIT_OK;
@@ -395,7 +395,11 @@ fn run_host_request(
                 ) {
                     eprintln!("ALERTE audit : {}", safe_err(&err));
                 }
-                eprintln!("Refus humain simulé (--mock-decision deny) : hôte SSH non enregistré.");
+                crate::context::print_human_denial_for_agent(
+                    "enregistrer l'hôte SSH",
+                    alias,
+                    "refus simulé (--mock-decision deny) : hôte SSH non enregistré",
+                );
                 Ok(EXIT_HUMAN_DENIED)
             }
             MockDecision::Allow => {
@@ -602,8 +606,15 @@ pub(crate) fn print_ssh_blocked(
             crate::context::safe_disp(&ctx.paths.config_file)
         );
     }
-    let alts =
-        malo_core::ssh::suggest_ssh_alternatives(&ctx.config.ssh, host_alias, reason, commands);
+    let read_only_cfg = ctx.config.security_level == malo_core::levels::SecurityLevel::SystemShield
+        && malo_os::current_platform_info().is_elevated != Some(true);
+    let alts = malo_core::ssh::suggest_ssh_alternatives_with_mode(
+        &ctx.config.ssh,
+        host_alias,
+        reason,
+        commands,
+        read_only_cfg,
+    );
     if !alts.is_empty() {
         eprintln!("[ALTERNATIVES SÛRES]");
         for alt in alts {
@@ -923,7 +934,11 @@ fn handle_mock_decision(
             ) {
                 eprintln!("ALERTE audit : {}", safe_err(&err));
             }
-            eprintln!("Refus humain simulé (--mock-decision deny) : arrêt demandé.");
+            crate::context::print_human_denial_for_agent(
+                "approuver l'exécution SSH",
+                &prepared.host_alias,
+                "refus simulé (--mock-decision deny) : arrêt demandé",
+            );
             EXIT_HUMAN_DENIED
         }
         MockDecision::Allow => {

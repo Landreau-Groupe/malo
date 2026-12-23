@@ -430,7 +430,7 @@ pub fn render_pre_commit_hook(existing: &str) -> Result<String> {
         "  exit 1\n",
         "}\n",
         "malo check --staged || {\n",
-        "  echo \"[malo] Vérification échouée : commit bloqué.\" >&2\n",
+        "  echo \"[malo] Vérification échouée : commit bloqué. Inspectez les alertes via 'malo check --staged'.\" >&2\n",
         "  exit 1\n",
         "}"
     );

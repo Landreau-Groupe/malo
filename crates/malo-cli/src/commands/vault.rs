@@ -260,15 +260,28 @@ fn run_set(
     Ok(EXIT_OK)
 }
 
+fn map_level3_vault_perm_err(ctx: &AppContext, err: MaloError) -> MaloError {
+    if ctx.config.security_level == malo_core::levels::SecurityLevel::SystemShield
+        && matches!(&err, MaloError::Io { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        return MaloError::LevelUnavailable(format!(
+            "coffre système ({}) réservé à root en Niveau 3 (vos secrets personnels restent dans ~/.local/state/malo/vault.enc.json ; consultez `malo level show`)",
+            crate::context::safe_disp(&ctx.paths.vault_file)
+        ));
+    }
+    err
+}
+
 #[allow(
     clippy::print_stdout,
     reason = "affichage métadonnées coffre (jamais de valeur en clair)"
 )]
 fn run_list(ctx: &AppContext) -> Result<i32> {
-    let vault = load_vault_strict(&ctx.paths.vault_file)?;
+    let vault =
+        load_vault_strict(&ctx.paths.vault_file).map_err(|e| map_level3_vault_perm_err(ctx, e))?;
     if vault.entries.is_empty() {
         println!(
-            "Coffre à secrets vide. Ajoutez un identifiant avec `malo vault set <nom>` ou dans `malo gui`."
+            "Coffre à secrets vide. Ajoutez un identifiant avec `malo vault request --name <nom> --kind <api-key|token|password|generic> -m \"<pourquoi>\"`, `malo vault set <nom>` (terminal interactif) ou `malo gui`."
         );
         return Ok(EXIT_OK);
     }
@@ -300,10 +313,11 @@ fn run_remove(ctx: &AppContext, name: &str) -> Result<i32> {
     let removed = mutate_vault_locked(&ctx.paths.vault_file, |vault| {
         let ok = vault.remove(name);
         Ok((ok, ok))
-    })?;
+    })
+    .map_err(|e| map_level3_vault_perm_err(ctx, e))?;
     if !removed {
         return Err(MaloError::Vault(format!(
-            "secret introuvable dans le coffre : '{}'",
+            "secret introuvable dans le coffre : '{}' (vérifiez les noms disponibles avec `malo vault list`)",
             strip_unsafe_display_chars(name)
         )));
     }
@@ -345,7 +359,11 @@ fn handle_request_mock(
                 AuditRisk::Medium,
                 "demande de secret refusée (--mock-decision deny)",
             );
-            eprintln!("Refus humain simulé (--mock-decision deny) : secret non fourni.");
+            print_human_denial_for_agent(
+                "fournir le secret",
+                name,
+                "refus simulé (--mock-decision deny) : secret non fourni",
+            );
             EXIT_HUMAN_DENIED
         }
         MockDecision::Allow => {
@@ -390,13 +408,15 @@ fn run_request(
         None => default_env_var_for_name(name)?,
     };
 
-    let vault = load_vault_strict(&ctx.paths.vault_file)?;
+    let vault =
+        load_vault_strict(&ctx.paths.vault_file).map_err(|e| map_level3_vault_perm_err(ctx, e))?;
     if let Some(existing) = vault.find(name) {
         println!(
-            "Secret '{}' déjà présent dans le coffre (${}, {}).",
+            "Secret '{}' déjà présent dans le coffre (${}, {}). Utilisez `malo vault exec --secret {} -m \"<pourquoi>\" -- <commande>` pour l'injecter aveuglément.",
             strip_unsafe_display_chars(&existing.name),
             strip_unsafe_display_chars(&existing.env_var_default),
-            strip_unsafe_display_chars(&existing.fingerprint)
+            strip_unsafe_display_chars(&existing.fingerprint),
+            strip_unsafe_display_chars(&existing.name)
         );
         return Ok(EXIT_OK);
     }
@@ -543,14 +563,16 @@ fn check_unix_executable_metadata(meta: &std::fs::Metadata) -> Result<()> {
         ));
     }
     if meta.mode() & 0o6022 != 0 {
-        return Err(MaloError::Vault(
-            "exécutable SUID/SGID ou inscriptible groupe/tous refusé (fail-closed)".to_owned(),
-        ));
+        return Err(MaloError::Vault(format!(
+            "exécutable SUID/SGID ou inscriptible groupe/tous refusé (mode {:04o}, fail-closed ; corrigez via `chmod go-w <fichier>` si vous en êtes propriétaire ou utilisez `/usr/bin/...`)",
+            meta.mode() & 0o7777
+        )));
     }
     if meta.mode() & 0o111 == 0 {
-        return Err(MaloError::Vault(
-            "fichier cible non exécutable refusé".to_owned(),
-        ));
+        return Err(MaloError::Vault(format!(
+            "fichier cible non exécutable refusé (mode {:04o} ; utilisez `chmod u+x <fichier>` ou appelez l'interpréteur explicitement)",
+            meta.mode() & 0o7777
+        )));
     }
     let euid = malo_os::current_effective_uid();
     if meta.uid() != 0 && Some(meta.uid()) != euid {
@@ -810,9 +832,46 @@ fn check_symlink_proc_sys_args(
 
 #[allow(
     clippy::print_stderr,
+    reason = "affichage d'alternatives sûres CLI `malo vault exec`"
+)]
+fn print_vault_exec_alternatives(err_msg: &str) {
+    let lower = err_msg.to_ascii_lowercase();
+    let alt = if lower.contains("interdit avec injection de secrets (risque d'exfiltration")
+        || lower.contains("shebang")
+    {
+        Some(
+            "Appelez directement l'exécutable consommateur (sans shell `sh`/`bash`/`env`) ; pour un script Python/Node/PHP, exécutez `malo vault exec --secret <nom>=<VAR> -m \"<motif>\" -- python3 /chemin/script.py` (pas `-c`/`-e`).",
+        )
+    } else if lower.contains("drapeau/mode inline") || lower.contains("exécution inline") {
+        Some(
+            "Placez le code dans un fichier script régulier (`0755`/`0644` détenu par vous ou root) et invoquez `python3 /chemin/script.py` ou `node /chemin/script.js` sans `-c`/`-e`.",
+        )
+    } else if lower.contains("option ou sous-commande git") || lower.contains("option git") {
+        Some(
+            "Les surcharges `-c`/`-C`/`--config-env`/`--exec-path` et `credential.helper=!...` sont interdites : pour `git push` avec `$GH_TOKEN`, configurez un helper lisant `$GH_TOKEN` (ex. `gh auth setup-git`) ou poussez hors session IA.",
+        )
+    } else if lower.contains("sous-commande gh") {
+        Some(
+            "Utilisez une sous-commande `gh` autorisée (ex. `gh api`, `gh run list`, `gh pr list`, `gh repo view`, `gh release list`).",
+        )
+    } else if lower.contains("option curl") {
+        Some(
+            "Retirez `-o`/`-O`/`-w`/`-K`/`-D`/`-c` : laissez la réponse sur `stdout` (filtrée automatiquement par le scrubber de `malo`) et séparez les drapeaux courts (`-H \"...\"`, `-d \"...\"`).",
+        )
+    } else {
+        None
+    };
+    if let Some(msg) = alt {
+        eprintln!("[ALTERNATIVES SÛRES]\n  - {msg}");
+    }
+}
+
+#[allow(
+    clippy::print_stderr,
     reason = "message de blocage CLI `malo vault exec`"
 )]
 fn block_vault_exec(ctx: &AppContext, target: &str, err: &MaloError) -> i32 {
+    let msg = safe_err(err);
     append_audit_warn(
         ctx,
         "vault_exec_blocked",
@@ -820,9 +879,10 @@ fn block_vault_exec(ctx: &AppContext, target: &str, err: &MaloError) -> i32 {
         target,
         "cli",
         AuditRisk::High,
-        &safe_err(err),
+        &msg,
     );
-    eprintln!("malo vault exec BLOQUÉ : {}", safe_err(err));
+    eprintln!("malo vault exec BLOQUÉ : {msg}");
+    print_vault_exec_alternatives(&msg);
     EXIT_ALERT
 }
 
@@ -887,12 +947,21 @@ fn run_exec(ctx: &AppContext, args: &VaultExecArgs) -> Result<i32> {
             risk = malo_core::ssh::RiskLevel::Dangereux;
         }
     }
-    let vault = load_vault_strict(&ctx.paths.vault_file)?;
+    if !args.dry_run
+        && args.mock_decision.is_none()
+        && let Err(err) =
+            crate::context::require_reason_if_noninteractive(&args.reason, false, None)
+    {
+        eprintln!("malo vault exec BLOQUÉ : {}", safe_err(&err));
+        return Ok(EXIT_ALERT);
+    }
+    let vault =
+        load_vault_strict(&ctx.paths.vault_file).map_err(|e| map_level3_vault_perm_err(ctx, e))?;
     let plans = plan_secrets(&vault, &specs)?;
     let cmd_preview = build_canonical_preview(resolved_str, &args.command);
     if cmd_preview.len() > MAX_EXEC_TOTAL_CMD_BYTES {
         return Err(MaloError::Vault(format!(
-            "commande canonique trop longue ({} octets, max {MAX_EXEC_TOTAL_CMD_BYTES} — aucune troncature tolérée)",
+            "commande canonique trop longue ({} octets, max {MAX_EXEC_TOTAL_CMD_BYTES} — aucune troncature tolérée ; raccourcissez les arguments)",
             cmd_preview.len()
         )));
     }
@@ -903,26 +972,29 @@ fn run_exec(ctx: &AppContext, args: &VaultExecArgs) -> Result<i32> {
             .find(|p| p.stored_fingerprint.is_none())
             .map_or("inconnu", |p| p.name.as_str());
         return Err(MaloError::Vault(format!(
-            "secret absent du coffre : '{}' (utilisez `malo vault set` ou retirez --no-prompt)",
+            "secret absent du coffre : '{}' (vérifiez `malo vault list`, utilisez `malo vault request --name {} -m \"<pourquoi>\"` ou retirez --no-prompt)",
+            strip_unsafe_display_chars(missing),
             strip_unsafe_display_chars(missing)
         )));
     }
 
     if args.dry_run {
         print_exec_dry_run(&plans, risk, &cmd_preview);
+        if canonical_exe.is_none() {
+            eprintln!(
+                "AVERTISSEMENT : exécutable '{}' introuvable dans les chemins système sûrs — en exécution réelle, précisez le chemin absolu (0755, détenu par vous ou root).",
+                strip_unsafe_display_chars(first_bin)
+            );
+        }
         return Ok(EXIT_OK);
     }
     if let Some(mock) = args.mock_decision {
         return Ok(handle_exec_mock(ctx, &plans, risk, &cmd_preview, mock));
     }
-    if let Err(err) = crate::context::require_reason_if_noninteractive(&args.reason, false, None) {
-        eprintln!("malo vault exec BLOQUÉ : {}", safe_err(&err));
-        return Ok(EXIT_ALERT);
-    }
 
     let Some(exe_info) = canonical_exe else {
         return Err(MaloError::Vault(format!(
-            "exécutable '{}' introuvable dans les chemins système sûrs",
+            "exécutable '{}' introuvable dans les chemins système sûrs (précisez le chemin absolu 0755 détenu par vous ou root)",
             strip_unsafe_display_chars(first_bin)
         )));
     };
@@ -984,7 +1056,11 @@ fn handle_exec_mock(
                 AuditRisk::Medium,
                 "refus simulé (--mock-decision deny)",
             );
-            eprintln!("Refus humain simulé (--mock-decision deny) : arrêt demandé.");
+            print_human_denial_for_agent(
+                "approuver l'injection aveugle du secret",
+                &names,
+                "refus simulé (--mock-decision deny) : arrêt demandé",
+            );
             EXIT_HUMAN_DENIED
         }
         MockDecision::Allow => {
@@ -1142,7 +1218,7 @@ fn confirm_stored_secrets_if_needed(
             AuditRisk::High,
             &why,
         );
-        print_human_denial_for_agent("approuver l'injection aveugle", &target, &why);
+        print_human_denial_for_agent("approuver l'injection aveugle du secret", &target, &why);
         return Ok(false);
     }
     Ok(true)
@@ -1466,7 +1542,7 @@ fn read_bounded_pipe<R: Read>(pipe: Option<R>) -> Result<Zeroizing<Vec<u8>>> {
             // Fail-closed: never emit a truncated prefix that could split a secret across the
             // 16 MiB boundary and bypass scrubbing.
             return Err(MaloError::Vault(
-                "sortie de la commande enfant supérieure à 16 Mio : abandon fail-closed (aucune sortie émise)"
+                "sortie de la commande enfant supérieure à 16 Mio : abandon fail-closed (aucune sortie émise ; filtrez ou paginez côté commande avec `--limit` / `--jq`)"
                     .to_owned(),
             ));
         }

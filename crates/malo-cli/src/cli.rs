@@ -409,7 +409,7 @@ pub struct SshTunnelArgs {
     pub alias: String,
     /// Spécification de port : `PORT`, `LOCAL:DISTANT` ou `LOCAL:HOTE:DISTANT` (lié à `127.0.0.1`).
     pub spec: String,
-    /// Motif déclaré par l'appelant (affiché comme non vérifié).
+    /// Motif déclaré par l'appelant (obligatoire hors terminal interactif, affiché comme non vérifié).
     #[arg(short = 'm', long, default_value = "")]
     pub reason: String,
     /// Prévisualise la commande de tunnel sans pop-up ni connexion.
@@ -424,7 +424,7 @@ pub struct SshTunnelArgs {
 pub struct SshCopyIdArgs {
     /// Alias ou préfixe unique de l'hôte SSH (bloqué sur `prod`).
     pub alias: String,
-    /// Motif déclaré par l'appelant (affiché comme non vérifié).
+    /// Motif déclaré par l'appelant (obligatoire hors terminal interactif, affiché comme non vérifié).
     #[arg(short = 'm', long, default_value = "")]
     pub reason: String,
     /// Prévisualise la commande `ssh-copy-id` sans pop-up ni exécution.

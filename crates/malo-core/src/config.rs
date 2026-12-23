@@ -765,11 +765,14 @@ pub fn validate_ssh_identity_file(path: &str) -> Result<()> {
 
 pub(crate) fn normalized_ssh_hostname(target: &str) -> String {
     let (_, clean_host, _) = crate::ssh_ops::split_ssh_target(target);
-    clean_host
+    let stripped = clean_host
         .trim_start_matches('[')
         .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+        .trim_end_matches('.');
+    if let Ok(ip6) = stripped.parse::<std::net::Ipv6Addr>() {
+        return ip6.to_string();
+    }
+    stripped.to_ascii_lowercase()
 }
 
 fn validate_ssh_jump_chains(hosts: &[SshHost]) -> Result<()> {

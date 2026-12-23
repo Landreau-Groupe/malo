@@ -116,6 +116,9 @@ impl CheckReport {
                 "  [{:?}] {} {}:{} — {} ({})",
                 f.severity, f.rule_id, clean_path, f.line, clean_msg, f.fingerprint
             ));
+            if let Some(hint) = remediation_hint_for_rule(&f.rule_id) {
+                lines.push(format!("    -> action sûre : {hint}"));
+            }
         }
         lines.join("\n")
     }
@@ -186,6 +189,36 @@ impl CheckReport {
             context: "rapport malo check SARIF".to_owned(),
             detail: err.to_string(),
         })
+    }
+}
+
+fn remediation_hint_for_rule(rule_id: &str) -> Option<&'static str> {
+    if rule_id.starts_with("MALO-SEC-") {
+        Some(
+            "retirez le secret du fichier (et `git reset HEAD <fichier>` s'il est stagé), révoquez/rotez le jeton s'il a été commité, puis stockez-le via `malo vault set` + `malo vault exec`.",
+        )
+    } else if rule_id.starts_with("MALO-OBF-") {
+        Some(
+            "remplacez le décodage encodé, pipe vers shell, `eval` ou commande PowerShell encodée par du code clair et déclaratif.",
+        )
+    } else if rule_id.starts_with("MALO-SYM-") {
+        Some(
+            "remplacez le lien symbolique pointant hors du dépôt par un fichier régulier local au dépôt (ne modifiez pas `.malo/manifest.sha256` à la main).",
+        )
+    } else if rule_id.starts_with("MALO-TMP-") || rule_id == "MALO-GOV-002" {
+        Some(
+            "restaurez le fichier depuis Git ou relancez `malo init` uniquement après validation humaine (ne modifiez pas `.malo/manifest.sha256` à la main).",
+        )
+    } else if rule_id == "MALO-GOV-001" {
+        Some(
+            "retirez la directive contradictoire hors des balises gérées puis revérifiez avec `malo check`.",
+        )
+    } else if rule_id.starts_with("MALO-ENV-") {
+        Some(
+            "ajoutez le fichier `.env` dans `.gitignore` et retirez-le de l'index via `git reset HEAD <fichier>` sans jamais le commiter.",
+        )
+    } else {
+        None
     }
 }
 

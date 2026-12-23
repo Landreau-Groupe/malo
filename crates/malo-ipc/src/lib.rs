@@ -449,19 +449,40 @@ pub fn send_control_request(socket_path: &Path, request: &IpcMessage) -> Result<
     Ok(reply)
 }
 
+/// Three-state local IPC daemon probe distinguishing permission-restricted Level 3 sockets from
+/// genuinely stopped daemons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonProbe {
+    Running,
+    Stopped,
+    Inaccessible,
+}
+
+/// Probes a local IPC daemon without opening any TCP port.
+#[cfg(any(unix, windows))]
+#[must_use]
+pub fn probe_daemon(socket_path: &Path) -> DaemonProbe {
+    match send_control_request(
+        socket_path,
+        &IpcMessage::Ping {
+            version: IPC_PROTOCOL_VERSION,
+        },
+    ) {
+        Ok(IpcMessage::Pong { .. }) => DaemonProbe::Running,
+        Err(MaloError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            DaemonProbe::Inaccessible
+        }
+        _ => DaemonProbe::Stopped,
+    }
+}
+
 /// Checks if a local IPC daemon responds to `Ping` without opening any TCP port.
 #[cfg(unix)]
 #[must_use]
 pub fn ping_daemon(socket_path: &Path) -> bool {
-    matches!(
-        send_control_request(
-            socket_path,
-            &IpcMessage::Ping {
-                version: IPC_PROTOCOL_VERSION,
-            },
-        ),
-        Ok(IpcMessage::Pong { .. })
-    )
+    probe_daemon(socket_path) == DaemonProbe::Running
 }
 
 /// Local Windows Named Pipe IPC server (`PIPE_REJECT_REMOTE_CLIENTS`,
@@ -547,15 +568,13 @@ pub fn send_control_request(socket_path: &Path, request: &IpcMessage) -> Result<
 #[cfg(windows)]
 #[must_use]
 pub fn ping_daemon(socket_path: &Path) -> bool {
-    matches!(
-        send_control_request(
-            socket_path,
-            &IpcMessage::Ping {
-                version: IPC_PROTOCOL_VERSION,
-            },
-        ),
-        Ok(IpcMessage::Pong { .. })
-    )
+    probe_daemon(socket_path) == DaemonProbe::Running
+}
+
+#[cfg(not(any(unix, windows)))]
+#[must_use]
+pub fn probe_daemon(_socket_path: &Path) -> DaemonProbe {
+    DaemonProbe::Stopped
 }
 
 #[cfg(not(any(unix, windows)))]

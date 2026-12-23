@@ -53,6 +53,18 @@ fn run_audit_tail(ctx: &AppContext, lines: usize) -> Result<i32> {
     Ok(EXIT_OK)
 }
 
+fn map_level3_audit_perm_err(ctx: &AppContext, err: MaloError) -> MaloError {
+    if ctx.config.security_level == SecurityLevel::SystemShield
+        && matches!(&err, MaloError::Io { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        return MaloError::LevelUnavailable(format!(
+            "journal d'audit système ({}) réservé à root en Niveau 3 (relancez en tant qu'administrateur pour consulter/vérifier l'audit)",
+            safe_disp(&ctx.paths.state_dir)
+        ));
+    }
+    err
+}
+
 #[allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -63,7 +75,8 @@ fn run_audit_verify(ctx: &AppContext) -> Result<i32> {
         &ctx.paths.audit_file,
         &ctx.paths.audit_state_file,
         &ctx.paths.audit_anchor_file,
-    )?;
+    )
+    .map_err(|err| map_level3_audit_perm_err(ctx, err))?;
     let archived = list_archived_audit_segments(&ctx.paths.state_dir).len();
     let note = if archived > 0 {
         format!(" ({archived} segment(s) archivé(s) non inclus)")
@@ -215,7 +228,12 @@ fn read_tail_audit_entries(ctx: &AppContext, limit: usize) -> Result<(Vec<AuditE
 
     match std::fs::symlink_metadata(&ctx.paths.audit_file) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(MaloError::io("stat audit.jsonl", err)),
+        Err(err) => {
+            return Err(map_level3_audit_perm_err(
+                ctx,
+                MaloError::io("stat audit.jsonl", err),
+            ));
+        }
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(MaloError::SymlinkRejected(ctx.paths.audit_file.clone()));
         }
@@ -300,7 +318,12 @@ fn read_all_audit_entries_forensic(ctx: &AppContext) -> Result<(Vec<AuditEntry>,
     }
     match std::fs::symlink_metadata(&ctx.paths.audit_file) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(MaloError::io("stat audit.jsonl", err)),
+        Err(err) => {
+            return Err(map_level3_audit_perm_err(
+                ctx,
+                MaloError::io("stat audit.jsonl", err),
+            ));
+        }
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(MaloError::SymlinkRejected(ctx.paths.audit_file.clone()));
         }
@@ -351,8 +374,13 @@ pub fn run_status(ctx: &AppContext) -> Result<i32> {
         &ctx.paths.audit_file,
         &ctx.paths.audit_state_file,
         &ctx.paths.audit_anchor_file,
-    )?;
-    let daemon_up = malo_ipc::ping_daemon(&ctx.paths.socket_file);
+    )
+    .map_err(|err| map_level3_audit_perm_err(ctx, err))?;
+    let daemon_label = match malo_ipc::probe_daemon(&ctx.paths.socket_file) {
+        malo_ipc::DaemonProbe::Running => "actif",
+        malo_ipc::DaemonProbe::Inaccessible => "inaccessible (droits root requis)",
+        malo_ipc::DaemonProbe::Stopped => "arrêté",
+    };
     println!("malo v{}", env!("CARGO_PKG_VERSION"));
     println!(
         "Plateforme : {}{}",
@@ -383,7 +411,7 @@ pub fn run_status(ctx: &AppContext) -> Result<i32> {
     );
     println!(
         "Démon IPC local : {} · audit (segment actif) : {} ({} entrée(s))",
-        if daemon_up { "actif" } else { "arrêté" },
+        daemon_label,
         if audit.ok {
             "chaîne vérifiée"
         } else {

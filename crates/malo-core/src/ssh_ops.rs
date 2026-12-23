@@ -525,15 +525,15 @@ pub struct TunnelOperation {
 }
 
 fn parse_port(raw: &str) -> Result<u16> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(MaloError::SshRejected(format!(
-            "port TCP invalide : '{}'",
+            "port TCP invalide : '{}' (entier 1..=65535 sans zéro initial attendu)",
             strip_unsafe_display_chars(raw)
         )));
     }
     let p = raw.parse::<u16>().map_err(|_| {
         MaloError::SshRejected(format!(
-            "port TCP invalide : '{}'",
+            "port TCP invalide : '{}' (entier 1..=65535 attendu)",
             strip_unsafe_display_chars(raw)
         ))
     })?;
@@ -545,6 +545,11 @@ fn parse_port(raw: &str) -> Result<u16> {
 
 fn parse_tunnel_spec(spec: &str) -> Result<(u16, String, u16)> {
     let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(MaloError::SshRejected(
+            "spécification de tunnel vide".to_owned(),
+        ));
+    }
     if let Some((lp, rest)) = trimmed.split_once(':') {
         if let Some(after_open) = rest.strip_prefix('[') {
             let Some((ipv6, rp)) = after_open.split_once("]:") else {
@@ -554,16 +559,20 @@ fn parse_tunnel_spec(spec: &str) -> Result<(u16, String, u16)> {
                 ));
             };
             let bracketed = format!("[{ipv6}]");
-            validate_ssh_target(&bracketed)?;
+            validate_ssh_target(&bracketed).map_err(|err| {
+                MaloError::SshRejected(format!("hôte distant de tunnel invalide : {err}"))
+            })?;
             return Ok((parse_port(lp)?, bracketed, parse_port(rp)?));
         }
         if let Some((rhost, rp)) = rest.split_once(':') {
             if rp.contains(':') {
                 return Err(MaloError::SshRejected(
-                    "spécification de tunnel invalide : utilisez [ipv6] pour IPv6".to_owned(),
+                    "spécification de tunnel invalide : format attendu LOCAL:HÔTE:DISTANT (ou LOCAL:[ipv6]:DISTANT pour IPv6)".to_owned(),
                 ));
             }
-            validate_ssh_target(rhost)?;
+            validate_ssh_target(rhost).map_err(|err| {
+                MaloError::SshRejected(format!("hôte distant de tunnel invalide : {err}"))
+            })?;
             if rhost.contains('@') {
                 return Err(MaloError::SshRejected(
                     "hôte distant de tunnel invalide (pas de '@')".to_owned(),
@@ -596,11 +605,11 @@ pub fn build_tunnel_operation(
     }
     let (local_port, remote_host, remote_port) = parse_tunnel_spec(spec)?;
     let norm_rhost = normalized_ssh_hostname(&remote_host);
-    if let Some(prod_match) = config
-        .hosts
-        .iter()
-        .find(|h| h.environment.is_prod() && normalized_ssh_hostname(&h.target) == norm_rhost)
-    {
+    if let Some(prod_match) = config.hosts.iter().find(|h| {
+        h.environment.is_prod()
+            && (normalized_ssh_hostname(&h.target) == norm_rhost
+                || h.alias.eq_ignore_ascii_case(&remote_host))
+    }) {
         return Err(MaloError::SshRejected(format!(
             "pivot de tunnel SSH vers l'hôte PROD '{}' ({}) interdit",
             strip_unsafe_display_chars(&prod_match.alias),

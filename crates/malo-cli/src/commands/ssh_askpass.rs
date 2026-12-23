@@ -223,22 +223,47 @@ pub fn is_account_password_prompt(prompt: &str) -> bool {
 }
 
 /// Executes the hidden `malo __internal-ssh-askpass <prompt>` helper invoked by OpenSSH.
-/// Never logs or prints diagnostic secrets on error.
+/// Never logs or prints secret values; emits static safe diagnostics on rejection.
+#[allow(
+    clippy::print_stderr,
+    reason = "diagnostic statique sans secret pour les refus askpass OpenSSH"
+)]
 pub fn run_internal_ssh_askpass(prompt_args: &[String]) -> i32 {
     let prompt = prompt_args.join(" ");
     if !is_account_password_prompt(&prompt) {
+        let lower = prompt.to_ascii_lowercase();
+        if lower.contains("continue connecting")
+            || lower.contains("fingerprint")
+            || lower.contains("yes/no")
+        {
+            eprintln!(
+                "malo askpass : vérification d'empreinte hôte refusée (ajoutez manuellement la clé dans known_hosts après vérification humaine)."
+            );
+        } else if lower.contains("passphrase") {
+            eprintln!(
+                "malo askpass : passphrase de clé privée refusée (chargez la clé via `ssh-agent` ou utilisez une session interactive humaine)."
+            );
+        } else {
+            eprintln!("malo askpass : invite OpenSSH non reconnue refusée (fail-closed).");
+        }
         return EXIT_ALERT;
     }
     let Ok(endpoint) = std::env::var(ASKPASS_ENV_SOCK) else {
+        eprintln!("malo askpass : socket IPC local manquant (fail-closed).");
         return EXIT_ALERT;
     };
     let Ok(token) = std::env::var(ASKPASS_ENV_TOKEN).map(Zeroizing::new) else {
+        eprintln!("malo askpass : jeton de session manquant (fail-closed).");
         return EXIT_ALERT;
     };
     if !is_valid_nonce_hex(&token) {
+        eprintln!("malo askpass : jeton de session invalide (fail-closed).");
         return EXIT_ALERT;
     }
     let Ok(secret) = fetch_password_from_local_ipc(&endpoint, &token) else {
+        eprintln!(
+            "malo askpass : impossible de récupérer le mot de passe via IPC local (fail-closed)."
+        );
         return EXIT_ALERT;
     };
     let mut stdout = std::io::stdout().lock();

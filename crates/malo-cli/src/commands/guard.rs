@@ -83,13 +83,22 @@ fn run_status(ctx: &AppContext) -> Result<i32> {
         KillswitchStatus::Active { path } => {
             format!("ACTIF ({})", strip_unsafe_display_chars(path))
         }
+        KillswitchStatus::Restricted { path, reason } => format!(
+            "RESTREINT ({}) : {}",
+            strip_unsafe_display_chars(path),
+            strip_unsafe_display_chars(reason)
+        ),
         KillswitchStatus::TamperedOrInvalid { path, reason } => format!(
             "ALTÉRÉ/INVALIDE ({}) : {} — ignoré (fail-closed)",
             strip_unsafe_display_chars(path),
             strip_unsafe_display_chars(reason)
         ),
     };
-    let daemon_up = malo_ipc::ping_daemon(&ctx.paths.socket_file);
+    let daemon_label = match malo_ipc::probe_daemon(&ctx.paths.socket_file) {
+        malo_ipc::DaemonProbe::Running => "actif",
+        malo_ipc::DaemonProbe::Inaccessible => "inaccessible (droits root requis)",
+        malo_ipc::DaemonProbe::Stopped => "arrêté",
+    };
     println!(
         "Niveau actif : {} ({})",
         ctx.config.security_level.as_u8(),
@@ -111,10 +120,7 @@ fn run_status(ctx: &AppContext) -> Result<i32> {
         ctx.config.guard.protected_files.len(),
         ctx.config.guard.exclusions.len()
     );
-    println!(
-        "Démon IPC local : {}",
-        if daemon_up { "actif" } else { "arrêté" }
-    );
+    println!("Démon IPC local : {daemon_label}");
     println!("Kill-switch Niveau 3 : {ks_label}");
     Ok(EXIT_OK)
 }
@@ -159,6 +165,9 @@ fn run_test_rule(ctx: &AppContext, path: &std::path::Path, action: AccessArg) ->
                 "REFUS (fail-closed) : {}",
                 strip_unsafe_display_chars(&reason)
             );
+            if reason.contains("chemin relatif") {
+                println!("  -> action sûre : passez un chemin absolu (ex. `$(pwd)/...`).");
+            }
             Ok(EXIT_ALERT)
         }
         PolicyDecision::Excluded { reason } => {
@@ -184,6 +193,14 @@ fn run_add_rule(
     strict: bool,
     is_glob: bool,
 ) -> Result<i32> {
+    if ctx.config.security_level == SecurityLevel::SystemShield
+        && malo_os::current_platform_info().is_elevated != Some(true)
+    {
+        return Err(MaloError::LevelUnavailable(format!(
+            "configuration Niveau 3 ({}) gérée par l'administrateur : modifiez-la en tant que root",
+            safe_disp(&ctx.paths.config_file)
+        )));
+    }
     if is_glob {
         if ctx
             .config
@@ -1143,6 +1160,20 @@ fn killswitch_allows_access(
                 });
             }
             true
+        }
+        KillswitchStatus::Restricted { path, reason } => {
+            if last_ks_log.is_none_or(|t| t.elapsed() >= ks_log_interval) {
+                *last_ks_log = Some(Instant::now());
+                let _ = audit_tx.try_send(Level3AuditMsg {
+                    action: "killswitch_restricted",
+                    decision: AuditDecision::Alert,
+                    target: path.clone(),
+                    actor: "system".to_owned(),
+                    risk: AuditRisk::High,
+                    detail: reason.clone(),
+                });
+            }
+            false
         }
         KillswitchStatus::TamperedOrInvalid { path, reason } => {
             if last_ks_log.is_none_or(|t| t.elapsed() >= ks_log_interval) {

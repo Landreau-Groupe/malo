@@ -764,64 +764,79 @@ fn tar_has_exec_option(args: &[String]) -> bool {
 }
 
 pub(crate) fn git_has_exec_override(args: &[String]) -> bool {
-    let has_rebase_exec = args.iter().any(|a| a == "rebase")
+    find_git_exec_override(args).is_some()
+}
+
+pub(crate) fn find_git_exec_override(args: &[String]) -> Option<&'static str> {
+    if args
+        .iter()
+        .any(|a| a.to_ascii_lowercase().contains("ext::"))
+    {
+        return Some("ext::");
+    }
+    if args.iter().any(|a| a == "rebase")
         && args
             .iter()
-            .any(|a| a == "-x" || a.starts_with("-x") || a == "--exec" || a.starts_with("--exec="));
-    has_rebase_exec
-        || args.iter().any(|a| {
-            let lower = a.to_ascii_lowercase();
-            lower.contains("ext::")
-                || matches!(
-                    a.as_str(),
-                    "-c" | "-C"
-                        | "-u"
-                        | "-p"
-                        | "-O"
-                        | "-x"
-                        | "alias"
-                        | "config"
-                        | "submodule"
-                        | "bisect"
-                        | "filter-branch"
-                        | "difftool"
-                        | "mergetool"
-                        | "send-email"
-                        | "hook"
-                        | "credential"
-                        | "help"
-                        | "instaweb"
-                        | "daemon"
-                        | "shell"
-                        | "--textconv"
-                        | "--pager"
-                        | "--paginate"
-                        | "--git-dir"
-                        | "--work-tree"
-                        | "--template"
-                        | "--extcmd"
-                        | "--tool"
-                        | "--open-files-in-pager"
-                )
-                || a.starts_with("-c")
-                || a.starts_with("-C")
-                || a.starts_with("-u")
-                || a.starts_with("-O")
-                || a.starts_with("-x")
-                || a.starts_with("--config")
-                || a.starts_with("--exec")
-                || a.starts_with("--extcmd=")
-                || a.starts_with("--tool=")
-                || a.starts_with("--upload-pack")
-                || a.starts_with("--receive-pack")
-                || a.starts_with("--ext-diff")
-                || a.starts_with("--pag")
-                || a.starts_with("--open-files-in-pager=")
-                || a.starts_with("--open-f")
+            .any(|a| a == "-x" || a.starts_with("-x") || a == "--exec" || a.starts_with("--exec="))
+    {
+        return Some("rebase -x/--exec");
+    }
+    // Global git options appearing before the subcommand can override config/dir/exec paths.
+    let mut seen_subcommand = false;
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if !seen_subcommand {
+            if matches!(a.as_str(), "-c" | "-C") || a.starts_with("-c") || a.starts_with("-C") {
+                return Some("-c/-C");
+            }
+            if matches!(a.as_str(), "--git-dir" | "--work-tree" | "--template")
                 || a.starts_with("--git-dir=")
                 || a.starts_with("--work-tree=")
                 || a.starts_with("--template=")
-        })
+            {
+                return Some("--git-dir/--work-tree/--template");
+            }
+            if !a.starts_with('-') {
+                seen_subcommand = true;
+            }
+        }
+        if let Some(bad) = git_dangerous_token_anywhere(a) {
+            return Some(bad);
+        }
+    }
+    None
+}
+
+fn git_dangerous_token_anywhere(a: &str) -> Option<&'static str> {
+    match a {
+        "alias" | "config" | "submodule" | "bisect" | "filter-branch" | "difftool"
+        | "mergetool" | "send-email" | "hook" | "credential" | "help" | "instaweb" | "daemon"
+        | "shell" => Some("sous-commande git restreinte"),
+        "--textconv"
+        | "--pager"
+        | "--paginate"
+        | "--extcmd"
+        | "--tool"
+        | "--open-files-in-pager"
+        | "--ext-diff" => Some("option d'exécution externe git"),
+        _ if a == "-O"
+            || a.starts_with("-O")
+            || a.starts_with("--config")
+            || a.starts_with("--exec")
+            || a.starts_with("--extcmd=")
+            || a.starts_with("--tool=")
+            || a.starts_with("--upload-pack")
+            || a.starts_with("--receive-pack")
+            || a.starts_with("--ext-diff")
+            || a.starts_with("--pag")
+            || a.starts_with("--open-f") =>
+        {
+            Some("option d'exécution externe git")
+        }
+        _ => None,
+    }
 }
 
 fn lexical_normalize_unix_path(raw: &str) -> String {
@@ -1366,7 +1381,7 @@ fn classify_unquoted_segment(tokens: &[String]) -> RiskLevel {
                 RiskLevel::Lecture
             }
         }
-        "journalctl" | "date" | "hostname" | "less" => {
+        "journalctl" | "date" | "hostname" => {
             if readonly_tool_mutates(&first_cmd, args) {
                 RiskLevel::Ecriture
             } else {
@@ -1413,10 +1428,6 @@ fn readonly_tool_mutates(cmd: &str, args: &[String]) -> bool {
             !a.starts_with('-')
                 || a.starts_with("--fi")
                 || (a.starts_with('-') && !a.starts_with("--") && a.contains('F'))
-        }),
-        "less" => args.iter().any(|a| {
-            a.to_ascii_lowercase().starts_with("--log-file")
-                || (a.starts_with('-') && !a.starts_with("--") && a.contains(['o', 'O']))
         }),
         _ => false,
     }
@@ -1512,18 +1523,20 @@ fn push_network_or_transfer_alts(base: &str, alias: &str, out: &mut Vec<String>)
         push_unique_capped(
             out,
             format!(
-                "Vérifier les ports en écoute sur le serveur : `malo ssh exec --host {alias} -m \"vérifier les ports en écoute\" -- ss -tlnp`."
+                "Ports en écoute SUR '{alias}' uniquement (pas vers un hôte tiers) : `malo ssh exec --host {alias} -m \"vérifier les ports en écoute\" -- ss -tlnp`."
             ),
         );
         push_unique_capped(
             out,
             format!(
-                "Exposer un port distant en local (loopback 127.0.0.1 uniquement) : `malo ssh tunnel {alias} <port>` ou `<local>:<hôte>:<distant>`."
+                "Exposer un port distant en local (127.0.0.1, reste ouvert au premier plan) : `malo ssh tunnel {alias} <port> -m \"<motif>\"` ou `malo ssh tunnel {alias} <local>:<hôte>:<distant> -m \"<motif>\"`."
             ),
         );
         push_unique_capped(
             out,
-            format!("Tester la joignabilité SSH : `malo ssh ping {alias}`."),
+            format!(
+                "Tester uniquement la joignabilité SSH (pas un port applicatif) : `malo ssh ping --host {alias} -m \"<motif>\"`. Pour tester un port tiers depuis '{alias}', proposez la commande exacte à l'humain."
+            ),
         );
         return true;
     }
@@ -1531,13 +1544,13 @@ fn push_network_or_transfer_alts(base: &str, alias: &str, out: &mut Vec<String>)
         push_unique_capped(
             out,
             format!(
-                "Pour interroger un service HTTP interne : ouvrez `malo ssh tunnel {alias} <port>` puis testez `http://127.0.0.1:<port>/` en local."
+                "Service HTTP interne derrière '{alias}' : ouvrez `malo ssh tunnel {alias} <port> -m \"<motif>\"` (ou `<local>:<hôte>:<distant>`, au premier plan) puis testez `http://127.0.0.1:<port>/` en local (hors SNI/Host spécifique)."
             ),
         );
         push_unique_capped(
             out,
             format!(
-                "Pour transférer un fichier : utilisez `malo ssh cp <local> {alias}:/chemin` ou `malo ssh cp {alias}:/chemin <local>`."
+                "Transférer un fichier : `malo ssh cp <local> {alias}:/chemin -m \"<motif>\"` ou `malo ssh cp {alias}:/chemin <local> -m \"<motif>\"`."
             ),
         );
         push_unique_capped(
@@ -1550,7 +1563,7 @@ fn push_network_or_transfer_alts(base: &str, alias: &str, out: &mut Vec<String>)
         push_unique_capped(
             out,
             format!(
-                "Utilisez `malo ssh cp <local> {alias}:/chemin/distant` (ou `{alias}:/chemin/distant <local>`)."
+                "Utilisez `malo ssh cp <local> {alias}:/chemin/distant -m \"<motif>\"` (ou `{alias}:/chemin/distant <local> -m \"<motif>\"`)."
             ),
         );
         return true;
@@ -1559,7 +1572,7 @@ fn push_network_or_transfer_alts(base: &str, alias: &str, out: &mut Vec<String>)
         push_unique_capped(
             out,
             format!(
-                "Utilisez `malo ssh exec --host {alias} -m \"<motif>\" -- <cmd>`, `malo ssh connect {alias}`, `malo ssh tunnel {alias} <port>` ou `malo ssh ping {alias}`."
+                "Utilisez `malo ssh exec --host {alias} -m \"<motif>\" -- <cmd>`, `malo ssh connect {alias} -m \"<motif>\"`, `malo ssh tunnel {alias} <port> -m \"<motif>\"` ou `malo ssh ping --host {alias} -m \"<motif>\"`."
             ),
         );
         return true;
@@ -1567,8 +1580,77 @@ fn push_network_or_transfer_alts(base: &str, alias: &str, out: &mut Vec<String>)
     false
 }
 
+fn push_extra_tool_alts(base: &str, alias: &str, out: &mut Vec<String>) -> bool {
+    if matches!(
+        base,
+        "timeout"
+            | "nice"
+            | "ionice"
+            | "nohup"
+            | "stdbuf"
+            | "flock"
+            | "command"
+            | "builtin"
+            | "time"
+            | "setsid"
+    ) {
+        push_unique_capped(
+            out,
+            format!(
+                "Retirez le wrapper '{base}' et exécutez directement la commande atomique nue via `malo ssh exec --host {alias} -m \"<motif>\" -- <cmd>`."
+            ),
+        );
+        return true;
+    }
+    if matches!(
+        base,
+        "gzip" | "gunzip" | "bzip2" | "xz" | "7z" | "7za" | "7zz"
+    ) {
+        push_unique_capped(
+            out,
+            format!(
+                "Pour lister une archive : `tar -tzf <archive.tar.gz>`. Sinon rapatriez via `malo ssh cp {alias}:/chemin/archive <local> -m \"<motif>\"` puis décompressez en local."
+            ),
+        );
+        return true;
+    }
+    if matches!(
+        base,
+        "make" | "ninja" | "npx" | "uvx" | "helm" | "terraform" | "ansible" | "ansible-playbook"
+    ) {
+        push_unique_capped(
+            out,
+            "Les lanceurs globaux de build/déploiement sont bloqués : appelez le binaire précis autorisé (sans wrapper) ou confiez la commande exacte à l'opérateur humain.".to_owned(),
+        );
+        return true;
+    }
+    if matches!(
+        base,
+        "strings"
+            | "openssl"
+            | "man"
+            | "tmux"
+            | "screen"
+            | "watch"
+            | "export"
+            | "set"
+            | "unset"
+            | "alias"
+            | "trap"
+            | "ulimit"
+            | "umask"
+    ) {
+        push_unique_capped(
+            out,
+            "Commande interactive/système non autorisée en lot : consultez en lecture simple (`cat`, `head`, `tail`, `stat`) ou proposez la commande exacte à l'humain.".to_owned(),
+        );
+        return true;
+    }
+    false
+}
+
 fn push_alternatives_for_command(base: &str, alias: &str, out: &mut Vec<String>) {
-    if push_network_or_transfer_alts(base, alias, out) {
+    if push_network_or_transfer_alts(base, alias, out) || push_extra_tool_alts(base, alias, out) {
         return;
     }
     if matches!(base, "sudo" | "su" | "pkexec" | "doas" | "runuser" | "run0") {
@@ -1579,14 +1661,21 @@ fn push_alternatives_for_command(base: &str, alias: &str, out: &mut Vec<String>)
         push_unique_capped(
             out,
             format!(
-                "Si une action administrateur est indispensable, proposez la commande exacte à l'humain (ex. via `malo ssh connect {alias}`)."
+                "Si une action administrateur est indispensable, proposez la commande exacte à l'humain (ex. via `malo ssh connect {alias} -m \"<motif>\"`)."
             ),
         );
-    } else if matches!(base, "psql" | "mysql" | "mariadb" | "sqlite3") {
+    } else if base == "sqlite3" {
         push_unique_capped(
             out,
             format!(
-                "Pour accéder à une base distante : ouvrez `malo ssh tunnel {alias} <port_local>:127.0.0.1:<port_db>` puis utilisez le client local après validation humaine."
+                "SQLite est une base fichier locale : rapatriez-la via `malo ssh cp {alias}:/chemin/db.sqlite <local> -m \"<motif>\"` pour inspection, ou demandez à l'humain."
+            ),
+        );
+    } else if matches!(base, "psql" | "mysql" | "mariadb") {
+        push_unique_capped(
+            out,
+            format!(
+                "Base distante : ouvrez `malo ssh tunnel {alias} <port_local>:127.0.0.1:<port_db> -m \"<motif>\"` (au premier plan) puis utilisez le client local après validation humaine."
             ),
         );
     } else if matches!(
@@ -1595,18 +1684,18 @@ fn push_alternatives_for_command(base: &str, alias: &str, out: &mut Vec<String>)
     ) {
         push_unique_capped(
             out,
-            "Pour lire sans pager/éditeur interactif : utilisez `cat`, `head -n 100`, `tail -n 100` ou `grep -n`.".to_owned(),
+            "Lire sans pager/éditeur interactif : `cat`, `head -n 100`, `tail -n 100` ou `grep -n`.".to_owned(),
         );
         push_unique_capped(
             out,
             format!(
-                "Pour éditer un fichier : rapatriez via `malo ssh cp {alias}:/chemin <local>`, modifiez localement, puis renvoyez via `malo ssh cp`."
+                "Éditer un fichier : rapatriez via `malo ssh cp {alias}:/chemin <local> -m \"<motif>\"`, modifiez localement, puis renvoyez via `malo ssh cp <local> {alias}:/chemin -m \"<motif>\"`."
             ),
         );
     } else if matches!(base, "xargs" | "find") {
         push_unique_capped(
             out,
-            "Listez d'abord en lecture seule (`find <dossier> -maxdepth 3 -name <motif>`), puis lancez des commandes atomiques ciblées sans `-exec`/`-delete`.".to_owned(),
+            "Listez d'abord sans joker (`*`, `?`, `[`, `]` interdits même entre guillemets) : `find <dossier> -maxdepth 3 | grep <motif>`, puis lancez des commandes atomiques sans `-exec`/`-delete`.".to_owned(),
         );
     } else if matches!(base, "env") {
         push_unique_capped(
@@ -1629,18 +1718,50 @@ fn push_alternatives_for_command(base: &str, alias: &str, out: &mut Vec<String>)
         push_unique_capped(
             out,
             format!(
-                "Pour un traitement multi-étapes complexe : versionnez un script localement, transférez-le via `malo ssh cp <script> {alias}:/chemin`, puis faites-le valider/exécuter par l'humain."
+                "Traitement multi-étapes complexe : versionnez un script localement, transférez-le via `malo ssh cp <script> {alias}:/chemin -m \"<motif>\"`, puis faites-le exécuter par l'humain."
             ),
         );
-    } else if matches!(base, "git" | "tar" | "sed" | "zip" | "cmake" | "uv") {
-        push_unique_capped(
-            out,
-            "Utilisez uniquement les sous-commandes/options sûres (ex. `git status`, `git diff`, `git log -n 20`, `tar -tf`, `sed -n 1,50p`), ou proposez la commande exacte à l'humain.".to_owned(),
-        );
+    } else {
+        push_specific_dev_tool_alt(base, out);
     }
 }
 
-fn push_unknown_host_alts(config: &SshConfig, alias: &str, out: &mut Vec<String>) {
+fn push_specific_dev_tool_alt(base: &str, out: &mut Vec<String>) {
+    match base {
+        "git" => push_unique_capped(
+            out,
+            "Remplacez `git -C <dir> ...` par `-- cd <dir> -- git ...` ; évitez `-c`/`--config`/`--exec` (sous-commandes sûres : `git status`, `git diff`, `git log -n 20`).".to_owned(),
+        ),
+        "tar" | "cpio" => push_unique_capped(
+            out,
+            "Pour une archive locale contenant ':' dans son nom, ajoutez `--force-local` ; n'utilisez pas d'options d'exécution (`-I`, `-F`, `--to-command`, `--rsh-command`).".to_owned(),
+        ),
+        "sed" => push_unique_capped(
+            out,
+            "Utilisez des expressions simples sans `-f` ni commandes `e`/`w`/`W`/`r`/`R` (ex. `sed -n 1,50p fichier.log`).".to_owned(),
+        ),
+        "zip" => push_unique_capped(
+            out,
+            "Retirez `-T`/`-TT`/`--test`/`--unzip-command` ; utilisez `unzip -l` pour lister ou `zip` sans test externe.".to_owned(),
+        ),
+        "cmake" => push_unique_capped(
+            out,
+            "Les modes `-E`/`-P`/`--build`/`--install`/`--workflow` sont bloqués : exécutez la configuration en lecture/génération simple ou confiez la compilation à l'humain.".to_owned(),
+        ),
+        "uv" => push_unique_capped(
+            out,
+            "Retirez `uv run`/`tool`/`python`/`x` ; utilisez un script versionné relu par l'humain ou une commande atomique sans interpréteur.".to_owned(),
+        ),
+        _ => {}
+    }
+}
+
+fn push_unknown_host_alts(
+    config: &SshConfig,
+    alias: &str,
+    read_only_config: bool,
+    out: &mut Vec<String>,
+) {
     if config.hosts.is_empty() {
         push_unique_capped(
             out,
@@ -1661,64 +1782,179 @@ fn push_unknown_host_alts(config: &SshConfig, alias: &str, out: &mut Vec<String>
             ),
         );
     }
-    push_unique_capped(
-        out,
-        format!(
-            "Enregistrer l'hôte : `malo ssh host add --alias {alias} --env dev --user <user> --host <ip>` ou `malo ssh host import` (ou `malo ssh exec --host {alias} -m \"<motif>\" -- <cmd>` pour ouvrir la fenêtre d'enregistrement)."
-        ),
-    );
+    if read_only_config {
+        push_unique_capped(
+            out,
+            "Configuration Niveau 3 système en lecture seule : seul l'administrateur peut ajouter cet hôte dans `/etc/malo/malo.toml`.".to_owned(),
+        );
+    } else {
+        push_unique_capped(
+            out,
+            format!(
+                "Enregistrer l'hôte : `malo ssh host add --alias {alias} --env dev --user <user> --host <ip>` ou `malo ssh host import` (ou `malo ssh exec --host {alias} -m \"<motif>\" -- <cmd>` pour ouvrir la fenêtre d'enregistrement)."
+            ),
+        );
+    }
 }
 
-fn push_reason_pattern_alts(config: &SshConfig, alias: &str, lower: &str, out: &mut Vec<String>) {
-    if lower.contains("port tcp") || lower.contains("tunnel") || lower.contains("proxyjump") {
+fn push_unknown_tag_alts(config: &SshConfig, out: &mut Vec<String>) {
+    let mut tags: Vec<String> = Vec::new();
+    for h in &config.hosts {
+        for t in &h.tags {
+            let clean = strip_unsafe_display_chars(t);
+            if !tags.iter().any(|x| x == &clean) && tags.len() < 8 {
+                tags.push(clean);
+            }
+        }
+    }
+    if tags.is_empty() {
+        push_unique_capped(
+            out,
+            "Aucun tag SSH n'est déclaré dans la configuration active ; vérifiez les alias avec `malo ssh host list`.".to_owned(),
+        );
+    } else {
         push_unique_capped(
             out,
             format!(
-                "Formats `malo ssh tunnel` valides (ports 1..=65535, loopback 127.0.0.1 uniquement) : `malo ssh tunnel {alias} <port>`, `<local>:<distant>`, `<local>:<hôte>:<distant>` ou `<local>:[ipv6]:<distant>`."
+                "Tags disponibles dans la configuration active : {} (`malo ssh host list`).",
+                tags.iter()
+                    .map(|t| format!("#{t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         );
     }
-    if lower.contains("trop de commandes") || lower.contains("longueur totale") {
-        push_unique_capped(
-            out,
-            format!(
-                "Découpez le lot en plusieurs appels `malo ssh exec` (max {} commandes, max {} caractères au total).",
-                config.max_commands, config.max_total_chars
-            ),
-        );
-        push_unique_capped(
-            out,
-            format!(
-                "Ou versionnez un script relu localement et transférez-le avec `malo ssh cp <script> {alias}:/chemin`."
-            ),
-        );
-    }
-    if lower.contains("métacaractère shell")
-        || lower.contains("pipe")
-        || lower.contains("affectation")
-        || lower.contains("guillemet")
+}
+
+fn push_reason_pattern_alts(
+    config: &SshConfig,
+    alias: &str,
+    lower: &str,
+    commands: &[String],
+    out: &mut Vec<String>,
+) {
+    if lower.contains("port tcp")
+        || lower.contains("tunnel")
+        || lower.contains("proxyjump")
+        || lower.contains("rebonds ssh")
     {
         push_unique_capped(
             out,
-            "Enchaînez plusieurs commandes atomiques avec `--` (`-- cmd1 -- cmd2`) au lieu de `;`, `&&` ou sous-shells `$()`.".to_owned(),
+            format!(
+                "Formats `malo ssh tunnel` valides (ports 1..=65535 sans zéro initial, loopback 127.0.0.1 uniquement) : `malo ssh tunnel {alias} <port> -m \"<motif>\"`, `<local>:<distant>`, `<local>:<hôte>:<distant>` ou `<local>:[ipv6]:<distant>`."
+            ),
+        );
+        if lower.contains("rebonds ssh") || lower.contains("proxyjump") {
+            push_unique_capped(
+                out,
+                format!(
+                    "Vérifiez la chaîne de rebonds (`jump_host`) avec `malo ssh host show {alias}`."
+                ),
+            );
+        }
+    }
+    if lower.contains("distant-à-distant")
+        || lower.contains("aucun hôte distant")
+        || lower.contains("chemin distant scp invalide")
+    {
+        push_unique_capped(
+            out,
+            format!(
+                "Format `malo ssh cp` : un chemin local et un chemin distant `{alias}:/chemin` (sans espace ni métacaractère) ; pour un fichier local contenant ':', préfixez par `./` (ex. `./mon:fichier`)."
+            ),
+        );
+    }
+    if lower.contains("commande ssh vide") || lower.contains("segment de commande vide") {
+        push_unique_capped(
+            out,
+            format!(
+                "Syntaxe de lot : `malo ssh exec --host {alias} -m \"<motif>\" -- cmd1 -- cmd2` (sans `--` initial ni final ; évitez `--` interne comme séparateur d'argument)."
+            ),
+        );
+    }
+    if lower.contains("trop de commandes")
+        || lower.contains("longueur totale")
+        || lower.contains("aperçu des commandes ssh trop long")
+    {
+        push_unique_capped(
+            out,
+            format!(
+                "Découpez en plusieurs appels `malo ssh exec` (max {} commandes, max {} caractères au total), ou transférez un script relu via `malo ssh cp <script> {alias}:/chemin -m \"<motif>\"`.",
+                config.max_commands, config.max_total_chars
+            ),
+        );
+    }
+    push_syntax_and_network_pattern_alts(alias, lower, commands, out);
+}
+
+fn push_syntax_and_network_pattern_alts(
+    alias: &str,
+    lower: &str,
+    commands: &[String],
+    out: &mut Vec<String>,
+) {
+    if lower.contains("affectation d'environnement") {
+        push_unique_capped(
+            out,
+            "Les préfixes `VAR=val cmd` sont refusés : passez des drapeaux explicites à la commande, ou utilisez `malo vault exec --secret <nom>=<VAR> -m \"<motif>\" -- <cmd>` pour un secret local.".to_owned(),
+        );
+    } else if lower.contains("guillemet") {
+        push_unique_capped(
+            out,
+            "Vérifiez que tous les guillemets sont refermés et n'utilisez aucun guillemet dans le nom de la commande elle-même.".to_owned(),
+        );
+    } else if lower.contains("double '||'") {
+        push_unique_capped(
+            out,
+            "Le `||` conditionnel n'est pas autorisé (note : `-- cmd1 -- cmd2` exécute `cmd1 && cmd2`, pas `||`) : lancez deux appels séparés si nécessaire.".to_owned(),
+        );
+    } else if lower.contains("métacaractère shell") || lower.contains("pipe") {
+        push_unique_capped(
+            out,
+            "Métacaractères (`;`, `&&`, `>`, `<`, `$`, `~`, `*`, `?`, `[]`, `()`, `{}`) interdits même entre guillemets : enchaînez avec `-- cmd1 -- cmd2`, utilisez des chemins explicites et `grep -e a -e b` au lieu de `grep -E '(a|b)'`.".to_owned(),
         );
         push_unique_capped(
             out,
             format!(
-                "Évitez les redirections (`>`, `<`) et `~` : utilisez des chemins explicites, lisez avec `grep`/`head`/`tail`/`wc`, ou éditez localement puis transférez via `malo ssh cp <local> {alias}:/chemin`."
+                "Pour modifier/écrire un fichier, éditez localement puis transférez via `malo ssh cp <local> {alias}:/chemin -m \"<motif>\"`."
+            ),
+        );
+    }
+    if commands
+        .iter()
+        .any(|c| c.contains("/dev/tcp/") || c.to_ascii_lowercase().contains("socket"))
+    {
+        push_unique_capped(
+            out,
+            format!(
+                "Test de port : utilisez `ss -tlnp` pour les ports en écoute sur '{alias}', ou `malo ssh tunnel {alias} <local>:<hôte>:<distant> -m \"<motif>\"` pour exposer un service distant."
             ),
         );
     }
 }
 
 /// Returns deterministic, policy-compliant alternatives for a blocked SSH command or error.
-/// Never suggests weakening filters, bypassing approvals, or retrying refused pop-ups.
+/// Assumes a writable configuration file; use [`suggest_ssh_alternatives_with_mode`] when
+/// Level 3 system config is read-only for the caller.
 #[must_use]
 pub fn suggest_ssh_alternatives(
     config: &SshConfig,
     host_alias: &str,
     block_reason: &str,
     commands: &[String],
+) -> Vec<String> {
+    suggest_ssh_alternatives_with_mode(config, host_alias, block_reason, commands, false)
+}
+
+/// Returns deterministic, policy-compliant alternatives for a blocked SSH command or error,
+/// adapting unknown-host guidance when the active config is read-only (non-root Level 3).
+#[must_use]
+pub fn suggest_ssh_alternatives_with_mode(
+    config: &SshConfig,
+    host_alias: &str,
+    block_reason: &str,
+    commands: &[String],
+    read_only_config: bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let alias = {
@@ -1732,7 +1968,19 @@ pub fn suggest_ssh_alternatives(
     let lower = block_reason.to_ascii_lowercase();
 
     if lower.contains("hôte ssh inconnu") {
-        push_unknown_host_alts(config, &alias, &mut out);
+        push_unknown_host_alts(config, &alias, read_only_config, &mut out);
+        return out;
+    }
+    if lower.contains("préfixe ssh") && lower.contains("ambigu") {
+        push_unique_capped(
+            &mut out,
+            "Relancez avec l'un des alias exacts indiqués ci-dessus (`malo ssh host list`)."
+                .to_owned(),
+        );
+        return out;
+    }
+    if lower.contains("aucun hôte ssh trouvé pour le tag") {
+        push_unknown_tag_alts(config, &mut out);
         return out;
     }
     if lower.contains("prod") || lower.contains("liste blanche") {
@@ -1740,14 +1988,39 @@ pub fn suggest_ssh_alternatives(
             &mut out,
             "Reproduisez ou vérifiez d'abord sur un hôte `dev` ou `staging` (`malo ssh host list`).".to_owned(),
         );
-        push_unique_capped(
-            &mut out,
-            "Si la lecture seule sur PROD est nécessaire, l'opérateur peut activer `allow_prod_readonly = true` et ajouter la commande exacte à `prod_readonly_allowlist` dans `malo.toml`, ou exécuter la commande manuellement.".to_owned(),
-        );
+        let non_allowlist_op = lower.contains("tunnel")
+            || lower.contains("pivot")
+            || lower.contains("interactive")
+            || lower.contains("scp")
+            || lower.contains("ssh-copy-id");
+        if non_allowlist_op {
+            push_unique_capped(
+                &mut out,
+                "Cette opération reste bloquée sur PROD même si `allow_prod_readonly = true` : confiez la commande exacte à l'opérateur humain.".to_owned(),
+            );
+        } else {
+            let allowed = if config.prod_readonly_allowlist.is_empty() {
+                "aucune".to_owned()
+            } else {
+                config
+                    .prod_readonly_allowlist
+                    .iter()
+                    .take(6)
+                    .map(|c| strip_unsafe_display_chars(c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            push_unique_capped(
+                &mut out,
+                format!(
+                    "Si la lecture seule (`RiskLevel::Lecture`) sur PROD est nécessaire, l'opérateur peut activer `allow_prod_readonly = true` dans `malo.toml` (liste blanche actuelle : {allowed}) ou exécuter la commande manuellement."
+                ),
+            );
+        }
         return out;
     }
 
-    push_reason_pattern_alts(config, &alias, &lower, &mut out);
+    push_reason_pattern_alts(config, &alias, &lower, commands, &mut out);
     for base in extract_blocked_cmd_names(block_reason, commands) {
         push_alternatives_for_command(&base, &alias, &mut out);
     }
@@ -1755,7 +2028,7 @@ pub fn suggest_ssh_alternatives(
         push_unique_capped(
             &mut out,
             format!(
-                "Options sûres disponibles : `malo ssh host list`, `malo ssh ping {alias}`, `malo ssh cp`, `malo ssh tunnel {alias} <port>`, ou `malo ssh exec --dry-run --host {alias} -- <cmd>`."
+                "Options sûres disponibles : `malo ssh host list`, `malo ssh ping --host {alias} -m \"<motif>\"`, `malo ssh cp <src> <dst> -m \"<motif>\"`, `malo ssh tunnel {alias} <port> -m \"<motif>\"`, ou `malo ssh exec --dry-run --host {alias} -- <cmd>`."
             ),
         );
         push_unique_capped(
@@ -1980,8 +2253,69 @@ mod tests {
         );
         assert!(b64.iter().any(|s| s.contains("malo ssh cp")));
 
+        // Never emit broken `malo ssh ping dev` (must always include `--host` and `-m`).
+        assert!(nc.iter().any(|s| s.contains("malo ssh ping --host dev -m")));
+        assert!(nc.iter().all(|s| !s.contains("malo ssh ping dev")));
+
+        let ro_unknown = suggest_ssh_alternatives_with_mode(
+            &cfg,
+            "missing",
+            "hôte SSH inconnu : 'missing'",
+            &[],
+            true,
+        );
+        assert!(ro_unknown.iter().any(|s| s.contains("/etc/malo/malo.toml")));
+
+        let prod_tunnel = suggest_ssh_alternatives(
+            &cfg,
+            "prod",
+            "tunnel SSH persistant interdit sur l'hôte PROD 'prod'",
+            &[],
+        );
+        assert!(
+            prod_tunnel
+                .iter()
+                .any(|s| s.contains("même si `allow_prod_readonly = true`"))
+        );
+
+        let ambig = suggest_ssh_alternatives(&cfg, "d", "préfixe SSH 'd' ambigu (dev, db)", &[]);
+        assert!(ambig.iter().all(|s| !s.contains("malo ssh ping d")));
+
+        let sqlite = suggest_ssh_alternatives(
+            &cfg,
+            "dev",
+            "commande/interpréteur/wrapper interdit : 'sqlite3'",
+            &["sqlite3 app.db".to_owned()],
+        );
+        assert!(sqlite.iter().any(|s| s.contains("malo ssh cp")));
+        assert!(sqlite.iter().all(|s| !s.contains("malo ssh tunnel")));
+
+        assert!(!git_has_exec_override(&[
+            "push".to_owned(),
+            "-u".to_owned(),
+            "origin".to_owned(),
+            "main".to_owned(),
+        ]));
+        assert!(!git_has_exec_override(
+            &["log".to_owned(), "-p".to_owned(),]
+        ));
+        assert!(git_has_exec_override(&[
+            "-c".to_owned(),
+            "core.pager=id".to_owned(),
+            "log".to_owned(),
+        ]));
+
         // Never suggest bypasses like sshpass, sudo execution, or --no-verify.
-        for all in [nc, unknown, prod, meta, tunnel, b64] {
+        for all in [
+            nc,
+            unknown,
+            prod,
+            meta,
+            tunnel,
+            b64,
+            ro_unknown,
+            prod_tunnel,
+        ] {
             for line in all {
                 let lower = line.to_ascii_lowercase();
                 assert!(!lower.contains("sshpass"));

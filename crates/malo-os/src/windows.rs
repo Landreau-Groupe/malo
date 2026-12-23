@@ -11,8 +11,8 @@ use malo_core::hex::sha256_hex;
 use malo_core::sanitize::{is_strict_printable_ascii, strip_unsafe_display_chars};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -723,7 +723,9 @@ fn complete_overlapped_io(
     if unsafe { GetOverlappedResult(handle, std::ptr::from_ref(ov), &raw mut transferred, 0) } == 0
     {
         let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == i32::try_from(ERROR_BROKEN_PIPE).ok() {
+        if err.raw_os_error() == i32::try_from(ERROR_BROKEN_PIPE).ok()
+            || err.raw_os_error() == i32::try_from(ERROR_PIPE_NOT_CONNECTED).ok()
+        {
             return Ok(0);
         }
         return Err(err);
@@ -753,7 +755,9 @@ fn read_pipe_handle(handle: HANDLE, buf: &mut [u8], deadline: Instant) -> std::i
         return Ok(usize::try_from(read_bytes).unwrap_or(0));
     }
     let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == i32::try_from(ERROR_BROKEN_PIPE).ok() {
+    if err.raw_os_error() == i32::try_from(ERROR_BROKEN_PIPE).ok()
+        || err.raw_os_error() == i32::try_from(ERROR_PIPE_NOT_CONNECTED).ok()
+    {
         return Ok(0);
     }
     if err.raw_os_error() == i32::try_from(ERROR_IO_PENDING).ok() {

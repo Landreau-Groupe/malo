@@ -962,7 +962,15 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
                 "interpréteur interactif '{base}' sans script explicite interdit"
             )));
         }
+        // Only inspect interpreter flags BEFORE the first positional script path so benign app
+        // flags (`python3 app.py -c staging.yaml`) are not falsely rejected.
         for arg in rest {
+            if arg == "--" {
+                break;
+            }
+            if !arg.starts_with('-') {
+                break;
+            }
             if arg == "-"
                 || arg == "--command"
                 || arg.starts_with("--command=")
@@ -974,47 +982,7 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
             }
         }
     } else if is_js_runtime_base(base) {
-        if rest.is_empty() {
-            return Err(MaloError::Vault(format!(
-                "interpréteur interactif '{base}' sans script explicite interdit"
-            )));
-        }
-        for arg in rest {
-            let blocked_long = matches!(
-                arg.as_str(),
-                "-" | "eval"
-                    | "repl"
-                    | "--eval"
-                    | "--print"
-                    | "--require"
-                    | "--import"
-                    | "--loader"
-                    | "--experimental-loader"
-                    | "--preload"
-                    | "--interactive"
-                    | "--inspect"
-                    | "--inspect-brk"
-                    | "--inspect-wait"
-                    | "--inspect-port"
-                    | "--env-file"
-            ) || arg.starts_with("--eval=")
-                || arg.starts_with("--print=")
-                || arg.starts_with("--require=")
-                || arg.starts_with("--import=")
-                || arg.starts_with("--loader=")
-                || arg.starts_with("--experimental-loader=")
-                || arg.starts_with("--preload=")
-                || arg.starts_with("--inspect=")
-                || arg.starts_with("--inspect-brk=")
-                || arg.starts_with("--inspect-wait=")
-                || arg.starts_with("--inspect-port=")
-                || arg.starts_with("--env-file=");
-            if blocked_long || short_flag_cluster_has_any(arg, b"epri") {
-                return Err(MaloError::Vault(format!(
-                    "exécution inline/module '{arg}' sur '{base}' interdite avec injection de secrets"
-                )));
-            }
-        }
+        return validate_js_runtime_args(base, rest);
     } else if is_php_base(base) {
         if rest.is_empty() {
             return Err(MaloError::Vault(format!(
@@ -1022,6 +990,12 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
             )));
         }
         for arg in rest {
+            if arg == "--" {
+                break;
+            }
+            if !arg.starts_with('-') {
+                break;
+            }
             if matches!(
                 arg.as_str(),
                 "-" | "--run"
@@ -1047,11 +1021,63 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn validate_js_runtime_args(base: &str, rest: &[String]) -> Result<()> {
+    if rest.is_empty() {
+        return Err(MaloError::Vault(format!(
+            "interpréteur interactif '{base}' sans script explicite interdit"
+        )));
+    }
+    for arg in rest {
+        if arg == "--" {
+            break;
+        }
+        let blocked_sub = matches!(arg.as_str(), "-" | "eval" | "repl");
+        if !arg.starts_with('-') && !blocked_sub {
+            break;
+        }
+        let blocked_long = blocked_sub
+            || matches!(
+                arg.as_str(),
+                "--eval"
+                    | "--print"
+                    | "--require"
+                    | "--import"
+                    | "--loader"
+                    | "--experimental-loader"
+                    | "--preload"
+                    | "--interactive"
+                    | "--inspect"
+                    | "--inspect-brk"
+                    | "--inspect-wait"
+                    | "--inspect-port"
+                    | "--env-file"
+            )
+            || arg.starts_with("--eval=")
+            || arg.starts_with("--print=")
+            || arg.starts_with("--require=")
+            || arg.starts_with("--import=")
+            || arg.starts_with("--loader=")
+            || arg.starts_with("--experimental-loader=")
+            || arg.starts_with("--preload=")
+            || arg.starts_with("--inspect=")
+            || arg.starts_with("--inspect-brk=")
+            || arg.starts_with("--inspect-wait=")
+            || arg.starts_with("--inspect-port=")
+            || arg.starts_with("--env-file=");
+        if blocked_long || short_flag_cluster_has_any(arg, b"epri") {
+            return Err(MaloError::Vault(format!(
+                "exécution inline/module '{arg}' sur '{base}' interdite avec injection de secrets"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_git_args(rest: &[String]) -> Result<()> {
-    if crate::ssh::git_has_exec_override(rest) {
-        return Err(MaloError::Vault(
-            "option ou sous-commande git dangereuse interdite avec injection de secrets".to_owned(),
-        ));
+    if let Some(matched) = crate::ssh::find_git_exec_override(rest) {
+        return Err(MaloError::Vault(format!(
+            "option ou sous-commande git '{matched}' interdite avec injection de secrets"
+        )));
     }
     for arg in rest {
         let bad = matches!(arg.as_str(), "--config-env" | "--exec-path")
@@ -1066,8 +1092,67 @@ fn validate_git_args(rest: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn curl_short_cluster_has_forbidden(arg: &str) -> bool {
+    const FORBIDDEN: &[u8] = b"KoOTDcw";
+    // Short options taking an attached value (e.g. `-H"Content-Type: ..."`, `-d"foo=bar"`, `-XDELETE`):
+    // stop scanning once one is encountered so the option's value is not mistaken for flags.
+    const TAKES_VALUE: &[u8] = b"dHXAebFmCuU";
+    let Some(cluster) = arg
+        .strip_prefix('-')
+        .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+    else {
+        return false;
+    };
+    for b in cluster.bytes() {
+        if FORBIDDEN.contains(&b) {
+            return true;
+        }
+        if TAKES_VALUE.contains(&b) {
+            return false;
+        }
+    }
+    false
+}
+
 fn validate_curl_args(rest: &[String]) -> Result<()> {
+    let mut skip_next = false;
     for arg in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "-d" | "-H"
+                | "-X"
+                | "-A"
+                | "-e"
+                | "-b"
+                | "-F"
+                | "-m"
+                | "-C"
+                | "-u"
+                | "-U"
+                | "--data"
+                | "--data-raw"
+                | "--data-binary"
+                | "--data-urlencode"
+                | "--json"
+                | "--header"
+                | "--request"
+                | "--user-agent"
+                | "--referer"
+                | "--cookie"
+                | "--form"
+                | "--max-time"
+                | "--user"
+        ) {
+            skip_next = true;
+            continue;
+        }
         let lower = arg.to_ascii_lowercase();
         let blocked_long = matches!(
             lower.as_str(),
@@ -1100,7 +1185,7 @@ fn validate_curl_args(rest: &[String]) -> Result<()> {
             || lower.starts_with("--upload-file=")
             || lower.starts_with("--cookie-jar=")
             || lower.starts_with("--write-out=");
-        if blocked_long || short_flag_cluster_has_any(arg, b"KoOTDcw") {
+        if blocked_long || curl_short_cluster_has_forbidden(arg) {
             return Err(MaloError::Vault(format!(
                 "option curl dangereuse '{arg}' interdite avec injection de secrets"
             )));
@@ -1122,7 +1207,8 @@ fn validate_gh_args(rest: &[String]) -> Result<()> {
         && !SAFE_GH_SUBCOMMANDS.contains(&sub)
     {
         return Err(MaloError::Vault(format!(
-            "sous-commande gh '{sub}' interdite avec injection de secrets (liste blanche stricte)"
+            "sous-commande gh '{sub}' interdite avec injection de secrets (autorisées : {})",
+            SAFE_GH_SUBCOMMANDS.join(", ")
         )));
     }
     Ok(())

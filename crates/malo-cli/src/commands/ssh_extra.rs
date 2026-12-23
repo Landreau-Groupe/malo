@@ -635,16 +635,58 @@ fn select_ping_hosts<'a>(ctx: &'a AppContext, args: &SshPingArgs) -> Result<Vec<
             .hosts
             .iter()
             .filter(|h| !h.environment.is_prod())
-            .take(10)
             .collect();
+        if ctx.config.ssh.hosts.is_empty() {
+            return Err(MaloError::SshRejected(
+                "hôte SSH inconnu : aucun hôte SSH n'est configuré dans le fichier actif"
+                    .to_owned(),
+            ));
+        }
         if non_prod.is_empty() {
             return Err(MaloError::SshRejected(
                 "aucun hôte SSH non-prod configuré (précisez `--host` si allow_prod_readonly = true)."
                     .to_owned(),
             ));
         }
-        Ok(non_prod)
+        if non_prod.len() > 10 {
+            #[allow(clippy::print_stderr, reason = "avertissement limite ping multi-hôtes")]
+            {
+                eprintln!(
+                    "INFO : {} hôtes non-prod configurés ; test limité aux 10 premiers (utilisez `--host` ou `--tag` pour cibler).",
+                    non_prod.len()
+                );
+            }
+        }
+        Ok(non_prod.into_iter().take(10).collect())
     }
+}
+
+fn prepare_ping_probes(
+    ctx: &AppContext,
+    hosts: &[&SshHost],
+) -> std::result::Result<Vec<PingProbe>, i32> {
+    let mut probes = Vec::with_capacity(hosts.len());
+    for h in hosts {
+        let probe_cmd = match build_ping_argv(&ctx.config.ssh, h) {
+            Ok(a) => a,
+            Err(err) => {
+                return Err(block_ssh_op(
+                    ctx,
+                    "malo ssh ping BLOQUÉ",
+                    &h.alias,
+                    &safe_err(&err),
+                ));
+            }
+        };
+        probes.push(PingProbe {
+            alias: h.alias.clone(),
+            env: h.environment,
+            target: h.target.clone(),
+            probe_cmd,
+            password_secret: h.password_secret.clone(),
+        });
+    }
+    Ok(probes)
 }
 
 #[allow(
@@ -662,27 +704,23 @@ pub fn run_ping(ctx: &AppContext, args: &SshPingArgs) -> Result<i32> {
     let hosts = match select_ping_hosts(ctx, args) {
         Ok(v) => v,
         Err(err) => {
-            eprintln!("malo ssh ping BLOQUÉ : {}", safe_err(&err));
-            return Ok(EXIT_ALERT);
+            let sel = args
+                .host
+                .as_deref()
+                .or(args.tag.as_deref())
+                .unwrap_or("<alias>");
+            return Ok(block_ssh_op(
+                ctx,
+                "malo ssh ping BLOQUÉ",
+                sel,
+                &safe_err(&err),
+            ));
         }
     };
-    let mut probes = Vec::with_capacity(hosts.len());
-    for h in &hosts {
-        let probe_cmd = match build_ping_argv(&ctx.config.ssh, h) {
-            Ok(a) => a,
-            Err(err) => {
-                eprintln!("malo ssh ping BLOQUÉ : {}", safe_err(&err));
-                return Ok(EXIT_ALERT);
-            }
-        };
-        probes.push(PingProbe {
-            alias: h.alias.clone(),
-            env: h.environment,
-            target: h.target.clone(),
-            probe_cmd,
-            password_secret: h.password_secret.clone(),
-        });
-    }
+    let probes = match prepare_ping_probes(ctx, &hosts) {
+        Ok(p) => p,
+        Err(code) => return Ok(code),
+    };
     let summary_full: Vec<String> = probes
         .iter()
         .map(|p| {
@@ -752,7 +790,7 @@ pub fn run_ping(ctx: &AppContext, args: &SshPingArgs) -> Result<i32> {
         AuditRisk::Low,
         "ping SSH approuvé",
     )?;
-    run_ping_probes_parallel(ctx, probes)
+    Ok(run_ping_probes_parallel(ctx, probes))
 }
 
 struct PingProbe {
@@ -764,47 +802,77 @@ struct PingProbe {
 }
 
 #[allow(clippy::print_stdout, reason = "sortie CLI `malo ssh ping`")]
-fn run_ping_probes_parallel(ctx: &AppContext, probes: Vec<PingProbe>) -> Result<i32> {
+fn run_ping_probes_parallel(ctx: &AppContext, probes: Vec<PingProbe>) -> i32 {
     let bin = openssh_bin_path("/usr/bin/ssh", r"C:\Windows\System32\OpenSSH\ssh.exe");
-    let mut prepared = Vec::with_capacity(probes.len());
+    let mut handles = Vec::with_capacity(probes.len());
+    let mut pre_failed: Vec<(String, Environment, String, Option<String>)> = Vec::new();
     for p in probes {
         let secret = match p.password_secret.as_deref() {
-            Some(sec) => Some(crate::commands::vault::load_decrypted_secret(ctx, sec)?),
+            Some(sec) => match crate::commands::vault::load_decrypted_secret(ctx, sec) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    pre_failed.push((p.alias, p.env, p.target, Some(safe_err(&err))));
+                    continue;
+                }
+            },
             None => None,
         };
-        prepared.push((p.alias, p.env, p.target, p.probe_cmd, secret));
-    }
-    let handles: Vec<_> = prepared
-        .into_iter()
-        .map(|(alias, env, target, probe_cmd, secret)| {
-            let bin_c = bin.clone();
-            std::thread::spawn(move || {
-                let mut cmd = Command::new(&bin_c);
-                cmd.args(&probe_cmd)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                let _askpass = match secret {
-                    Some(s) => {
-                        let Ok(guard) =
-                            crate::commands::ssh_askpass::AskpassGuard::start_with_secret(s)
-                        else {
-                            return (alias, env, target, false);
-                        };
+        let bin_c = bin.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut cmd = Command::new(&bin_c);
+            cmd.args(&p.probe_cmd)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped());
+            let _askpass = match secret {
+                Some(s) => match crate::commands::ssh_askpass::AskpassGuard::start_with_secret(s) {
+                    Ok(guard) => {
                         guard.apply_to(&mut cmd);
                         Some(guard)
                     }
-                    None => None,
-                };
-                let ok = cmd.status().is_ok_and(|s| s.success());
-                (alias, env, target, ok)
-            })
-        })
-        .collect();
-    let mut all_ok = true;
+                    Err(err) => {
+                        return (p.alias, p.env, p.target, Some(safe_err(&err)));
+                    }
+                },
+                None => None,
+            };
+            match cmd.output() {
+                Ok(out) if out.status.success() => (p.alias, p.env, p.target, None),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let last = stderr
+                        .lines()
+                        .rev()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(strip_unsafe_display_chars)
+                        .filter(|l| !l.is_empty());
+                    (p.alias, p.env, p.target, last)
+                }
+                Err(err) => (
+                    p.alias,
+                    p.env,
+                    p.target,
+                    Some(strip_unsafe_display_chars(&err.to_string())),
+                ),
+            }
+        }));
+    }
+    let mut all_ok = pre_failed.is_empty();
+    for (alias, env, target, detail) in pre_failed {
+        let suffix = detail.map_or_else(String::new, |d| format!(" — {d}"));
+        println!(
+            "  [ÉCHEC] {} [{}] ({}){suffix}",
+            strip_unsafe_display_chars(&alias),
+            env.as_str(),
+            strip_unsafe_display_chars(&target)
+        );
+    }
     for h in handles {
-        if let Ok((alias, env, target, ok)) = h.join() {
+        if let Ok((alias, env, target, err_detail)) = h.join() {
+            let ok = err_detail.is_none();
+            let suffix = err_detail.map_or_else(String::new, |d| format!(" — {d}"));
             println!(
-                "  [{}] {} [{}] ({})",
+                "  [{}] {} [{}] ({}){suffix}",
                 if ok { "OK" } else { "ÉCHEC" },
                 strip_unsafe_display_chars(&alias),
                 env.as_str(),
@@ -814,10 +882,11 @@ fn run_ping_probes_parallel(ctx: &AppContext, probes: Vec<PingProbe>) -> Result<
                 all_ok = false;
             }
         } else {
+            println!("  [ÉCHEC] thread de sonde SSH interrompu");
             all_ok = false;
         }
     }
-    Ok(if all_ok { EXIT_OK } else { EXIT_ALERT })
+    if all_ok { EXIT_OK } else { EXIT_ALERT }
 }
 
 #[allow(
@@ -835,11 +904,16 @@ pub fn run_cp(ctx: &AppContext, args: &SshCpArgs) -> Result<i32> {
     let op = match build_scp_operation(&ctx.config.ssh, &args.src, &args.dst) {
         Ok(op) => op,
         Err(err) => {
+            let msg = safe_err(&err);
+            let extracted_alias = msg
+                .rsplit_once("hôte SSH inconnu : '")
+                .and_then(|(_, rest)| rest.split_once('\'').map(|(a, _)| a))
+                .unwrap_or("<alias>");
             return Ok(block_ssh_op(
                 ctx,
                 "malo ssh cp BLOQUÉ",
-                "<alias>",
-                &safe_err(&err),
+                extracted_alias,
+                &msg,
             ));
         }
     };
@@ -900,28 +974,38 @@ pub fn run_cp(ctx: &AppContext, args: &SshCpArgs) -> Result<i32> {
         AuditRisk::Medium,
         &op.summary,
     )?;
-    let bin = openssh_bin_path("/usr/bin/scp", r"C:\Windows\System32\OpenSSH\scp.exe");
-    let mut cmd = Command::new(&bin);
-    cmd.args(&op.argv);
-    let _askpass = match ctx
-        .config
-        .ssh
-        .hosts
-        .iter()
-        .find(|h| h.alias == op.host_alias)
-        .and_then(|h| h.password_secret.as_deref())
+    exec_openssh_with_host_secret(
+        ctx,
+        &op.host_alias,
+        "/usr/bin/scp",
+        r"C:\Windows\System32\OpenSSH\scp.exe",
+        &op.argv,
+        "lancement scp",
+    )
+}
+
+#[allow(clippy::print_stdout, reason = "sortie CLI dry-run tunnel SSH")]
+fn print_tunnel_dry_run(op: &malo_core::ssh_ops::TunnelOperation, preview: &str) -> i32 {
+    println!(
+        "Tunnel local loopback : {} -> {} [{}]",
+        op.forward_spec,
+        strip_unsafe_display_chars(&op.host_alias),
+        op.environment.as_str()
+    );
+    if let Some(lp) = op
+        .forward_spec
+        .strip_prefix("127.0.0.1:")
+        .and_then(|s| s.split(':').next())
+        .and_then(|p| p.parse::<u16>().ok())
+        && lp < 1024
     {
-        Some(sec) => {
-            let guard = crate::commands::ssh_askpass::AskpassGuard::start_for_secret(ctx, sec)?;
-            guard.apply_to(&mut cmd);
-            Some(guard)
-        }
-        None => None,
-    };
-    let status = cmd
-        .status()
-        .map_err(|err| MaloError::io("lancement scp", err))?;
-    Ok(status.code().unwrap_or(EXIT_ALERT))
+        println!(
+            "AVERTISSEMENT : port local privilégié ({lp} < 1024) — utilisez plutôt un port local >= 1024 (ex. 8{lp:03}:127.0.0.1:{lp})."
+        );
+    }
+    println!("Commande prévue : {preview}");
+    println!("Mode --dry-run : aucun pop-up ouvert, aucun tunnel ouvert.");
+    EXIT_OK
 }
 
 #[allow(
@@ -960,15 +1044,7 @@ pub fn run_tunnel(ctx: &AppContext, args: &SshTunnelArgs) -> Result<i32> {
     };
     let preview = format!("ssh {}", op.argv.join(" "));
     if args.dry_run {
-        println!(
-            "Tunnel local loopback : {} -> {} [{}]",
-            op.forward_spec,
-            strip_unsafe_display_chars(&op.host_alias),
-            op.environment.as_str()
-        );
-        println!("Commande prévue : {preview}");
-        println!("Mode --dry-run : aucun pop-up ouvert, aucun tunnel ouvert.");
-        return Ok(EXIT_OK);
+        return Ok(print_tunnel_dry_run(&op, &preview));
     }
     if let Some(mock) = args.mock_decision {
         return Ok(handle_simple_mock(
@@ -1126,17 +1202,43 @@ pub fn run_copy_id(ctx: &AppContext, args: &SshCopyIdArgs) -> Result<i32> {
     )
 }
 
-#[allow(clippy::print_stdout, reason = "sortie CLI `malo ssh log`")]
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI `malo ssh log`"
+)]
 pub fn run_ssh_log(ctx: &AppContext, lines: usize) -> i32 {
     if lines == 0 {
         println!("0 entrée demandée (-n 0).");
         return EXIT_OK;
     }
-    let raw = read_regular_bounded(
+    let raw = match read_regular_bounded(
         &ctx.paths.audit_file,
         malo_core::audit::MAX_AUDIT_FILE_BYTES.saturating_mul(2),
-    )
-    .unwrap_or_default();
+    ) {
+        Ok(content) => content,
+        Err(MaloError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            String::new()
+        }
+        Err(MaloError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::PermissionDenied
+                && ctx.config.security_level == malo_core::levels::SecurityLevel::SystemShield =>
+        {
+            eprintln!(
+                "malo ssh log : journal système ({}) réservé à root en Niveau 3.",
+                safe_disp(&ctx.paths.audit_file)
+            );
+            return EXIT_ALERT;
+        }
+        Err(err) => {
+            eprintln!(
+                "malo ssh log : impossible de lire {} : {}",
+                safe_disp(&ctx.paths.audit_file),
+                safe_err(&err)
+            );
+            return EXIT_ALERT;
+        }
+    };
     let mut ssh_entries: Vec<malo_core::audit::AuditEntry> = raw
         .lines()
         .filter_map(|l| malo_core::audit::deserialize_entry_jsonl(l.trim()).ok())
@@ -1192,7 +1294,7 @@ fn handle_simple_mock(
                 AuditRisk::Medium,
                 "refus simulé (--mock-decision deny)",
             );
-            eprintln!("Refus humain simulé (--mock-decision deny).");
+            print_human_denial_for_agent(action, target, "refus simulé (--mock-decision deny)");
             EXIT_HUMAN_DENIED
         }
         MockDecision::Allow => {

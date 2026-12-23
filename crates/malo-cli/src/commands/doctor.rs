@@ -12,7 +12,7 @@ pub fn run_doctor(ctx: &AppContext) -> i32 {
     let mut warnings = 0_usize;
     let platform = malo_os::current_platform_info();
     let fanotify = malo_os::probe_fanotify_support();
-    let daemon_up = malo_ipc::ping_daemon(&ctx.paths.socket_file);
+    let daemon_probe = malo_ipc::probe_daemon(&ctx.paths.socket_file);
 
     println!("malo doctor — diagnostic déterministe");
     println!(
@@ -79,15 +79,14 @@ pub fn run_doctor(ctx: &AppContext) -> i32 {
         if fanotify.supported { "oui" } else { "non" },
         strip_unsafe_display_chars(&fanotify.detail)
     );
-    println!(
-        "  [{}] Démon IPC local : {}",
-        if daemon_up { "OK" } else { "INFO" },
-        if daemon_up {
-            "actif (0 port TCP)"
-        } else {
-            "arrêté"
+    let (daemon_tag, daemon_txt) = match daemon_probe {
+        malo_ipc::DaemonProbe::Running => ("OK", "actif (0 port TCP)"),
+        malo_ipc::DaemonProbe::Inaccessible => {
+            ("INFO", "inaccessible (socket réservé à root en Niveau 3)")
         }
-    );
+        malo_ipc::DaemonProbe::Stopped => ("INFO", "arrêté"),
+    };
+    println!("  [{daemon_tag}] Démon IPC local : {daemon_txt}");
 
     warnings = warnings.saturating_add(check_killswitch_and_audit(ctx));
     warnings = warnings.saturating_add(check_config_and_cwd_permissions(ctx));
@@ -105,6 +104,11 @@ fn check_killswitch_and_audit(ctx: &AppContext) -> usize {
     let mut warnings = 0_usize;
     match malo_os::check_killswitch_level3() {
         KillswitchStatus::Inactive => println!("  [OK] Kill-switch Niveau 3 : inactif"),
+        KillswitchStatus::Restricted { path, reason } => println!(
+            "  [INFO] Kill-switch Niveau 3 ({}) : {}",
+            strip_unsafe_display_chars(&path),
+            strip_unsafe_display_chars(&reason)
+        ),
         KillswitchStatus::Active { path } => {
             warnings = warnings.saturating_add(1);
             println!(
@@ -157,6 +161,15 @@ fn check_killswitch_and_audit(ctx: &AppContext) -> usize {
                 line_suffix,
                 crate::context::safe_disp(&ctx.paths.audit_file),
                 strip_unsafe_display_chars(audit.reason.as_deref().unwrap_or("inconnue"))
+            );
+        }
+        Err(malo_core::error::MaloError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::PermissionDenied
+                && ctx.config.security_level == malo_core::levels::SecurityLevel::SystemShield =>
+        {
+            println!(
+                "  [INFO] Journal d'audit système ({}) : accès réservé à root (Niveau 3)",
+                crate::context::safe_disp(&ctx.paths.audit_file)
             );
         }
         Err(err) => {
@@ -316,8 +329,19 @@ fn check_config_and_cwd_permissions(ctx: &AppContext) -> usize {
 )]
 fn check_vault_health(ctx: &AppContext) -> usize {
     let mut warnings = 0_usize;
-    let key_exists = std::fs::symlink_metadata(&ctx.paths.vault_key_file).is_ok();
-    let vault_exists = std::fs::symlink_metadata(&ctx.paths.vault_file).is_ok();
+    let key_meta = std::fs::symlink_metadata(&ctx.paths.vault_key_file);
+    let vault_meta = std::fs::symlink_metadata(&ctx.paths.vault_file);
+    if matches!(&key_meta, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        || matches!(&vault_meta, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        println!(
+            "  [INFO] Coffre à secrets ({}) : accès réservé à root (Niveau 3 actif)",
+            crate::context::safe_disp(&ctx.paths.vault_file)
+        );
+        return 0;
+    }
+    let key_exists = key_meta.is_ok();
+    let vault_exists = vault_meta.is_ok();
     if !key_exists && !vault_exists {
         println!("  [INFO] Coffre à secrets : non initialisé (0 secret)");
         return 0;

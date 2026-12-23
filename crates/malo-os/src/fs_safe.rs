@@ -320,6 +320,12 @@ pub fn validate_unix_killswitch(path: &Path, expected_uid: u32) -> crate::Killsw
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return crate::KillswitchStatus::Inactive;
         }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return crate::KillswitchStatus::Restricted {
+                path: path_s,
+                reason: "accès réservé à root (Niveau 3 actif)".to_owned(),
+            };
+        }
         Err(err) => {
             return crate::KillswitchStatus::TamperedOrInvalid {
                 path: path_s,

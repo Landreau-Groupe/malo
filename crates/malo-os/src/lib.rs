@@ -55,6 +55,12 @@ pub enum KillswitchStatus {
     Active {
         path: String,
     },
+    /// Non-root caller lacks permission to inspect the root-owned kill-switch path (fail-closed,
+    /// distinct from tampering).
+    Restricted {
+        path: String,
+        reason: String,
+    },
     /// Suspicious ownership/permissions/symlink on kill-switch path: fail-closed, never disables guard!
     TamperedOrInvalid {
         path: String,
