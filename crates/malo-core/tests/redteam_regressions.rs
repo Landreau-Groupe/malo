@@ -181,7 +181,19 @@ fn redteam_sshm_scp_tunnel_copy_id_and_import_hardening() -> TestResult {
     // Remote-to-remote & shell metachar & bidi SCP bypasses (#7, #8)
     assert!(build_scp_operation(&cfg, "dev:/tmp/a", "prod.example.invalid:").is_err());
     assert!(build_scp_operation(&cfg, "dev:/tmp/a", "[::1]:/tmp/stolen").is_err());
+    assert!(build_scp_operation(&cfg, "dev:/tmp/a", "ab:/tmp/stolen").is_err());
+    #[cfg(not(windows))]
     assert!(build_scp_operation(&cfg, "dev:/tmp/a", "a:/tmp/stolen").is_err());
+    #[cfg(windows)]
+    {
+        let mut cfg_a = cfg.clone();
+        cfg_a.hosts.push(SshHost::simple(
+            "a".to_owned(),
+            Environment::Dev,
+            "dev@a.example.invalid".to_owned(),
+        ));
+        assert!(build_scp_operation(&cfg_a, "dev:/tmp/a", "a:/tmp/stolen").is_err());
+    }
     assert!(build_scp_operation(&cfg, "./ok.txt", "dev: -oProxyCommand=id").is_err());
     assert!(build_scp_operation(&cfg, "dev:/tmp/a;$(id)", "./out").is_err());
     assert!(build_scp_operation(&cfg, "dev:/tmp/ok\u{202E}gpj.sh", "./out").is_err());

@@ -421,7 +421,7 @@ fn validate_cp_remote_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_remote_spec(spec: &str) -> Option<(&str, &str)> {
+fn parse_remote_spec<'a>(config: &SshConfig, spec: &'a str) -> Option<(&'a str, &'a str)> {
     // Handle bracketed IPv6 remote targets `[ipv6]:path` (even with empty path so caller rejects it).
     if let Some(after_open) = spec.strip_prefix('[')
         && let Some((host, rhs)) = after_open.split_once("]:")
@@ -429,8 +429,11 @@ fn parse_remote_spec(spec: &str) -> Option<(&str, &str)> {
         return Some((host, rhs));
     }
     let (lhs, rhs) = spec.split_once(':')?;
-    // Avoid confusing Windows drive letters (`C:\...` or `C:/...` on Windows) with `alias:/path`.
-    let is_win_drive = lhs.len() == 1
+    // Avoid confusing Windows drive letters (`C:\...` or `C:/...` on Windows) with `alias:/path`,
+    // unless a single-letter SSH alias is explicitly declared in `config`.
+    let is_known_alias = config.hosts.iter().any(|h| h.alias == lhs);
+    let is_win_drive = !is_known_alias
+        && lhs.len() == 1
         && lhs.bytes().all(|b| b.is_ascii_alphabetic())
         && (rhs.starts_with('\\') || (cfg!(windows) && rhs.starts_with('/')));
     if is_win_drive || lhs.contains('/') {
@@ -444,7 +447,10 @@ fn parse_remote_spec(spec: &str) -> Option<(&str, &str)> {
 /// # Errors
 /// Returns an error if neither or both endpoints are remote, paths are unsafe, or target is `prod`.
 pub fn build_scp_operation(config: &SshConfig, src: &str, dst: &str) -> Result<ScpOperation> {
-    let (remote_src, remote_dst) = (parse_remote_spec(src), parse_remote_spec(dst));
+    let (remote_src, remote_dst) = (
+        parse_remote_spec(config, src),
+        parse_remote_spec(config, dst),
+    );
     let (host, direction, local_path, remote_path, is_upload) = match (remote_src, remote_dst) {
         (Some((alias, rpath)), None) => (
             resolve_host_exact_or_prefix(config, alias)?,
