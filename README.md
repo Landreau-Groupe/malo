@@ -21,9 +21,9 @@ L'interface native (`malo gui` et `malo popup`) repose sur un design system insp
 
 ![Coffre à secrets Malo en mode sombre](docs/media/malo-vault-dark.png)
 
-### Pop-ups d'approbation, saisie masquée et enregistrement d'hôte SSH
+### Pop-ups d'approbation, notification système native, saisie masquée et hôte SSH
 
-Le focus clavier est placé par défaut sur **Refuser** (ou directement dans le champ masqué pour la saisie de secret, avec `Échap` refusant instantanément), les boutons d'autorisation sont verrouillés pendant un délai anti-réflexe de `500 ms`, le compte à rebours refuse automatiquement à expiration, et le motif fourni par l'appelant est isolé dans un encart distinct (*« Déclaration de l'appelant — non vérifiée »*).
+Par défaut (`guard.notify_before_popup = true`, réglable dans *Paramètres*), toute demande d'un agent déclenche d'abord une **notification système native de l'OS** (Centre de notifications Windows 10/11 sous Windows et WSL2, D-Bus `org.freedesktop.Notifications` sous Linux bureau, Centre de notifications macOS) **sans aucun bouton interne et sans seconde fenêtre** ; un clic sur cette notification ouvre la fenêtre Malo complète. Le focus clavier y est placé par défaut sur **Refuser** (ou directement dans le champ masqué pour la saisie de secret, avec `Échap` refusant instantanément), les boutons d'autorisation sont verrouillés pendant un délai anti-réflexe de `500 ms`, les comptes à rebours étendus (`120 s` par défaut pour les approbations, `180 s` pour les saisies de secrets/hôtes, réglables jusqu'à `300 s`) refusent automatiquement à expiration en émettant `[DIRECTIVE AGENT IA]` sur `stderr`, et le motif fourni par l'appelant est mis en évidence dans un encart distinct (*« POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ) »*).
 
 ![Pop-ups Malo : approbation SSH, saisie masquée d'un secret et enregistrement d'un hôte SSH](docs/media/malo-popups.png)
 
@@ -63,12 +63,13 @@ sequenceDiagram
 - **Demande à la volée** : `malo vault request --name <nom>` (ou `malo vault exec` sur un secret absent) ouvre directement la fenêtre de saisie masquée.
 - **Nettoyage des sorties** : moteur en une passe non-chevauchante masquant le secret en clair, Base64 (standard/URL-safe), URL-encodé, JSON (`/` et `\/`), hexadécimal et inversé.
 
-### 2. Garde SSH anti-obfuscation et enregistrement à la demande (`malo ssh`)
+### 2. Gestionnaire & Garde SSH anti-obfuscation (`malo ssh`, remplacement complet de `sshm`)
 
-- Analyse lexicale POSIX fail-closed exécutée **avant** tout pop-up : bloque `base64`, `eval`, redirections, substitutions, pipelines vers interpréteurs, assignations `VAR=/path cmd`, builtins (`trap`, `export`, `enable`), transferts (`sftp`, `ftp`, `telnet`), montages conteneurs sensibles (`docker -v /etc`), et options d'exécution (`find -exec`, `sed -e`, `tar -I`, `rg --pre`, `git -c`/`git config`, `docker --entrypoint`, etc.).
+- **Couverture complète de gestionnaire SSH orienté agents IA** : inventaire d'hôtes enrichi (`tags`, `description`, rebond `ProxyJump` `-J` résolu récursivement avec détection de boucles, `IdentityFile` `-i`), gestion CRUD complète (`host add/list|ls/show/edit/remove|rm/import/export/request`), résolution par alias exact ou préfixe unique, exécution multi-hôtes par tags ou liste (`--host "#web,db-"`), session interactive (`connect`), ping parallèle (`ping`), transfert de fichiers (`cp` / `scp`), tunnel local loopback strict `127.0.0.1` (`tunnel`), installation de clé publique (`copy-id`) et consultation directe du journal SSH (`ssh log`).
+- **Motif obligatoire pour les agents IA** : en exécution non interactive (sans TTY, hors `--dry-run` / `--mock-decision`), `--reason` / `-m "<pourquoi>"` est exigé avant tout pop-up.
+- **Analyse lexicale POSIX fail-closed exécutée avant tout pop-up** : bloque `base64`, `eval`, redirections, substitutions, pipelines vers interpréteurs, assignations `VAR=/path cmd`, builtins (`trap`, `export`, `enable`), transferts non encadrés (`sftp`, `ftp`, `telnet`), montages conteneurs sensibles (`docker -v /etc`), et options d'exécution (`find -exec`, `sed -e`, `tar -I`, `rg --pre`, `git -c`/`git config`, `docker --entrypoint`, etc.).
 - **Enregistrement interactif d'un hôte manquant** : si un alias SSH n'existe pas encore dans `malo.toml`, `malo ssh host request --alias <nom>` (ou automatiquement `malo ssh exec` sans `--no-prompt`, **après** validation des commandes) ouvre la fenêtre native `SshHostPromptWindow` permettant à l'opérateur de choisir l'environnement (`dev`/`staging`/`prod`) et de saisir/vérifier la cible avant enregistrement.
-- Plafond dur : 5 commandes atomiques, 1 000 caractères au total.
-- Profil `prod` bloqué par défaut (liste blanche lecture seule explicite et optionnelle).
+- Plafond dur : 5 commandes atomiques, 1 000 caractères au total ; profil `prod` bloqué par défaut (liste blanche lecture seule explicite et optionnelle).
 
 ### 3. Protection fichiers et dossiers (`malo guard`)
 
@@ -169,8 +170,8 @@ Options globales : `--portable`, `--config <FICHIER>` *(interdit au Niveau 3)*, 
 |---|---|---|
 | `malo init [dossier]` | Génère `.malo/rules.md`, les adaptateurs IA et `.malo/manifest.sha256` | `--targets`, `--install-hook`, `--dry-run`, `--profile standard\|strict` |
 | `malo check [dossier]` | Vérifie manifeste, secrets, obfuscation et symlinks | `--staged`, `--format text\|json\|sarif` |
-| `malo ssh host <add\|list\|remove\|request>` | Gère les hôtes SSH (`dev`, `staging`, `prod`) ou demande l'ajout via fenêtre native | `--alias`, `--env`, `--target`, `--reason`, `--mock-decision` |
-| `malo ssh exec` | Filtre puis soumet un lot de commandes SSH à approbation (ouvre l'invite hôte si absent) | `--host`, `--reason`, `--no-prompt`, `--dry-run`, `--mock-decision allow\|deny`, `-- <cmd>...` |
+| `malo ssh host <add\|list\|show\|edit\|remove\|request\|import\|export>` | Inventaire complet d'hôtes SSH (tags, `-J`, `-i`, import/export `~/.ssh/config`) et enregistrement à la demande | `--alias`, `--env`, `--target`, `-t`, `-d`, `-J`, `-i`, `--rename`, `--file`, `--reason` |
+| `malo ssh <exec\|connect\|ping\|cp\|tunnel\|copy-id\|log>` | Exécution multi-hôtes filtrée (`#tag,alias`), session, ping parallèle, `scp`, tunnel `127.0.0.1`, `ssh-copy-id` et journal SSH | `--host`, `-m`/`--reason`, `-t`, `--no-prompt`, `--dry-run`, `--mock-decision allow\|deny` |
 | `malo vault <set\|list\|remove\|request\|exec>` | Coffre chiffré, saisie à la demande et injection aveugle | `--kind`, `--env-var`, `--from-stdin`, `--secret <nom[=VAR]>`, `--no-prompt`, `--dry-run`, `--mock-decision` |
 | `malo guard <status\|list\|check-config\|test-rule\|add-dir\|remove-dir\|add-file\|remove-file\|dry-run\|daemon>` | Règles fichiers/dossiers et démon IPC / `fanotify` | `--label`, `--allow-ttl`, `--max-requests` |
 | `malo audit <tail\|verify\|export>` | Consultation, vérification SHA-256 et export JSON/CSV | `-n`, `--format json\|csv`, `--output` |

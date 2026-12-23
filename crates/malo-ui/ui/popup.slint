@@ -191,8 +191,8 @@ export component ApprovalPopupWindow inherits Window {
                 }
             }
 
-            // Unverified caller declaration (visually separated)
-            if root.reason-unverified != "": Rectangle {
+            // Unverified caller declaration (always visible so the "Pourquoi" is immediately obvious)
+            Rectangle {
                 border-radius: Theme.radius-md;
                 background: Theme.warning-bg;
                 border-width: 1px;
@@ -201,14 +201,16 @@ export component ApprovalPopupWindow inherits Window {
                     padding: 12px;
                     spacing: 4px;
                     Text {
-                        text: "DÉCLARATION DE L'APPELANT — NON VÉRIFIÉE";
+                        text: "POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ)";
                         color: Theme.warning-fg;
                         font-size: 10.5px;
                         font-weight: 700;
                     }
                     Text {
-                        text: root.reason-unverified;
-                        color: Theme.text;
+                        text: root.reason-unverified != ""
+                            ? root.reason-unverified
+                            : "Aucun motif fourni par l'appelant — vérifiez attentivement la cible et la commande avant d'autoriser.";
+                        color: root.reason-unverified != "" ? Theme.text : Theme.text-muted;
                         font-size: 12.5px;
                         wrap: word-wrap;
                     }
@@ -456,8 +458,8 @@ export component SecretPromptWindow inherits Window {
                 }
             }
 
-            // Unverified caller declaration
-            if root.reason-unverified != "": Rectangle {
+            // Unverified caller declaration (always visible so the "Pourquoi" is immediately obvious)
+            Rectangle {
                 border-radius: Theme.radius-md;
                 background: Theme.warning-bg;
                 border-width: 1px;
@@ -466,14 +468,16 @@ export component SecretPromptWindow inherits Window {
                     padding: 12px;
                     spacing: 4px;
                     Text {
-                        text: "DÉCLARATION DE L'APPELANT — NON VÉRIFIÉE";
+                        text: "POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ)";
                         color: Theme.warning-fg;
                         font-size: 10.5px;
                         font-weight: 700;
                     }
                     Text {
-                        text: root.reason-unverified;
-                        color: Theme.text;
+                        text: root.reason-unverified != ""
+                            ? root.reason-unverified
+                            : "Aucun motif fourni par l'appelant — vérifiez l'identifiant demandé avant de saisir.";
+                        color: root.reason-unverified != "" ? Theme.text : Theme.text-muted;
                         font-size: 12.5px;
                         wrap: word-wrap;
                     }
@@ -756,8 +760,8 @@ export component SshHostPromptWindow inherits Window {
                 }
             }
 
-            // Unverified caller declaration
-            if root.reason-unverified != "": Rectangle {
+            // Unverified caller declaration (always visible so the "Pourquoi" is immediately obvious)
+            Rectangle {
                 border-radius: Theme.radius-md;
                 background: Theme.warning-bg;
                 border-width: 1px;
@@ -766,14 +770,16 @@ export component SshHostPromptWindow inherits Window {
                     padding: 12px;
                     spacing: 4px;
                     Text {
-                        text: "DÉCLARATION DE L'APPELANT — NON VÉRIFIÉE";
+                        text: "POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ)";
                         color: Theme.warning-fg;
                         font-size: 10.5px;
                         font-weight: 700;
                     }
                     Text {
-                        text: root.reason-unverified;
-                        color: Theme.text;
+                        text: root.reason-unverified != ""
+                            ? root.reason-unverified
+                            : "Aucun motif fourni par l'appelant — vérifiez l'identifiant demandé avant de saisir.";
+                        color: root.reason-unverified != "" ? Theme.text : Theme.text-muted;
                         font-size: 12.5px;
                         wrap: word-wrap;
                     }

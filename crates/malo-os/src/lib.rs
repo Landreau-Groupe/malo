@@ -3,6 +3,7 @@
 
 pub mod fs_safe;
 pub mod level3;
+pub mod notify;
 pub mod vault_fs;
 
 #[cfg(target_os = "linux")]

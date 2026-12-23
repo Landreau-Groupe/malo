@@ -507,7 +507,7 @@ pub fn demo_secret_prompt_request() -> Result<SecretPromptRequest> {
         reason_unverified:
             "L'agent a besoin de `stripe-api-key` pour vérifier le solde API (simulation)."
                 .to_owned(),
-        timeout_seconds: 60,
+        timeout_seconds: 180,
     })
 }
 

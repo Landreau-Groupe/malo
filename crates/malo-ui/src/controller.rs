@@ -348,11 +348,22 @@ impl UiState {
             .hosts
             .iter()
             .enumerate()
-            .map(|(idx, h)| HostRow {
-                index: i32::try_from(idx).unwrap_or(0),
-                alias: strip_unsafe_display_chars(&h.alias).into(),
-                environment: h.environment.as_str().into(),
-                target: strip_unsafe_display_chars(&h.target).into(),
+            .map(|(idx, h)| {
+                let mut target_display = strip_unsafe_display_chars(&h.target);
+                if let Some(ref jump) = h.jump_host {
+                    target_display.push_str(" · via -J ");
+                    target_display.push_str(&strip_unsafe_display_chars(jump));
+                }
+                if !h.tags.is_empty() {
+                    target_display.push_str(" · #");
+                    target_display.push_str(&h.tags.join(" #"));
+                }
+                HostRow {
+                    index: i32::try_from(idx).unwrap_or(0),
+                    alias: strip_unsafe_display_chars(&h.alias).into(),
+                    environment: h.environment.as_str().into(),
+                    target: target_display.into(),
+                }
             })
             .collect();
 
@@ -390,6 +401,7 @@ impl UiState {
             level_label: level.label_fr(),
             portable: self.paths.portable,
             timeout_str: self.config.guard.timeout_seconds.to_string(),
+            notify_before_popup: self.config.guard.notify_before_popup,
             rules_count: i32::try_from(rules_count).unwrap_or(0),
             vault_count,
             rule_rows,
@@ -413,6 +425,7 @@ struct ViewSnapshot {
     level_label: &'static str,
     portable: bool,
     timeout_str: String,
+    notify_before_popup: bool,
     rules_count: i32,
     vault_count: i32,
     rule_rows: Vec<RuleRow>,
@@ -437,6 +450,7 @@ fn apply_snapshot(ui: &MaloMainWindow, snap: ViewSnapshot) {
         .into(),
     );
     ui.set_timeout_input(snap.timeout_str.into());
+    ui.set_notify_before_popup(snap.notify_before_popup);
     ui.set_rules_count(snap.rules_count);
     ui.set_vault_count(snap.vault_count);
     ui.set_guard_rules(ModelRc::new(VecModel::from(snap.rule_rows)));
@@ -988,11 +1002,11 @@ fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
         let (msg, clear_inputs, snap) = {
             let mut s = st.borrow_mut();
             let detail = format!("ajout hôte SSH '{}' ({})", alias.trim(), env.as_str());
-            s.config.ssh.hosts.push(SshHost {
-                alias: alias.trim().to_owned(),
-                environment: env,
-                target: target.trim().to_owned(),
-            });
+            s.config.ssh.hosts.push(SshHost::simple(
+                alias.trim().to_owned(),
+                env,
+                target.trim().to_owned(),
+            ));
             let prev_level = s.config.security_level;
             let (msg, ok) =
                 match s.save_config(AuditCategory::Ssh, "ssh_host_add", &detail, prev_level) {
@@ -1392,6 +1406,7 @@ fn wire_audit_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
 fn wire_settings_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
     wire_settings_level_callbacks(ui, state);
     wire_settings_timeout_callback(ui, state);
+    wire_settings_notify_callback(ui, state);
     wire_settings_popup_callback(ui, state);
 }
 
@@ -1492,6 +1507,46 @@ fn wire_settings_timeout_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiStat
                 Ok(Some(warn)) => format!("Timeout mis à jour ({val} s) — ALERTE {warn}"),
                 Err(err) => {
                     s.config.guard.timeout_seconds = prev;
+                    format!("Refus : {}", safe_err(&err))
+                }
+            };
+            (msg, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(msg.into());
+            apply_snapshot(&w, snap);
+        }
+    });
+}
+
+fn wire_settings_notify_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_toggle_notify_before_popup(move |enabled| {
+        let (msg, snap) = {
+            let mut s = st.borrow_mut();
+            let prev = s.config.guard.notify_before_popup;
+            let prev_level = s.config.security_level;
+            s.config.guard.notify_before_popup = enabled;
+            let detail = format!("notify_before_popup {prev} -> {enabled}");
+            let msg = match s.save_config(
+                AuditCategory::Guard,
+                "notify_mode_change",
+                &detail,
+                prev_level,
+            ) {
+                Ok(None) => {
+                    if enabled {
+                        "Mode notification activé : une notification compacte précédera chaque fenêtre."
+                            .to_owned()
+                    } else {
+                        "Mode fenêtre directe activé : les demandes s'ouvriront immédiatement."
+                            .to_owned()
+                    }
+                }
+                Ok(Some(warn)) => format!("Mode mis à jour — ALERTE {warn}"),
+                Err(err) => {
+                    s.config.guard.notify_before_popup = prev;
                     format!("Refus : {}", safe_err(&err))
                 }
             };

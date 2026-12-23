@@ -1172,8 +1172,10 @@ where
         })
     });
 
+    // Allow full toast phase + full popup phase (`2 * timeout + 15 s`) so clicking a notification
+    // never suffers premature parent timeout while the user reviews the full approval window.
     let Some(deadline) = std::time::Instant::now().checked_add(std::time::Duration::from_secs(
-        timeout_secs.saturating_add(5),
+        timeout_secs.saturating_mul(2).saturating_add(15),
     )) else {
         kill_child_process_group(&mut child);
         on_pid_change(child_pid, false);

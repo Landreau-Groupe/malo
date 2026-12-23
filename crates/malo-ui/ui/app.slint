@@ -130,6 +130,7 @@ export component MaloMainWindow inherits Window {
     in property <int> selected-preview-level: 1;
     in property <string> level-preview-text: "";
     in-out property <string> timeout-input: "30";
+    in-out property <bool> notify-before-popup: true;
 
     // Callbacks wired to Rust controller
     callback add-guard-rule(string, string, bool, bool);
@@ -151,6 +152,7 @@ export component MaloMainWindow inherits Window {
     callback preview-level(int);
     callback apply-level(int);
     callback save-timeout(string);
+    callback toggle-notify-before-popup(bool);
     callback trigger-popup-demo();
 
     title: "Malo — Suite SI de Sécurité Déterministe";
@@ -1514,10 +1516,21 @@ export component MaloMainWindow inherits Window {
                 TwCard {
                     VerticalLayout {
                         padding: 14px;
-                        spacing: 8px;
+                        spacing: 10px;
                         HorizontalLayout {
                             spacing: 10px;
-                            Text { text: "Timeout pop-up (5–120 s, refus auto)"; color: Theme.text; font-size: 13px; vertical-alignment: center; }
+                            TwSwitch {
+                                label: "Notification système avant fenêtre (cliquer pour ouvrir)";
+                                checked <=> root.notify-before-popup;
+                                toggled(val) => { root.toggle-notify-before-popup(val); }
+                            }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            SecondaryButton { text: "Tester pop-up"; compact: true; clicked => { root.trigger-popup-demo(); } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: "Timeout pop-up (5–300 s, refus auto)"; color: Theme.text; font-size: 13px; vertical-alignment: center; }
                             TwInput {
                                 text <=> root.timeout-input;
                                 input-type: InputType.number;
@@ -1526,7 +1539,6 @@ export component MaloMainWindow inherits Window {
                             }
                             PrimaryButton { text: "Enregistrer"; compact: true; clicked => { root.save-timeout(root.timeout-input); } }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
-                            SecondaryButton { text: "Tester pop-up"; compact: true; clicked => { root.trigger-popup-demo(); } }
                         }
                     }
                 }

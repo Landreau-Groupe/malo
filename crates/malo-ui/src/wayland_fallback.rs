@@ -271,9 +271,10 @@ impl WindowAdapter for ManagedWindow {
         self.visible.set(visible);
         if visible {
             self.request_winit_redraw();
-        } else {
-            self.close_native();
         }
+        // Never drop `WinitWindow` synchronously inside `set_visible(false)` (which is typically
+        // called from inside `WinitWindowEvent::MouseInput`/`KeyboardInput`); `WaylandApp::sync_windows`
+        // closes hidden native windows safely in `about_to_wait` after event dispatch completes.
         Ok(())
     }
 
@@ -295,12 +296,12 @@ impl WindowAdapter for ManagedWindow {
         let constraints = properties.layout_constraints();
         let pref_w = f32_to_u32_clamped(constraints.preferred.width, 560);
         let pref_h = f32_to_u32_clamped(constraints.preferred.height, 480);
-        if pref_w >= 200 && pref_h >= 150 {
+        if pref_w >= 200 && pref_h >= 80 {
             self.preferred_size.set((pref_w, pref_h));
         }
         if let Some(min_sz) = constraints.min {
             let mw = f32_to_u32_clamped(min_sz.width, 320);
-            let mh = f32_to_u32_clamped(min_sz.height, 240);
+            let mh = f32_to_u32_clamped(min_sz.height, 80);
             self.min_size.set(Some((mw, mh)));
             if let Some(ref w) = *self.winit_win.borrow() {
                 w.set_min_inner_size(Some(WinitLogicalSize::new(f64::from(mw), f64::from(mh))));

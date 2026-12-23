@@ -241,7 +241,7 @@ pub fn evaluate_ssh_for_host(
     reason: &str,
     commands: &[String],
 ) -> SshFilterOutcome {
-    let ssh_argv = match build_ssh_argv(&host.target) {
+    let ssh_argv = match crate::ssh_ops::build_host_ssh_argv(config, host, false) {
         Ok(argv) => argv,
         Err(err) => {
             return SshFilterOutcome::Blocked {
@@ -1092,16 +1092,16 @@ mod tests {
 
     fn dev_cfg() -> SshConfig {
         let mut cfg = SshConfig::default();
-        cfg.hosts.push(SshHost {
-            alias: "dev".to_owned(),
-            environment: Environment::Dev,
-            target: "dev.example.invalid".to_owned(),
-        });
-        cfg.hosts.push(SshHost {
-            alias: "prod".to_owned(),
-            environment: Environment::Prod,
-            target: "prod.example.invalid".to_owned(),
-        });
+        cfg.hosts.push(SshHost::simple(
+            "dev".to_owned(),
+            Environment::Dev,
+            "dev.example.invalid".to_owned(),
+        ));
+        cfg.hosts.push(SshHost::simple(
+            "prod".to_owned(),
+            Environment::Prod,
+            "prod.example.invalid".to_owned(),
+        ));
         cfg
     }
 

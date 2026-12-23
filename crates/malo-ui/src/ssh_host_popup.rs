@@ -476,7 +476,7 @@ pub fn demo_ssh_host_prompt_request() -> Result<SshHostPromptRequest> {
         reason_unverified:
             "L'agent souhaite enregistrer l'hôte `dev-backend` pour vérifier son état (simulation)."
                 .to_owned(),
-        timeout_seconds: 60,
+        timeout_seconds: 180,
     })
 }
 

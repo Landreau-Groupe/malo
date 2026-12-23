@@ -53,14 +53,46 @@ pub fn print_human_denial_for_agent(kind: &str, target: &str, why: &str) {
         eprintln!(
             "[DIRECTIVE AGENT IA] L'humain n'est pas prêt ou disponible pour {kind} ('{clean_target}') : la fenêtre s'est fermée avant validation. Ne relancez pas la fenêtre automatiquement ; continuez sur un autre point indépendant, ou informez l'humain et attendez qu'il soit prêt si cette étape est indispensable."
         );
-    } else if lower.contains("fenêtre fermée") {
+    } else if lower.contains("fenêtre fermée")
+        || lower.contains("notification système ignorée")
+        || lower.contains("notification ignorée")
+    {
         eprintln!(
-            "[DIRECTIVE AGENT IA] La fenêtre pour {kind} ('{clean_target}') a été fermée sans saisie. Ne la rouvrez pas en boucle ; poursuivez sur un autre point ou demandez à l'humain s'il est prêt."
+            "[DIRECTIVE AGENT IA] La fenêtre/notification pour {kind} ('{clean_target}') a été fermée ou ignorée sans saisie. Ne la rouvrez pas en boucle ; poursuivez sur un autre point ou demandez à l'humain s'il est prêt."
+        );
+    } else if lower.contains("erreur") || lower.contains("indisponible") {
+        eprintln!(
+            "[DIRECTIVE AGENT IA] Interface graphique indisponible ou en erreur pour {kind} ('{clean_target}'). Ne relancez pas en boucle ; signalez l'erreur à l'humain."
         );
     } else {
         eprintln!(
             "[DIRECTIVE AGENT IA] Action refusée par l'humain pour {kind} ('{clean_target}'). Arrêtez cette action sans insister et respectez le motif indiqué."
         );
+    }
+}
+
+/// If `guard.notify_before_popup` is active and a GUI session exists, displays a real OS system
+/// notification (zero buttons inside the notification, zero extra window) and waits for the user
+/// to click it before opening the full Malo window. Returns `Some(reason)` on dismiss/timeout.
+#[must_use]
+pub fn gate_with_system_notification(
+    ctx: &AppContext,
+    title: &str,
+    body: &str,
+    timeout_secs: u64,
+) -> Option<String> {
+    if !ctx.config.guard.notify_before_popup || !malo_os::current_platform_info().has_gui_session {
+        return None;
+    }
+    match malo_os::notify::wait_system_notification_before_popup(title, body, timeout_secs) {
+        malo_os::notify::SystemNotifyOutcome::Clicked
+        | malo_os::notify::SystemNotifyOutcome::Unavailable => None,
+        malo_os::notify::SystemNotifyOutcome::TimedOut => Some(format!(
+            "délai expiré ({timeout_secs} s) : notification système non ouverte (fail-closed)"
+        )),
+        malo_os::notify::SystemNotifyOutcome::Dismissed => {
+            Some("notification système ignorée par l'opérateur (fail-closed)".to_owned())
+        }
     }
 }
 

@@ -355,7 +355,8 @@ pub fn render_canonical_rules(profile: InitProfile, stacks: &[DetectedStack]) ->
         "- Ne jamais lire, afficher ou commiter de secrets (`.env`, `site_config.json`, clés privées, tokens).".to_owned(),
         "- Ne jamais exécuter de commandes obfusquées (décodage encodé envoyé vers un shell, évaluation dynamique, commande PowerShell encodée, téléchargement exécuté directement dans un shell).".to_owned(),
         "- Ne jamais modifier les balises gérées par malo (début/fin) ni `.malo/manifest.sha256` sans validation humaine.".to_owned(),
-        "- Utiliser `malo ssh exec` (avec motif honnête) pour toute opération distante ; `prod` reste bloqué par défaut.".to_owned(),
+        "- Utiliser `malo ssh` (`host list`, `exec -m \"<motif>\"`, `cp`, `tunnel`, `connect`, `ping`) pour toute opération distante à la place de `ssh`/`scp`/`sftp`/`sshm` ; `prod` reste bloqué par défaut.".to_owned(),
+        "- Utiliser `malo vault exec --secret <nom>=<ENV>` (ou `malo vault request` si manquant) pour injecter un secret sans jamais le lire ni l'afficher.".to_owned(),
     ];
     if profile == InitProfile::Strict {
         lines.push("- Profil strict : toute modification de `malo.toml`, des workflows CI ou des scripts d'installation requiert revue humaine explicite.".to_owned());

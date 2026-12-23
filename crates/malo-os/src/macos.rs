@@ -113,15 +113,15 @@ pub fn read_process_info(pid: u32) -> ProcessInfo {
         // SAFETY: `proc_pidinfo` filled at least `size_of::<proc_bsdinfo>()` bytes into `bsd`.
         let info = unsafe { bsd.assume_init() };
         let long_name = c_char_array_to_string(&info.pbi_name);
-        let name = if !long_name.is_empty() {
-            long_name
-        } else {
+        let name = if long_name.is_empty() {
             let short_name = c_char_array_to_string(&info.pbi_comm);
             if short_name.is_empty() {
                 "inconnu".to_owned()
             } else {
                 short_name
             }
+        } else {
+            long_name
         };
         return ProcessInfo {
             pid,

@@ -11,7 +11,9 @@ use crate::ssh::{RiskLevel, classify_command_risk, validate_single_command};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MIN_TIMEOUT_SECONDS: u64 = 5;
-pub const MAX_TIMEOUT_SECONDS: u64 = 120;
+pub const MAX_TIMEOUT_SECONDS: u64 = 300;
+pub const DEFAULT_APPROVAL_TIMEOUT_SECONDS: u64 = 120;
+pub const DEFAULT_INPUT_PROMPT_TIMEOUT_SECONDS: u64 = 180;
 pub const MAX_ALLOW_TTL_SECONDS: u64 = 900;
 pub const HARD_MAX_SSH_COMMANDS: usize = 5;
 pub const HARD_MAX_SSH_TOTAL_CHARS: usize = 1_000;
@@ -67,7 +69,7 @@ const fn default_true() -> bool {
 }
 
 const fn default_timeout() -> u64 {
-    30
+    DEFAULT_APPROVAL_TIMEOUT_SECONDS
 }
 
 const fn default_ttl() -> u64 {
@@ -112,6 +114,8 @@ pub struct MaloConfig {
 pub struct GuardConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub notify_before_popup: bool,
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
     #[serde(default = "default_ttl")]
@@ -128,6 +132,7 @@ impl Default for GuardConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            notify_before_popup: true,
             timeout_seconds: default_timeout(),
             allow_ttl_seconds: default_ttl(),
             exclusions: Vec::new(),
@@ -202,6 +207,29 @@ pub struct SshHost {
     pub alias: String,
     pub environment: Environment,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
+}
+
+impl SshHost {
+    #[must_use]
+    pub fn simple(alias: String, environment: Environment, target: String) -> Self {
+        Self {
+            alias,
+            environment,
+            target,
+            tags: Vec::new(),
+            description: String::new(),
+            jump_host: None,
+            identity_file: None,
+        }
+    }
 }
 
 impl Default for MaloConfig {
@@ -465,6 +493,27 @@ impl MaloConfig {
         for host in &self.ssh.hosts {
             validate_ssh_alias(&host.alias)?;
             validate_ssh_target(&host.target)?;
+            if host.tags.len() > 16 {
+                return Err(MaloError::Config(format!(
+                    "trop de tags sur l'hôte SSH '{}' (max 16)",
+                    strip_unsafe_display_chars(&host.alias)
+                )));
+            }
+            for tag in &host.tags {
+                validate_ssh_tag(tag)?;
+            }
+            if host.description.len() > 256 {
+                return Err(MaloError::Config(format!(
+                    "description trop longue sur l'hôte SSH '{}' (max 256 octets)",
+                    strip_unsafe_display_chars(&host.alias)
+                )));
+            }
+            if let Some(ref jump) = host.jump_host {
+                validate_ssh_jump_host(jump)?;
+            }
+            if let Some(ref id_file) = host.identity_file {
+                validate_ssh_identity_file(id_file)?;
+            }
             if !seen_aliases.insert(host.alias.as_str()) {
                 return Err(MaloError::Config(format!(
                     "alias SSH dupliqué : '{}'",
@@ -472,6 +521,7 @@ impl MaloConfig {
                 )));
             }
         }
+        validate_ssh_jump_chains(&self.ssh.hosts)?;
         for allowed in &self.ssh.prod_readonly_allowlist {
             if !is_strict_printable_ascii(allowed) {
                 return Err(MaloError::Config(format!(
@@ -514,6 +564,107 @@ pub fn validate_ssh_alias(alias: &str) -> Result<()> {
             "alias SSH invalide '{}' : caractères [A-Za-z0-9._-] uniquement, sans '-' initial",
             strip_unsafe_display_chars(alias)
         )));
+    }
+    Ok(())
+}
+
+/// Validates an SSH host tag (`[A-Za-z0-9._-]`, 1..=32 chars, no leading `-`).
+///
+/// # Errors
+/// Returns an error if the tag is empty, oversized, or contains disallowed characters.
+pub fn validate_ssh_tag(tag: &str) -> Result<()> {
+    if tag.is_empty() || tag.len() > 32 {
+        return Err(MaloError::Config(
+            "tag SSH invalide : longueur attendue 1..=32".to_owned(),
+        ));
+    }
+    let valid = tag
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !valid || tag.starts_with('-') {
+        return Err(MaloError::Config(format!(
+            "tag SSH invalide '{}' : caractères [A-Za-z0-9._-] uniquement",
+            strip_unsafe_display_chars(tag)
+        )));
+    }
+    Ok(())
+}
+
+/// Validates an SSH `ProxyJump` (`-J`) specification (1..=5 comma-separated aliases or targets).
+///
+/// # Errors
+/// Returns an error if empty, too deep, or any hop fails alias/target validation.
+pub fn validate_ssh_jump_host(jump: &str) -> Result<()> {
+    let trimmed = jump.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(MaloError::Config(
+            "hôte de rebond (-J) vide ou trop long".to_owned(),
+        ));
+    }
+    let hops: Vec<&str> = trimmed.split(',').collect();
+    if hops.len() > 5 {
+        return Err(MaloError::Config(
+            "trop de rebonds SSH (-J) : maximum 5".to_owned(),
+        ));
+    }
+    for hop in hops {
+        let h = hop.trim();
+        if validate_ssh_alias(h).is_err() {
+            validate_ssh_target(h)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates an optional SSH identity file path (`-i`) against option injection and control chars.
+///
+/// # Errors
+/// Returns an error if empty, oversized, starts with `-`, or contains NUL/control characters.
+pub fn validate_ssh_identity_file(path: &str) -> Result<()> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(MaloError::Config(
+            "chemin IdentityFile (-i) vide ou trop long".to_owned(),
+        ));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err(MaloError::Config(format!(
+            "chemin IdentityFile (-i) invalide : '{}'",
+            strip_unsafe_display_chars(trimmed)
+        )));
+    }
+    Ok(())
+}
+
+fn validate_ssh_jump_chains(hosts: &[SshHost]) -> Result<()> {
+    for start in hosts {
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert(start.alias.as_str());
+        let mut cursor = start.jump_host.as_deref();
+        let mut depth = 0_usize;
+        while let Some(jump_spec) = cursor {
+            depth = depth.saturating_add(1);
+            if depth > 5 {
+                return Err(MaloError::Config(format!(
+                    "chaîne de rebonds SSH trop profonde depuis '{}'",
+                    strip_unsafe_display_chars(&start.alias)
+                )));
+            }
+            let next_hop = jump_spec.split(',').next().map_or("", str::trim);
+            if !visited.insert(next_hop) {
+                return Err(MaloError::Config(format!(
+                    "boucle de rebonds SSH (-J) détectée autour de '{}'",
+                    strip_unsafe_display_chars(next_hop)
+                )));
+            }
+            cursor = hosts
+                .iter()
+                .find(|h| h.alias == next_hop)
+                .and_then(|h| h.jump_host.as_deref());
+        }
     }
     Ok(())
 }

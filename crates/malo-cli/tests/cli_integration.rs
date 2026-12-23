@@ -923,11 +923,11 @@ fn vault_mock_allow_never_executes_child_and_popup_secret_stdio_fails_closed() -
 fn adversarial_regressions_from_38_agent_audit() -> TestResult {
     // 1. P0 SSH bypasses: env assignment with '/', shell builtins (`trap`, `export`), `rg --pre`
     let mut ssh_cfg = malo_core::config::SshConfig::default();
-    ssh_cfg.hosts.push(malo_core::config::SshHost {
-        alias: "dev".to_owned(),
-        environment: malo_core::config::Environment::Dev,
-        target: "dev.example.invalid".to_owned(),
-    });
+    ssh_cfg.hosts.push(malo_core::config::SshHost::simple(
+        "dev".to_owned(),
+        malo_core::config::Environment::Dev,
+        "dev.example.invalid".to_owned(),
+    ));
     for blocked_cmd in [
         "PATH=/tmp sh",
         "LD_PRELOAD=/tmp/x.so ls",
@@ -1391,5 +1391,229 @@ fn hostile_audit_ssh_and_staged_blob_regressions() -> TestResult {
         "{}",
         stderr_str(&no_gui_req)
     );
+    Ok(())
+}
+
+fn seed_sshm_parity_hosts(cfg: &Path) -> TestResult {
+    for add_args in [
+        &[
+            "ssh",
+            "host",
+            "add",
+            "--alias",
+            "bastion",
+            "--env",
+            "dev",
+            "--target",
+            "ops@bastion.example.invalid:2222",
+            "-t",
+            "infra",
+            "-d",
+            "Bastion dev",
+            "-i",
+            "~/.ssh/id_dev",
+        ][..],
+        &[
+            "ssh",
+            "host",
+            "add",
+            "--alias",
+            "db-dev",
+            "--env",
+            "dev",
+            "--target",
+            "postgres@10.0.0.9",
+            "-t",
+            "db,web",
+            "-J",
+            "bastion",
+            "-d",
+            "Base dev",
+        ][..],
+        &[
+            "ssh",
+            "host",
+            "add",
+            "--alias",
+            "prod-web",
+            "--env",
+            "prod",
+            "--target",
+            "deploy@prod.example.invalid",
+            "-t",
+            "web,prod",
+        ][..],
+    ] {
+        let out = run_malo(cfg, add_args)?;
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_str(&out));
+    }
+    Ok(())
+}
+
+fn assert_sshm_host_crud_and_import_export(cfg: &Path, tmp: &Path) -> TestResult {
+    let ls_web = run_malo(cfg, &["ssh", "host", "ls", "-t", "web"])?;
+    assert_eq!(ls_web.status.code(), Some(0));
+    let ls_out = stdout_str(&ls_web);
+    assert!(ls_out.contains("db-dev") && ls_out.contains("prod-web"));
+    assert!(!ls_out.contains("  bastion ["));
+
+    let show_bas = run_malo(cfg, &["ssh", "host", "show", "bas"])?;
+    assert_eq!(show_bas.status.code(), Some(0), "{}", stderr_str(&show_bas));
+    let bas_out = stdout_str(&show_bas);
+    assert!(bas_out.contains("bastion") && bas_out.contains("-p 2222") && bas_out.contains("-i"));
+
+    let show_db = run_malo(cfg, &["ssh", "host", "show", "db-dev"])?;
+    assert_eq!(show_db.status.code(), Some(0));
+    assert!(stdout_str(&show_db).contains("-J ops@bastion.example.invalid:2222"));
+
+    let ed = run_malo(
+        cfg,
+        &[
+            "ssh",
+            "host",
+            "edit",
+            "db-dev",
+            "--rename",
+            "db-stage",
+            "--env",
+            "staging",
+            "--clear-jump",
+        ],
+    )?;
+    assert_eq!(ed.status.code(), Some(0), "{}", stderr_str(&ed));
+    let ed_back = run_malo(
+        cfg,
+        &[
+            "ssh", "host", "edit", "db-stage", "--rename", "db-dev", "--env", "dev", "-J",
+            "bastion",
+        ],
+    )?;
+    assert_eq!(ed_back.status.code(), Some(0), "{}", stderr_str(&ed_back));
+
+    let exported = run_malo(cfg, &["ssh", "host", "export"])?;
+    assert_eq!(exported.status.code(), Some(0));
+    let fixture = tmp.join("synthetic_ssh_config");
+    std::fs::write(&fixture, &exported.stdout)?;
+    let cfg2 = tmp.join("malo2").join("malo.toml");
+    let imp_dry = run_malo(
+        &cfg2,
+        &[
+            "ssh",
+            "host",
+            "import",
+            "--file",
+            path_str(&fixture)?,
+            "--dry-run",
+        ],
+    )?;
+    assert_eq!(imp_dry.status.code(), Some(0), "{}", stderr_str(&imp_dry));
+    let imp = run_malo(
+        &cfg2,
+        &["ssh", "host", "import", "--file", path_str(&fixture)?],
+    )?;
+    assert_eq!(imp.status.code(), Some(0), "{}", stderr_str(&imp));
+    let ls2 = run_malo(&cfg2, &["ssh", "host", "list"])?;
+    assert!(stdout_str(&ls2).contains("bastion") && stdout_str(&ls2).contains("db-dev"));
+    Ok(())
+}
+
+#[test]
+fn ssh_sshm_parity_hosts_multihost_cp_tunnel_ping_connect_import_export_and_log() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("malo").join("malo.toml");
+
+    seed_sshm_parity_hosts(&cfg)?;
+    assert_sshm_host_crud_and_import_export(&cfg, tmp.path())?;
+
+    let blocked_tag = run_malo(
+        &cfg,
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "#web,bas",
+            "--dry-run",
+            "--",
+            "uptime",
+        ],
+    )?;
+    assert_eq!(blocked_tag.status.code(), Some(1));
+
+    let multi_dev = run_malo(
+        &cfg,
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "db-,bas",
+            "-m",
+            "Vérifier charge",
+            "--dry-run",
+            "--",
+            "uptime",
+        ],
+    )?;
+    assert_eq!(
+        multi_dev.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&multi_dev)
+    );
+    let multi_out = stdout_str(&multi_dev);
+    assert!(
+        multi_out.contains("db-dev")
+            && multi_out.contains("bastion")
+            && multi_out.contains("-J ops@bastion.example.invalid:2222")
+    );
+
+    let no_reason = Command::new(malo_bin())
+        .arg("--config")
+        .arg(&cfg)
+        .args(["ssh", "exec", "--host", "bas", "--", "uptime"])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    assert_eq!(no_reason.status.code(), Some(1));
+    assert!(stderr_str(&no_reason).contains("motif obligatoire"));
+
+    for (args, expected) in [
+        (&["ssh", "connect", "db-dev", "--dry-run"][..], 0),
+        (&["ssh", "connect", "prod-web", "--dry-run"][..], 1),
+        (
+            &["ssh", "connect", "db-dev", "--mock-decision", "deny"][..],
+            3,
+        ),
+        (&["ssh", "ping", "-t", "web", "--dry-run"][..], 0),
+        (
+            &["ssh", "ping", "--host", "bas", "--mock-decision", "deny"][..],
+            3,
+        ),
+        (&["ssh", "cp", "./a", "prod-web:/tmp/a", "--dry-run"][..], 1),
+        (&["ssh", "tunnel", "prod-web", "5432", "--dry-run"][..], 1),
+        (&["ssh", "copy-id", "db-dev", "--dry-run"][..], 0),
+        (&["ssh", "copy-id", "prod-web", "--dry-run"][..], 1),
+    ] {
+        assert_eq!(run_malo(&cfg, args)?.status.code(), Some(expected));
+    }
+
+    let cp_ok = run_malo(
+        &cfg,
+        &[
+            "ssh",
+            "cp",
+            "db-dev:/var/log/app.log",
+            "./app.log",
+            "--dry-run",
+        ],
+    )?;
+    assert_eq!(cp_ok.status.code(), Some(0), "{}", stderr_str(&cp_ok));
+    assert!(stdout_str(&cp_ok).contains("-J ops@bastion.example.invalid:2222"));
+
+    let tun_ok = run_malo(&cfg, &["ssh", "tunnel", "db-dev", "5432", "--dry-run"])?;
+    assert_eq!(tun_ok.status.code(), Some(0), "{}", stderr_str(&tun_ok));
+    assert!(stdout_str(&tun_ok).contains("127.0.0.1:5432:127.0.0.1:5432"));
+
+    let ssh_log = run_malo(&cfg, &["ssh", "log", "-n", "10"])?;
+    assert_eq!(ssh_log.status.code(), Some(0), "{}", stderr_str(&ssh_log));
+    assert!(stdout_str(&ssh_log).contains("ssh_connect_mock"));
     Ok(())
 }

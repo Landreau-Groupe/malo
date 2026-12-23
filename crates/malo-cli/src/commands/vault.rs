@@ -24,7 +24,8 @@ use zeroize::Zeroizing;
 
 use crate::cli::{MockDecision, SecretKindArg, VaultArgs, VaultExecArgs, VaultSubcommand};
 use crate::context::{
-    AppContext, EXIT_ALERT, EXIT_HUMAN_DENIED, EXIT_OK, print_human_denial_for_agent, safe_err,
+    AppContext, EXIT_ALERT, EXIT_HUMAN_DENIED, EXIT_OK, gate_with_system_notification,
+    print_human_denial_for_agent, safe_err,
 };
 
 /// Maximum bytes captured per child stream (`stdout` / `stderr`) for secret scrubbing (16 MiB).
@@ -600,12 +601,9 @@ fn find_in_safe_system_dirs(bin: &str) -> Option<PathBuf> {
     }
     // Fixed verified Windows system directory (never trusts caller-supplied `%SystemRoot%`).
     let sys32 = Path::new(SAFE_WINDOWS_ROOT).join("System32");
-    for candidate in [sys32.join(bin), sys32.join(format!("{bin}.exe"))] {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    [sys32.join(bin), sys32.join(format!("{bin}.exe"))]
+        .into_iter()
+        .find(|candidate| candidate.is_file())
 }
 
 /// Validates metadata, resolves target env vars and detects collisions WITHOUT loading `vault.key`
@@ -1278,6 +1276,26 @@ fn request_vault_exec_approval(
         .map(|p| format!("{} (${})", p.name, p.env_var))
         .collect::<Vec<_>>()
         .join(", ");
+    let timeout_secs = ctx.config.guard.timeout_seconds;
+    let notif_body = if reason.is_empty() {
+        format!("{target} · {cmd_preview}")
+    } else {
+        format!("{cmd_preview} — {reason}")
+    };
+    if let Some(deny_reason) = gate_with_system_notification(
+        ctx,
+        "Malo — Approbation demandée",
+        &notif_body,
+        timeout_secs,
+    ) {
+        return Ok(ApprovalResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: format!("vault-{short_nonce}-{}", malo_core::time::now_epoch_secs()),
+            nonce,
+            decision: ApprovalDecision::Deny,
+            human_reason: deny_reason,
+        });
+    }
     let req = ApprovalRequest {
         version: IPC_PROTOCOL_VERSION,
         id: format!("vault-{short_nonce}-{}", malo_core::time::now_epoch_secs()),
@@ -1290,7 +1308,7 @@ fn request_vault_exec_approval(
         caller_ppid: self_info.ppid,
         caller_cmd_untrusted: "malo vault exec".to_owned(),
         reason_unverified: reason.to_owned(),
-        timeout_seconds: ctx.config.guard.timeout_seconds,
+        timeout_seconds: timeout_secs,
         allow_ttl_seconds: 0,
         commands: vec![cmd_preview.to_owned()],
     };
@@ -1358,6 +1376,30 @@ fn prompt_missing_secret(
     let nonce = malo_os::generate_nonce_hex()?;
     let short_nonce = nonce.get(..8).unwrap_or(&nonce);
     let self_info = malo_os::read_process_info(std::process::id());
+    let timeout_secs = ctx.config.guard.timeout_seconds.clamp(
+        malo_core::config::DEFAULT_INPUT_PROMPT_TIMEOUT_SECONDS,
+        malo_core::config::MAX_TIMEOUT_SECONDS,
+    );
+    let notif_body = if reason.is_empty() {
+        format!("Secret demandé : {secret_name} (${env_var})")
+    } else {
+        format!("{secret_name} (${env_var}) — {reason}")
+    };
+    if let Some(deny_reason) = gate_with_system_notification(
+        ctx,
+        "Malo — Saisie d'un secret demandée",
+        &notif_body,
+        timeout_secs,
+    ) {
+        return Ok(SecretPromptResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: format!("sec-{short_nonce}-{}", malo_core::time::now_epoch_secs()),
+            nonce,
+            decision: SecretPromptDecision::Deny,
+            secret_value: String::new(),
+            human_reason: deny_reason,
+        });
+    }
     let req = SecretPromptRequest {
         version: IPC_PROTOCOL_VERSION,
         id: format!("sec-{short_nonce}-{}", malo_core::time::now_epoch_secs()),
@@ -1372,11 +1414,7 @@ fn prompt_missing_secret(
         caller_ppid: self_info.ppid,
         caller_cmd_untrusted: "malo vault".to_owned(),
         reason_unverified: reason.to_owned(),
-        timeout_seconds: ctx
-            .config
-            .guard
-            .timeout_seconds
-            .max(malo_core::config::MAX_TIMEOUT_SECONDS),
+        timeout_seconds: timeout_secs,
     };
 
     #[cfg(target_os = "linux")]

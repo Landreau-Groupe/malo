@@ -1,0 +1,970 @@
+use std::io::IsTerminal;
+use std::path::Path;
+use std::process::Command;
+
+use malo_core::audit::{AuditCategory, AuditDecision, AuditRisk};
+use malo_core::config::{
+    Environment, MAX_CONFIG_FILE_BYTES, SshHost, validate_ssh_alias, validate_ssh_identity_file,
+    validate_ssh_jump_host, validate_ssh_tag, validate_ssh_target,
+};
+use malo_core::error::{MaloError, Result};
+use malo_core::ipc_proto::{
+    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalResponse, IPC_PROTOCOL_VERSION,
+};
+use malo_core::sanitize::{sanitize_log_field, strip_unsafe_display_chars};
+use malo_core::ssh::{MAX_CALLER_REASON_BYTES, RiskLevel};
+use malo_core::ssh_ops::{
+    build_copy_id_argv, build_host_ssh_argv, build_ping_argv, build_scp_operation,
+    build_tunnel_operation, export_openssh_config, parse_openssh_config,
+    resolve_host_exact_or_prefix, resolve_host_selectors, resolve_jump_spec,
+};
+use malo_os::fs_safe::read_regular_bounded;
+
+use crate::cli::{
+    EnvArg, MockDecision, SshConnectArgs, SshCopyIdArgs, SshCpArgs, SshPingArgs, SshTunnelArgs,
+};
+use crate::context::{
+    AppContext, EXIT_ALERT, EXIT_HUMAN_DENIED, EXIT_OK, gate_with_system_notification,
+    print_human_denial_for_agent, safe_disp, safe_err,
+};
+
+pub(crate) const fn env_from_arg(e: EnvArg) -> Environment {
+    match e {
+        EnvArg::Dev => Environment::Dev,
+        EnvArg::Staging => Environment::Staging,
+        EnvArg::Prod => Environment::Prod,
+    }
+}
+
+/// Enforces an explicit non-empty `--reason` (`-m`) when invoked non-interactively (e.g. by an AI
+/// agent) outside `--dry-run` and `--mock-decision` modes, matching `sshm` governance discipline.
+pub(crate) fn require_reason_if_noninteractive(
+    reason: &str,
+    dry_run: bool,
+    mock_decision: Option<MockDecision>,
+) -> Result<()> {
+    if dry_run || mock_decision.is_some() || std::io::stdin().is_terminal() {
+        return Ok(());
+    }
+    if reason.trim().is_empty() {
+        return Err(MaloError::SshRejected(
+            "motif obligatoire en mode non interactif (agent IA) : précisez `--reason` / `-m \"<pourquoi>\"`".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_tags_csv(raw: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        validate_ssh_tag(t)?;
+        if !out.iter().any(|x| x == t) {
+            out.push(t.to_owned());
+        }
+    }
+    if out.len() > 16 {
+        return Err(MaloError::Config(
+            "trop de tags SSH : maximum 16".to_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+pub(crate) fn openssh_bin_path(unix_bin: &str, win_bin: &str) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        let _ = win_bin;
+        std::path::PathBuf::from(unix_bin)
+    }
+    #[cfg(windows)]
+    {
+        let _ = unix_bin;
+        std::path::PathBuf::from(win_bin)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (unix_bin, win_bin);
+        std::path::PathBuf::from("ssh")
+    }
+}
+
+#[allow(clippy::print_stdout, reason = "sortie CLI `malo ssh host show`")]
+pub fn run_host_show(ctx: &AppContext, alias_or_prefix: &str) -> Result<i32> {
+    let host = resolve_host_exact_or_prefix(&ctx.config.ssh, alias_or_prefix)?;
+    let argv = build_host_ssh_argv(&ctx.config.ssh, host, true)?;
+    let resolved_jump = resolve_jump_spec(&ctx.config.ssh, host)?;
+
+    println!("Alias       : {}", strip_unsafe_display_chars(&host.alias));
+    println!("Profil      : {}", host.environment.as_str());
+    println!("Cible       : {}", strip_unsafe_display_chars(&host.target));
+    if !host.tags.is_empty() {
+        println!("Tags        : {}", host.tags.join(", "));
+    }
+    if !host.description.is_empty() {
+        println!(
+            "Description : {}",
+            strip_unsafe_display_chars(&host.description)
+        );
+    }
+    if let Some(ref jump) = host.jump_host {
+        let resolved = resolved_jump.as_deref().unwrap_or(jump.as_str());
+        println!(
+            "Rebond (-J) : {} (résolu : {})",
+            strip_unsafe_display_chars(jump),
+            strip_unsafe_display_chars(resolved)
+        );
+    }
+    if let Some(ref id_file) = host.identity_file {
+        println!("Clé (-i)    : {}", strip_unsafe_display_chars(id_file));
+    }
+    println!("Commande    : ssh {}", argv.join(" "));
+    Ok(EXIT_OK)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "édition complète des attributs d'un hôte SSH"
+)]
+pub fn run_host_edit(
+    ctx: &mut AppContext,
+    alias: &str,
+    env: Option<EnvArg>,
+    target: Option<&str>,
+    tags: Option<&str>,
+    description: Option<&str>,
+    jump: Option<&str>,
+    clear_jump: bool,
+    identity: Option<&str>,
+    clear_identity: bool,
+    rename: Option<&str>,
+) -> Result<i32> {
+    let Some(pos) = ctx.config.ssh.hosts.iter().position(|h| h.alias == alias) else {
+        return Err(MaloError::Config(format!(
+            "hôte SSH introuvable : '{}'",
+            strip_unsafe_display_chars(alias)
+        )));
+    };
+    let Some(prev) = ctx.config.ssh.hosts.get(pos).cloned() else {
+        return Err(MaloError::Config("index hôte SSH invalide".to_owned()));
+    };
+    let mut updated = prev.clone();
+    if let Some(new_name) = rename {
+        validate_ssh_alias(new_name)?;
+        if new_name != alias && ctx.config.ssh.hosts.iter().any(|h| h.alias == new_name) {
+            return Err(MaloError::Config(format!(
+                "alias SSH déjà utilisé : '{}'",
+                strip_unsafe_display_chars(new_name)
+            )));
+        }
+        new_name.clone_into(&mut updated.alias);
+    }
+    if let Some(e) = env {
+        updated.environment = env_from_arg(e);
+    }
+    if let Some(t) = target {
+        validate_ssh_target(t)?;
+        t.clone_into(&mut updated.target);
+    }
+    if let Some(raw_tags) = tags {
+        updated.tags = parse_tags_csv(raw_tags)?;
+    }
+    if let Some(desc) = description {
+        updated.description = sanitize_log_field(desc, 256);
+    }
+    if clear_jump {
+        updated.jump_host = None;
+    } else if let Some(j) = jump {
+        validate_ssh_jump_host(j)?;
+        updated.jump_host = Some(j.trim().to_owned());
+    }
+    if clear_identity {
+        updated.identity_file = None;
+    } else if let Some(i) = identity {
+        validate_ssh_identity_file(i)?;
+        updated.identity_file = Some(i.trim().to_owned());
+    }
+
+    if let Some(slot) = ctx.config.ssh.hosts.get_mut(pos) {
+        *slot = updated.clone();
+    }
+    let detail = format!(
+        "modification hôte SSH '{}' -> '{}' [{}]",
+        prev.alias,
+        updated.alias,
+        updated.environment.as_str()
+    );
+    let enforce = ctx.config.security_level != malo_core::levels::SecurityLevel::Portable;
+    match ctx.save_config(AuditCategory::Ssh, "ssh_host_edit", &detail, enforce) {
+        Ok(warn) => {
+            println!(
+                "Hôte SSH '{}' [{}] mis à jour -> {}.",
+                strip_unsafe_display_chars(&updated.alias),
+                updated.environment.as_str(),
+                strip_unsafe_display_chars(&updated.target)
+            );
+            if let Some(w) = warn {
+                eprintln!("ALERTE : {w}");
+            }
+            Ok(EXIT_OK)
+        }
+        Err(err) => {
+            if let Some(slot) = ctx.config.ssh.hosts.get_mut(pos) {
+                *slot = prev;
+            }
+            Err(err)
+        }
+    }
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI `malo ssh host import`"
+)]
+pub fn run_host_import(
+    ctx: &mut AppContext,
+    file_override: Option<&Path>,
+    default_env: EnvArg,
+    dry_run: bool,
+) -> Result<i32> {
+    let source = if let Some(p) = file_override {
+        p.to_path_buf()
+    } else {
+        let home = malo_os::authoritative_user_home().ok_or_else(|| {
+            MaloError::Config("répertoire HOME introuvable : précisez `--file <chemin>`".to_owned())
+        })?;
+        home.join(".ssh").join("config")
+    };
+    let raw = read_regular_bounded(&source, MAX_CONFIG_FILE_BYTES)?;
+    let parsed = parse_openssh_config(&raw, env_from_arg(default_env));
+    let mut added: Vec<SshHost> = Vec::new();
+    let mut skipped = 0_usize;
+    for host in parsed {
+        if ctx.config.ssh.hosts.iter().any(|h| h.alias == host.alias)
+            || added.iter().any(|h| h.alias == host.alias)
+        {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        added.push(host);
+    }
+    println!(
+        "Import depuis {} : {} hôte(s) à ajouter, {} déjà présent(s).",
+        safe_disp(&source),
+        added.len(),
+        skipped
+    );
+    for h in &added {
+        println!(
+            "  + {} [{}] -> {}",
+            strip_unsafe_display_chars(&h.alias),
+            h.environment.as_str(),
+            strip_unsafe_display_chars(&h.target)
+        );
+    }
+    if dry_run || added.is_empty() {
+        if dry_run {
+            println!("Mode --dry-run : aucune modification effectuée.");
+        }
+        return Ok(EXIT_OK);
+    }
+    let prev_len = ctx.config.ssh.hosts.len();
+    ctx.config.ssh.hosts.extend(added.clone());
+    let detail = format!(
+        "import {} hôte(s) SSH depuis {}",
+        added.len(),
+        safe_disp(&source)
+    );
+    let enforce = ctx.config.security_level != malo_core::levels::SecurityLevel::Portable;
+    match ctx.save_config(AuditCategory::Ssh, "ssh_host_import", &detail, enforce) {
+        Ok(warn) => {
+            if let Some(w) = warn {
+                eprintln!("ALERTE : {w}");
+            }
+            println!("{} hôte(s) importé(s) dans malo.toml.", added.len());
+            Ok(EXIT_OK)
+        }
+        Err(err) => {
+            ctx.config.ssh.hosts.truncate(prev_len);
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::print_stdout, reason = "sortie CLI `malo ssh host export`")]
+pub fn run_host_export(ctx: &AppContext) -> i32 {
+    print!("{}", export_openssh_config(&ctx.config.ssh.hosts));
+    EXIT_OK
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "demande d'approbation générique SSH (connect/ping/cp/tunnel/copy-id)"
+)]
+fn request_ssh_op_approval(
+    ctx: &AppContext,
+    id_prefix: &str,
+    target: &str,
+    action: &str,
+    risk: RiskLevel,
+    commands: Vec<String>,
+    reason: &str,
+) -> Result<ApprovalResponse> {
+    let nonce = malo_os::generate_nonce_hex()?;
+    let short_nonce = nonce.get(..8).unwrap_or(&nonce);
+    let id = format!(
+        "{id_prefix}-{short_nonce}-{}",
+        malo_core::time::now_epoch_secs()
+    );
+    let self_info = malo_os::read_process_info(std::process::id());
+    let timeout_secs = ctx.config.guard.timeout_seconds;
+    let notif_body = if reason.is_empty() {
+        format!("{target} ({action})")
+    } else {
+        format!("{target} — {reason}")
+    };
+    if let Some(deny_reason) =
+        gate_with_system_notification(ctx, "Malo — Demande SSH", &notif_body, timeout_secs)
+    {
+        return Ok(ApprovalResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id,
+            nonce,
+            decision: ApprovalDecision::Deny,
+            human_reason: deny_reason,
+        });
+    }
+    let req = ApprovalRequest {
+        version: IPC_PROTOCOL_VERSION,
+        id,
+        nonce,
+        kind: ApprovalKind::SshExec,
+        target: target.to_owned(),
+        action: action.to_owned(),
+        risk,
+        caller_pid: self_info.pid,
+        caller_ppid: self_info.ppid,
+        caller_cmd_untrusted: format!("malo ssh {id_prefix}"),
+        reason_unverified: sanitize_log_field(reason, MAX_CALLER_REASON_BYTES),
+        timeout_seconds: timeout_secs,
+        allow_ttl_seconds: 0,
+        commands,
+    };
+    dispatch_approval_request(&req)
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "retourne Result sous Linux pour encode_frame/current_exe"
+)]
+fn dispatch_approval_request(req: &ApprovalRequest) -> Result<ApprovalResponse> {
+    #[cfg(target_os = "linux")]
+    {
+        use malo_core::ipc_proto::{IpcMessage, encode_frame};
+
+        let exe = std::env::current_exe()
+            .map_err(|err| MaloError::io("localisation binaire malo", err))?;
+        let display_vars: Vec<(String, String)> = [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "XAUTHORITY",
+        ]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
+        .collect();
+        let display_refs: Vec<(&str, &str)> = display_vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let frame = encode_frame(&IpcMessage::ApprovalRequest(Box::new(req.clone())))?;
+        let reply_bytes = match malo_os::linux::spawn_popup_stdio(
+            &exe,
+            None,
+            &display_refs,
+            &frame,
+            req.timeout_seconds,
+            |_, _| {},
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Ok(ApprovalResponse {
+                    version: IPC_PROTOCOL_VERSION,
+                    id: req.id.clone(),
+                    nonce: req.nonce.clone(),
+                    decision: ApprovalDecision::Deny,
+                    human_reason: format!(
+                        "pop-up indisponible ou délai dépassé (fail-closed) : {}",
+                        safe_err(&err)
+                    ),
+                });
+            }
+        };
+        Ok(malo_ipc::validate_anonymous_approval_reply(
+            req,
+            &reply_bytes,
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let has_gui = malo_os::current_platform_info().has_gui_session;
+        Ok(malo_ui::popup::run_popup_request(req, has_gui))
+    }
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI `malo ssh connect`"
+)]
+pub fn run_connect(ctx: &AppContext, args: &SshConnectArgs) -> Result<i32> {
+    if let Err(err) =
+        require_reason_if_noninteractive(&args.reason, args.dry_run, args.mock_decision)
+    {
+        eprintln!("malo ssh connect BLOQUÉ : {}", safe_err(&err));
+        return Ok(EXIT_ALERT);
+    }
+    let host = resolve_host_exact_or_prefix(&ctx.config.ssh, &args.alias)?;
+    if host.environment.is_prod() {
+        eprintln!(
+            "malo ssh BLOQUÉ : session interactive refusée par défaut sur l'hôte PROD '{}'.",
+            strip_unsafe_display_chars(&host.alias)
+        );
+        return Ok(EXIT_ALERT);
+    }
+    let ssh_cmd = build_host_ssh_argv(&ctx.config.ssh, host, true)?;
+    let preview = format!("ssh {}", ssh_cmd.join(" "));
+    if args.dry_run {
+        println!(
+            "Hôte : {} [{}] -> {}",
+            strip_unsafe_display_chars(&host.alias),
+            host.environment.as_str(),
+            strip_unsafe_display_chars(&host.target)
+        );
+        println!("Commande OpenSSH prévue : {preview}");
+        println!("Mode --dry-run : aucun pop-up ouvert, aucune connexion.");
+        return Ok(EXIT_OK);
+    }
+    if let Some(mock) = args.mock_decision {
+        return Ok(handle_simple_mock(
+            ctx,
+            "ssh_connect_mock",
+            &host.alias,
+            &preview,
+            mock,
+        ));
+    }
+    let resp = request_ssh_op_approval(
+        ctx,
+        "connect",
+        &format!("{} ({})", host.alias, host.target),
+        &format!("session interactive [{}]", host.environment.as_str()),
+        RiskLevel::Dangereux,
+        vec![
+            preview,
+            "ATTENTION : une session interactive reste active jusqu'à sa fermeture.".to_owned(),
+        ],
+        &args.reason,
+    )?;
+    if resp.decision == ApprovalDecision::Deny {
+        let why = fallback_reason(&resp.human_reason);
+        let _ = ctx.append_audit(
+            AuditCategory::Ssh,
+            "ssh_connect",
+            AuditDecision::Deny,
+            &host.alias,
+            "human",
+            AuditRisk::High,
+            &why,
+        );
+        print_human_denial_for_agent("ouvrir la session SSH", &host.alias, &why);
+        return Ok(EXIT_HUMAN_DENIED);
+    }
+    ctx.append_audit(
+        AuditCategory::Ssh,
+        "ssh_connect",
+        AuditDecision::Allow,
+        &host.alias,
+        "human",
+        AuditRisk::High,
+        "session interactive approuvée",
+    )?;
+    let bin = openssh_bin_path("/usr/bin/ssh", r"C:\Windows\System32\OpenSSH\ssh.exe");
+    let status = Command::new(&bin)
+        .args(&ssh_cmd)
+        .status()
+        .map_err(|err| MaloError::io("lancement OpenSSH interactif", err))?;
+    Ok(status.code().unwrap_or(EXIT_ALERT))
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI `malo ssh ping`"
+)]
+pub fn run_ping(ctx: &AppContext, args: &SshPingArgs) -> Result<i32> {
+    if let Err(err) =
+        require_reason_if_noninteractive(&args.reason, args.dry_run, args.mock_decision)
+    {
+        eprintln!("malo ssh ping BLOQUÉ : {}", safe_err(&err));
+        return Ok(EXIT_ALERT);
+    }
+    let hosts: Vec<&SshHost> = if let Some(ref sel) = args.host {
+        resolve_host_selectors(&ctx.config.ssh, sel)?
+    } else if let Some(ref tag) = args.tag {
+        resolve_host_selectors(&ctx.config.ssh, &format!("#{tag}"))?
+    } else {
+        if ctx.config.ssh.hosts.is_empty() {
+            return Err(MaloError::SshRejected(
+                "aucun hôte SSH configuré".to_owned(),
+            ));
+        }
+        ctx.config.ssh.hosts.iter().take(10).collect()
+    };
+    let mut probes = Vec::with_capacity(hosts.len());
+    for h in &hosts {
+        let probe_cmd = build_ping_argv(&ctx.config.ssh, h)?;
+        probes.push((h.alias.clone(), h.target.clone(), probe_cmd));
+    }
+    let summary: Vec<String> = probes
+        .iter()
+        .map(|(a, t, _)| format!("ping {a} ({t})"))
+        .collect();
+    if args.dry_run {
+        println!("Test de connectivité prévu sur {} hôte(s) :", probes.len());
+        for line in &summary {
+            println!("  - {line}");
+        }
+        println!("Mode --dry-run : aucun pop-up ouvert, aucun test réseau.");
+        return Ok(EXIT_OK);
+    }
+    if let Some(mock) = args.mock_decision {
+        return Ok(handle_simple_mock(
+            ctx,
+            "ssh_ping_mock",
+            &summary.join(", "),
+            "ssh ping",
+            mock,
+        ));
+    }
+    let resp = request_ssh_op_approval(
+        ctx,
+        "ping",
+        &format!("{} hôte(s)", probes.len()),
+        "test connectivité SSH",
+        RiskLevel::Lecture,
+        summary,
+        &args.reason,
+    )?;
+    if resp.decision == ApprovalDecision::Deny {
+        let why = fallback_reason(&resp.human_reason);
+        let _ = ctx.append_audit(
+            AuditCategory::Ssh,
+            "ssh_ping",
+            AuditDecision::Deny,
+            "ping",
+            "human",
+            AuditRisk::Low,
+            &why,
+        );
+        print_human_denial_for_agent("tester la connectivité SSH", "ping", &why);
+        return Ok(EXIT_HUMAN_DENIED);
+    }
+    ctx.append_audit(
+        AuditCategory::Ssh,
+        "ssh_ping",
+        AuditDecision::Allow,
+        &format!("{} hôte(s)", probes.len()),
+        "human",
+        AuditRisk::Low,
+        "ping SSH approuvé",
+    )?;
+    Ok(run_ping_probes_parallel(probes))
+}
+
+#[allow(clippy::print_stdout, reason = "sortie CLI `malo ssh ping`")]
+fn run_ping_probes_parallel(probes: Vec<(String, String, Vec<String>)>) -> i32 {
+    let bin = openssh_bin_path("/usr/bin/ssh", r"C:\Windows\System32\OpenSSH\ssh.exe");
+    let handles: Vec<_> = probes
+        .into_iter()
+        .map(|(alias, target, probe_cmd)| {
+            let bin_c = bin.clone();
+            std::thread::spawn(move || {
+                let ok = Command::new(&bin_c)
+                    .args(&probe_cmd)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                (alias, target, ok)
+            })
+        })
+        .collect();
+    let mut all_ok = true;
+    for h in handles {
+        if let Ok((alias, target, ok)) = h.join() {
+            println!(
+                "  [{}] {} ({})",
+                if ok { "OK" } else { "ÉCHEC" },
+                strip_unsafe_display_chars(&alias),
+                strip_unsafe_display_chars(&target)
+            );
+            if !ok {
+                all_ok = false;
+            }
+        }
+    }
+    if all_ok { EXIT_OK } else { EXIT_ALERT }
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI `malo ssh cp`"
+)]
+pub fn run_cp(ctx: &AppContext, args: &SshCpArgs) -> Result<i32> {
+    if let Err(err) =
+        require_reason_if_noninteractive(&args.reason, args.dry_run, args.mock_decision)
+    {
+        eprintln!("malo ssh cp BLOQUÉ : {}", safe_err(&err));
+        return Ok(EXIT_ALERT);
+    }
+    let op = match build_scp_operation(&ctx.config.ssh, &args.src, &args.dst) {
+        Ok(op) => op,
+        Err(err) => {
+            eprintln!("malo ssh cp BLOQUÉ : {}", safe_err(&err));
+            return Ok(EXIT_ALERT);
+        }
+    };
+    let preview = format!("scp {}", op.argv.join(" "));
+    if args.dry_run {
+        println!(
+            "Transfert SCP : {} [{}] ({})",
+            strip_unsafe_display_chars(&op.host_alias),
+            op.environment.as_str(),
+            op.direction
+        );
+        println!("Commande prévue : {preview}");
+        println!("Mode --dry-run : aucun pop-up ouvert, aucun transfert.");
+        return Ok(EXIT_OK);
+    }
+    if let Some(mock) = args.mock_decision {
+        return Ok(handle_simple_mock(
+            ctx,
+            "ssh_cp_mock",
+            &op.host_alias,
+            &preview,
+            mock,
+        ));
+    }
+    let resp = request_ssh_op_approval(
+        ctx,
+        "cp",
+        &op.host_alias,
+        op.direction,
+        RiskLevel::Ecriture,
+        vec![
+            preview,
+            "NOTE : le contenu des fichiers transférés n'est pas inspecté par la fenêtre."
+                .to_owned(),
+        ],
+        &args.reason,
+    )?;
+    if resp.decision == ApprovalDecision::Deny {
+        let why = fallback_reason(&resp.human_reason);
+        let _ = ctx.append_audit(
+            AuditCategory::Ssh,
+            "ssh_cp",
+            AuditDecision::Deny,
+            &op.host_alias,
+            "human",
+            AuditRisk::Medium,
+            &why,
+        );
+        print_human_denial_for_agent("transférer via scp", &op.host_alias, &why);
+        return Ok(EXIT_HUMAN_DENIED);
+    }
+    ctx.append_audit(
+        AuditCategory::Ssh,
+        "ssh_cp",
+        AuditDecision::Allow,
+        &op.host_alias,
+        "human",
+        AuditRisk::Medium,
+        &op.summary,
+    )?;
+    let bin = openssh_bin_path("/usr/bin/scp", r"C:\Windows\System32\OpenSSH\scp.exe");
+    let status = Command::new(&bin)
+        .args(&op.argv)
+        .status()
+        .map_err(|err| MaloError::io("lancement scp", err))?;
+    Ok(status.code().unwrap_or(EXIT_ALERT))
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI `malo ssh tunnel`"
+)]
+pub fn run_tunnel(ctx: &AppContext, args: &SshTunnelArgs) -> Result<i32> {
+    if let Err(err) =
+        require_reason_if_noninteractive(&args.reason, args.dry_run, args.mock_decision)
+    {
+        eprintln!("malo ssh tunnel BLOQUÉ : {}", safe_err(&err));
+        return Ok(EXIT_ALERT);
+    }
+    let host = resolve_host_exact_or_prefix(&ctx.config.ssh, &args.alias)?;
+    let op = match build_tunnel_operation(&ctx.config.ssh, host, &args.spec) {
+        Ok(op) => op,
+        Err(err) => {
+            eprintln!("malo ssh tunnel BLOQUÉ : {}", safe_err(&err));
+            return Ok(EXIT_ALERT);
+        }
+    };
+    let preview = format!("ssh {}", op.argv.join(" "));
+    if args.dry_run {
+        println!(
+            "Tunnel local loopback : {} -> {} [{}]",
+            op.forward_spec,
+            strip_unsafe_display_chars(&op.host_alias),
+            op.environment.as_str()
+        );
+        println!("Commande prévue : {preview}");
+        println!("Mode --dry-run : aucun pop-up ouvert, aucun tunnel ouvert.");
+        return Ok(EXIT_OK);
+    }
+    if let Some(mock) = args.mock_decision {
+        return Ok(handle_simple_mock(
+            ctx,
+            "ssh_tunnel_mock",
+            &op.host_alias,
+            &preview,
+            mock,
+        ));
+    }
+    let resp = request_ssh_op_approval(
+        ctx,
+        "tunnel",
+        &format!("{} ({})", op.host_alias, op.forward_spec),
+        "tunnel local 127.0.0.1",
+        RiskLevel::Dangereux,
+        vec![
+            preview,
+            "ATTENTION : le tunnel maintient un accès réseau local tant qu'il reste ouvert."
+                .to_owned(),
+        ],
+        &args.reason,
+    )?;
+    if resp.decision == ApprovalDecision::Deny {
+        let why = fallback_reason(&resp.human_reason);
+        let _ = ctx.append_audit(
+            AuditCategory::Ssh,
+            "ssh_tunnel",
+            AuditDecision::Deny,
+            &op.host_alias,
+            "human",
+            AuditRisk::High,
+            &why,
+        );
+        print_human_denial_for_agent("ouvrir le tunnel SSH", &op.host_alias, &why);
+        return Ok(EXIT_HUMAN_DENIED);
+    }
+    ctx.append_audit(
+        AuditCategory::Ssh,
+        "ssh_tunnel",
+        AuditDecision::Allow,
+        &op.host_alias,
+        "human",
+        AuditRisk::High,
+        &format!("tunnel {} approuvé", op.forward_spec),
+    )?;
+    let bin = openssh_bin_path("/usr/bin/ssh", r"C:\Windows\System32\OpenSSH\ssh.exe");
+    let status = Command::new(&bin)
+        .args(&op.argv)
+        .status()
+        .map_err(|err| MaloError::io("lancement tunnel OpenSSH", err))?;
+    Ok(status.code().unwrap_or(EXIT_ALERT))
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI `malo ssh copy-id`"
+)]
+pub fn run_copy_id(ctx: &AppContext, args: &SshCopyIdArgs) -> Result<i32> {
+    if let Err(err) =
+        require_reason_if_noninteractive(&args.reason, args.dry_run, args.mock_decision)
+    {
+        eprintln!("malo ssh copy-id BLOQUÉ : {}", safe_err(&err));
+        return Ok(EXIT_ALERT);
+    }
+    let host = resolve_host_exact_or_prefix(&ctx.config.ssh, &args.alias)?;
+    let copy_cmd = match build_copy_id_argv(&ctx.config.ssh, host) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("malo ssh copy-id BLOQUÉ : {}", safe_err(&err));
+            return Ok(EXIT_ALERT);
+        }
+    };
+    let preview = format!("ssh-copy-id {}", copy_cmd.join(" "));
+    if args.dry_run {
+        println!(
+            "Installation clé publique : {} [{}] -> {}",
+            strip_unsafe_display_chars(&host.alias),
+            host.environment.as_str(),
+            strip_unsafe_display_chars(&host.target)
+        );
+        println!("Commande prévue : {preview}");
+        println!("Mode --dry-run : aucun pop-up ouvert, aucune copie de clé.");
+        return Ok(EXIT_OK);
+    }
+    if let Some(mock) = args.mock_decision {
+        return Ok(handle_simple_mock(
+            ctx,
+            "ssh_copy_id_mock",
+            &host.alias,
+            &preview,
+            mock,
+        ));
+    }
+    let resp = request_ssh_op_approval(
+        ctx,
+        "copy-id",
+        &format!("{} ({})", host.alias, host.target),
+        "installation clé publique SSH",
+        RiskLevel::Dangereux,
+        vec![
+            preview,
+            "ATTENTION : installer une clé publique accorde un accès persistant à l'hôte."
+                .to_owned(),
+        ],
+        &args.reason,
+    )?;
+    if resp.decision == ApprovalDecision::Deny {
+        let why = fallback_reason(&resp.human_reason);
+        let _ = ctx.append_audit(
+            AuditCategory::Ssh,
+            "ssh_copy_id",
+            AuditDecision::Deny,
+            &host.alias,
+            "human",
+            AuditRisk::High,
+            &why,
+        );
+        print_human_denial_for_agent("installer la clé publique SSH", &host.alias, &why);
+        return Ok(EXIT_HUMAN_DENIED);
+    }
+    ctx.append_audit(
+        AuditCategory::Ssh,
+        "ssh_copy_id",
+        AuditDecision::Allow,
+        &host.alias,
+        "human",
+        AuditRisk::High,
+        "ssh-copy-id approuvé",
+    )?;
+    let bin = openssh_bin_path(
+        "/usr/bin/ssh-copy-id",
+        r"C:\Windows\System32\OpenSSH\ssh-copy-id.exe",
+    );
+    let status = Command::new(&bin)
+        .args(&copy_cmd)
+        .status()
+        .map_err(|err| MaloError::io("lancement ssh-copy-id", err))?;
+    Ok(status.code().unwrap_or(EXIT_ALERT))
+}
+
+#[allow(clippy::print_stdout, reason = "sortie CLI `malo ssh log`")]
+pub fn run_ssh_log(ctx: &AppContext, lines: usize) -> i32 {
+    if lines == 0 {
+        println!("0 entrée demandée (-n 0).");
+        return EXIT_OK;
+    }
+    let raw = read_regular_bounded(
+        &ctx.paths.audit_file,
+        malo_core::audit::MAX_AUDIT_FILE_BYTES.saturating_mul(2),
+    )
+    .unwrap_or_default();
+    let mut ssh_entries: Vec<malo_core::audit::AuditEntry> = raw
+        .lines()
+        .filter_map(|l| malo_core::audit::deserialize_entry_jsonl(l.trim()).ok())
+        .filter(|e| e.category == AuditCategory::Ssh)
+        .collect();
+    if ssh_entries.is_empty() {
+        println!("Aucune entrée SSH dans le journal d'audit.");
+        return EXIT_OK;
+    }
+    let start = ssh_entries.len().saturating_sub(lines);
+    for e in ssh_entries.drain(start..) {
+        println!(
+            "#{} [{}] {} {} -> {} ({})",
+            e.seq,
+            strip_unsafe_display_chars(&e.timestamp),
+            strip_unsafe_display_chars(&e.action),
+            e.decision.as_str(),
+            strip_unsafe_display_chars(&e.target),
+            strip_unsafe_display_chars(&e.detail)
+        );
+    }
+    EXIT_OK
+}
+
+fn fallback_reason(raw: &str) -> String {
+    if raw.is_empty() {
+        "refusé par l'opérateur".to_owned()
+    } else {
+        strip_unsafe_display_chars(raw)
+    }
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI simulée --mock-decision"
+)]
+fn handle_simple_mock(
+    ctx: &AppContext,
+    action: &str,
+    target: &str,
+    preview: &str,
+    decision: MockDecision,
+) -> i32 {
+    match decision {
+        MockDecision::Deny => {
+            let _ = ctx.append_audit(
+                AuditCategory::Ssh,
+                action,
+                AuditDecision::Deny,
+                target,
+                "mock",
+                AuditRisk::Medium,
+                "refus simulé (--mock-decision deny)",
+            );
+            eprintln!("Refus humain simulé (--mock-decision deny).");
+            EXIT_HUMAN_DENIED
+        }
+        MockDecision::Allow => {
+            let _ = ctx.append_audit(
+                AuditCategory::Ssh,
+                action,
+                AuditDecision::Allow,
+                target,
+                "mock",
+                AuditRisk::Low,
+                "approbation simulée (--mock-decision allow, aucune exécution)",
+            );
+            println!(
+                "Simulation (--mock-decision allow) : '{}' validé (aucune exécution réelle).",
+                strip_unsafe_display_chars(preview)
+            );
+            EXIT_OK
+        }
+    }
+}

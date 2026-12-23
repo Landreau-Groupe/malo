@@ -519,7 +519,7 @@ pub fn demo_popup_request() -> Result<ApprovalRequest> {
         caller_cmd_untrusted: "malo gui (simulation locale)".to_owned(),
         reason_unverified:
             "Aperçu visuel du pop-up d'approbation — aucune commande réelle exécutée.".to_owned(),
-        timeout_seconds: 30,
+        timeout_seconds: 120,
         allow_ttl_seconds: 300,
         commands: vec!["uptime".to_owned(), "df -h | head -n 5".to_owned()],
     })

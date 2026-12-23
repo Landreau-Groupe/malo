@@ -112,10 +112,26 @@ pub struct SshArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum SshSubcommand {
-    /// Ajoute, liste, retire ou demande l'enregistrement d'hôtes SSH déclarés.
+    /// Ajoute, liste, affiche, modifie, importe, exporte ou demande l'enregistrement d'hôtes SSH.
     Host(SshHostArgs),
-    /// Filtre puis soumet à approbation humaine un lot borné de commandes SSH.
+    /// Filtre puis soumet à approbation humaine un lot borné de commandes SSH (alias, préfixe ou `#tag,alias`).
     Exec(SshExecArgs),
+    /// Ouvre une session SSH interactive vers un hôte déclaré après approbation humaine.
+    Connect(SshConnectArgs),
+    /// Teste la connectivité SSH en parallèle sur un ou plusieurs hôtes (après approbation).
+    Ping(SshPingArgs),
+    /// Transfère un fichier via `scp` en résolvant les alias (`alias:/chemin`) après approbation.
+    Cp(SshCpArgs),
+    /// Ouvre un tunnel SSH local strictement lié à `127.0.0.1` après approbation humaine.
+    Tunnel(SshTunnelArgs),
+    /// Installe votre clé publique SSH sur un hôte non-prod via `ssh-copy-id` après approbation.
+    CopyId(SshCopyIdArgs),
+    /// Affiche les dernières entrées SSH du journal d'audit chaîné SHA-256.
+    Log {
+        /// Nombre maximal d'entrées SSH à afficher.
+        #[arg(short = 'n', long, default_value_t = 30)]
+        lines: usize,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -137,10 +153,65 @@ pub enum SshHostAction {
         /// Cible OpenSSH au format `[user@]hôte[:port]` ou `[user@][ipv6][:port]`.
         #[arg(long)]
         target: String,
+        /// Tags séparés par des virgules (ex. `web,staging`).
+        #[arg(short = 't', long, default_value = "")]
+        tags: String,
+        /// Description humaine courte de l'hôte.
+        #[arg(short = 'd', long, default_value = "")]
+        description: String,
+        /// Hôte de rebond `ProxyJump` (`-J`, alias Malo ou cible SSH).
+        #[arg(short = 'J', long)]
+        jump: Option<String>,
+        /// Chemin de clé privée spécifique (`-i`).
+        #[arg(short = 'i', long)]
+        identity: Option<String>,
     },
-    /// Liste les hôtes SSH configurés.
-    List,
+    /// Liste les hôtes SSH configurés (filtrable par tag `-t`).
+    #[command(visible_alias = "ls")]
+    List {
+        /// Filtre uniquement les hôtes portant ce tag.
+        #[arg(short = 't', long)]
+        tag: Option<String>,
+    },
+    /// Affiche le détail complet d'un hôte SSH et la commande OpenSSH générée.
+    Show {
+        /// Alias exact ou préfixe unique de l'hôte SSH.
+        alias: String,
+    },
+    /// Modifie les paramètres d'un hôte SSH existant.
+    Edit {
+        /// Alias exact de l'hôte SSH à modifier.
+        alias: String,
+        /// Nouvel environnement (`dev`, `staging` ou `prod`).
+        #[arg(long, value_enum)]
+        env: Option<EnvArg>,
+        /// Nouvelle cible SSH.
+        #[arg(long)]
+        target: Option<String>,
+        /// Remplace la liste de tags (séparés par des virgules ; chaîne vide pour effacer).
+        #[arg(short = 't', long)]
+        tags: Option<String>,
+        /// Nouvelle description humaine.
+        #[arg(short = 'd', long)]
+        description: Option<String>,
+        /// Nouvel hôte de rebond `ProxyJump` (`-J`).
+        #[arg(short = 'J', long)]
+        jump: Option<String>,
+        /// Supprime le rebond `ProxyJump` configuré.
+        #[arg(long, conflicts_with = "jump")]
+        clear_jump: bool,
+        /// Nouveau chemin `IdentityFile` (`-i`).
+        #[arg(short = 'i', long)]
+        identity: Option<String>,
+        /// Supprime l'`IdentityFile` configuré.
+        #[arg(long, conflicts_with = "identity")]
+        clear_identity: bool,
+        /// Renomme l'alias de l'hôte.
+        #[arg(long)]
+        rename: Option<String>,
+    },
     /// Retire un hôte SSH par son alias.
+    #[command(visible_alias = "rm")]
     Remove {
         /// Alias de l'hôte SSH à retirer.
         alias: String,
@@ -157,12 +228,26 @@ pub enum SshHostAction {
         #[arg(long)]
         target: Option<String>,
         /// Motif déclaré par l'appelant (affiché comme non vérifié).
-        #[arg(long, default_value = "")]
+        #[arg(short = 'm', long, default_value = "")]
         reason: String,
         /// Décision simulée pour tests automatisés (aucun pop-up ouvert).
         #[arg(long, value_enum)]
         mock_decision: Option<MockDecision>,
     },
+    /// Importe des hôtes depuis un fichier OpenSSH (`~/.ssh/config` par défaut, ou `--file`).
+    Import {
+        /// Chemin explicite du fichier OpenSSH à importer (défaut : `~/.ssh/config`).
+        #[arg(long, value_name = "FICHIER")]
+        file: Option<PathBuf>,
+        /// Environnement attribué par défaut aux hôtes importés (`dev` par défaut).
+        #[arg(long, value_enum, default_value_t = EnvArg::Dev)]
+        env: EnvArg,
+        /// Prévisualise les hôtes détectés sans modifier `malo.toml`.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Exporte les hôtes Malo au format OpenSSH `~/.ssh/config` sur `stdout`.
+    Export,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -174,15 +259,15 @@ pub enum EnvArg {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Exemple :\n  malo ssh exec --host dev-api --reason \"Vérifier disque\" -- uptime -- df -h"
+    after_help = "Exemples :\n  malo ssh exec --host dev-api -m \"Vérifier disque\" -- uptime -- df -h\n  malo ssh exec --host '#web,db-dev' -m \"Contrôle charge\" -- uptime"
 )]
 pub struct SshExecArgs {
-    /// Alias de l'hôte SSH déclaré.
+    /// Alias, préfixe unique ou sélecteur multi-hôtes (`#tag,alias2`, max 10 hôtes).
     #[arg(long)]
     pub host: String,
 
-    /// Motif déclaré par l'appelant (toujours affiché comme non vérifié).
-    #[arg(long, default_value = "")]
+    /// Motif déclaré par l'appelant (obligatoire hors terminal interactif ; affiché comme non vérifié).
+    #[arg(short = 'm', long, default_value = "")]
     pub reason: String,
 
     /// Refuse immédiatement si l'hôte SSH est absent au lieu d'ouvrir l'invite d'enregistrement.
@@ -194,12 +279,95 @@ pub struct SshExecArgs {
     pub mock_decision: Option<MockDecision>,
 
     /// Prévisualise les vérifications et les arguments SSH sans pop-up ni exécution.
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     pub dry_run: bool,
 
     /// Commandes atomiques séparées par `--` (max 5, max 1 000 caractères au total).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
     pub raw_args: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SshConnectArgs {
+    /// Alias ou préfixe unique de l'hôte SSH.
+    pub alias: String,
+    /// Motif déclaré par l'appelant (affiché comme non vérifié).
+    #[arg(short = 'm', long, default_value = "")]
+    pub reason: String,
+    /// Prévisualise la commande OpenSSH sans pop-up ni connexion.
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
+    /// Décision simulée pour tests automatisés.
+    #[arg(long, value_enum)]
+    pub mock_decision: Option<MockDecision>,
+}
+
+#[derive(Debug, Args)]
+pub struct SshPingArgs {
+    /// Sélecteur d'hôtes (`alias`, préfixe ou `#tag,alias2`) ; tous les hôtes si omis avec `--tag` absent.
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Filtre par tag (ex. `dev`).
+    #[arg(short = 't', long)]
+    pub tag: Option<String>,
+    /// Motif déclaré par l'appelant (affiché comme non vérifié).
+    #[arg(short = 'm', long, default_value = "")]
+    pub reason: String,
+    /// Prévisualise les sondes sans pop-up ni connexion réseau.
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
+    /// Décision simulée pour tests automatisés.
+    #[arg(long, value_enum)]
+    pub mock_decision: Option<MockDecision>,
+}
+
+#[derive(Debug, Args)]
+pub struct SshCpArgs {
+    /// Chemin source (local ou `alias:/chemin`).
+    pub src: String,
+    /// Chemin destination (local ou `alias:/chemin`).
+    pub dst: String,
+    /// Motif déclaré par l'appelant (affiché comme non vérifié).
+    #[arg(short = 'm', long, default_value = "")]
+    pub reason: String,
+    /// Prévisualise la commande `scp` sans pop-up ni transfert.
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
+    /// Décision simulée pour tests automatisés.
+    #[arg(long, value_enum)]
+    pub mock_decision: Option<MockDecision>,
+}
+
+#[derive(Debug, Args)]
+pub struct SshTunnelArgs {
+    /// Alias ou préfixe unique de l'hôte SSH (bloqué sur `prod`).
+    pub alias: String,
+    /// Spécification de port : `PORT`, `LOCAL:DISTANT` ou `LOCAL:HOTE:DISTANT` (lié à `127.0.0.1`).
+    pub spec: String,
+    /// Motif déclaré par l'appelant (affiché comme non vérifié).
+    #[arg(short = 'm', long, default_value = "")]
+    pub reason: String,
+    /// Prévisualise la commande de tunnel sans pop-up ni connexion.
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
+    /// Décision simulée pour tests automatisés.
+    #[arg(long, value_enum)]
+    pub mock_decision: Option<MockDecision>,
+}
+
+#[derive(Debug, Args)]
+pub struct SshCopyIdArgs {
+    /// Alias ou préfixe unique de l'hôte SSH (bloqué sur `prod`).
+    pub alias: String,
+    /// Motif déclaré par l'appelant (affiché comme non vérifié).
+    #[arg(short = 'm', long, default_value = "")]
+    pub reason: String,
+    /// Prévisualise la commande `ssh-copy-id` sans pop-up ni exécution.
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
+    /// Décision simulée pour tests automatisés.
+    #[arg(long, value_enum)]
+    pub mock_decision: Option<MockDecision>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

@@ -95,7 +95,8 @@ security_level = 1   # Borné à 1 | 2 | 3
 
 [guard]
 enabled = true
-timeout_seconds = 30     # Borné à 5..=120
+notify_before_popup = true # Déclenche d'abord une notification système native OS (zéro bouton, zéro fenêtre secondaire)
+timeout_seconds = 120    # Borné à 5..=300 (180 s par défaut sur les fenêtres de saisie secret/hôte)
 allow_ttl_seconds = 300  # Borné à 0..=900 (strictement en mémoire)
 exclusions = []          # Interdit : "/", "~", "**", chevauchement avec protected_dirs
 
@@ -173,9 +174,9 @@ Le champ `killswitch_path` n'est **jamais** configurable par `malo.toml` afin d'
 
 ---
 
-## 6. Filtre SSH déterministe (`malo ssh`)
+## 6. Gestionnaire & Filtre SSH déterministe (`malo ssh`, remplacement complet de `sshm`)
 
-`malo ssh` **ne lance jamais de shell local** et n'exécute jamais le binaire système `ssh` en mode `--dry-run` / `--mock-decision`. Lors d'une exécution réelle explicite ultérieure (hors tests automatisés), les arguments passeraient strictement avec les options avant `--` : `-o ClearAllForwardings=yes -o BatchMode=no -- <target>`.
+`malo ssh` **ne lance jamais de shell local** et n'exécute jamais le binaire système `ssh`/`scp`/`ssh-copy-id` en mode `--dry-run` / `--mock-decision`. Il couvre l'intégralité des opérations de gestionnaire SSH orienté agents IA : inventaire enrichi (`tags`, `description`, `jump_host` `-J` résolu récursivement avec détection de boucles, `identity_file` `-i`), sous-commandes `host add/list|ls/show/edit/remove|rm/request/import/export`, sélection multi-hôtes (`#tag,alias` et résolution par préfixe unique), `exec`, `connect`, `ping` parallèle, `cp` (`scp`), `tunnel` (strictement `127.0.0.1`), `copy-id` et `log`. En mode non interactif (agent IA sans TTY, hors `--dry-run`/`--mock-decision`), `--reason` (`-m`) est obligatoire. Lors d'une exécution réelle explicite après approbation humaine, les arguments sont construits de façon déterministe avant `--` (`-o ForwardAgent=no -o ClearAllForwardings=yes -o BatchMode=no`, `-p`, `-J`, `-i`).
 
 Avant tout affichage de pop-up (fail-closed) :
 1. Validation hôte : alias présent, `enum Environment { Dev, Staging, Prod }`, `target` valide (pas de `-` initial, espaces, `@` malformé, ni métacaractères).
