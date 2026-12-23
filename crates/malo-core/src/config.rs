@@ -296,6 +296,7 @@ pub fn default_file_rules() -> Vec<FileRule> {
         ("**/.npmrc", "Identifiants npm"),
         ("**/.pypirc", "Identifiants PyPI"),
         ("**/.git-credentials", "Identifiants Git"),
+        ("**/.config/gh/hosts.yml", "Identifiants GitHub CLI"),
         ("**/vault.enc.json", "Coffre à secrets chiffré"),
         ("**/vault.key", "Clé du coffre à secrets"),
     ];

@@ -106,10 +106,11 @@ actions = ["read", "write"]
 strict = true            # Défaut true si omis ; désactive allow_ttl_seconds
 label = "Dossier sensible"
 
-# Par défaut, 18 règles `[[guard.protected_files]]` sont pré-chargées (et préservées
+# Par défaut, 19 règles `[[guard.protected_files]]` sont pré-chargées (et préservées
 # automatiquement par défaut même si `[guard]` est personnalisé) : `.env`, `.env.*`,
 # `site_config.json`, `**/.ssh/id_*`, `**/*.pem`, `**/*.key`, `**/vault.key`,
-# `**/vault.enc.json`, `**/.aws/credentials`, `**/.kube/config`, `**/.git-credentials`, etc.
+# `**/vault.enc.json`, `**/.aws/credentials`, `**/.kube/config`, `**/.git-credentials`,
+# `**/.config/gh/hosts.yml`, etc.
 [[guard.protected_files]]
 glob = "**/.env"
 actions = ["read", "write"]

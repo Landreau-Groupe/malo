@@ -105,7 +105,7 @@ sequenceDiagram
 
 ### 4. Protection fichiers et dossiers (`malo guard`)
 
-- Protège à la fois des **dossiers centralisés** (`protected_dirs`) et **18 globs de fichiers sensibles** préconfigurés partout sur le disque (`**/.env`, `**/site_config.json`, `**/.ssh/id_*`, `**/*.pem`, `**/*.key`, `**/vault.key`, `**/vault.enc.json`, `**/.git-credentials`, etc.).
+- Protège à la fois des **dossiers centralisés** (`protected_dirs`) et **19 globs de fichiers sensibles** préconfigurés partout sur le disque (`**/.env`, `**/site_config.json`, `**/.ssh/id_*`, `**/*.pem`, `**/*.key`, `**/vault.key`, `**/vault.enc.json`, `**/.git-credentials`, `**/.config/gh/hosts.yml`, etc.).
 - Canonisation stricte des chemins (résolution symlinks, `..`, noms courts 8.3 Windows) avant évaluation.
 
 ### 5. Gouvernance multi-agents et contrôle d'intégrité (`malo init` / `malo check`)
