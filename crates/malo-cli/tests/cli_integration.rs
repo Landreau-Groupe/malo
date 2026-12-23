@@ -1938,6 +1938,8 @@ fn redteam_10_agent_cli_and_git_regressions() -> TestResult {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("SESSIONNAME")
+        .env_remove("__CF_USER_TEXT_ENCODING")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

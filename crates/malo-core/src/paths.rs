@@ -754,4 +754,22 @@ mod tests {
         assert!(canonicalize_best_effort(&a, OsPathFlavor::Linux).is_err());
         Ok(())
     }
+
+    #[test]
+    fn detects_case_insensitive_mounts_from_mountinfo() {
+        let sample = "\
+22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+45 22 0:42 / /mnt/c rw,noatime - 9p C:\\\\ rw,aname=drvfs
+46 22 0:43 / /media/usb\\040drive rw - vfat /dev/sdb1 rw
+";
+        assert!(!is_case_insensitive_in_mountinfo(
+            "/home/alice/.env",
+            sample
+        ));
+        assert!(is_case_insensitive_in_mountinfo("/mnt/c/proj/.ENV", sample));
+        assert!(is_case_insensitive_in_mountinfo(
+            "/media/usb drive/.ENV",
+            sample
+        ));
+    }
 }

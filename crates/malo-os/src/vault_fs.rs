@@ -431,10 +431,7 @@ pub fn read_secret_from_stdin(from_pipe: bool) -> Result<Zeroizing<String>> {
     }
     #[cfg(windows)]
     {
-        loop {
-            let Some(slot) = byte.get_mut(0) else {
-                break;
-            };
+        while let Some(slot) = byte.get_mut(0) {
             let n = crate::windows::read_stdin_byte_unbuffered(slot)?;
             if n == 0 || (!from_pipe && byte.as_slice() == b"\n") {
                 break;
