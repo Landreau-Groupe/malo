@@ -2,11 +2,45 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+const ROOT_AFTER_HELP: &str = "\
+Guide express pour agents IA (autonome en un seul appel) :
+  1. Découvrir sans déranger l'utilisateur (lecture seule, zéro notification) :
+       malo ssh host list            Lister les hôtes SSH déclarés (alias, profils, tags)
+       malo vault list               Lister les secrets disponibles (noms/variables, jamais les valeurs)
+       malo status                   Vérifier le niveau actif et l'état de l'audit
+
+  2. Exécuter des actions encadrées (toujours indiquer -m / --reason clair) :
+       malo ssh exec --host <alias|#tag> -m \"<pourquoi>\" -- <cmd>
+       malo ssh cp|tunnel|ping|connect ... -m \"<pourquoi>\"
+       malo vault exec --secret <nom>[=<VAR>] -m \"<pourquoi>\" -- <cmd>
+       malo vault request --name <nom> -m \"<pourquoi>\"
+       malo check --staged
+
+  3. Ressource manquante (hôte SSH ou secret absent) :
+       `malo ssh exec` / `malo vault exec` (ou `ssh host request` / `vault request`)
+       ouvrent automatiquement une fenêtre sécurisée pour l'utilisateur.
+       Ne jamais demander de secret dans le chat ni lire `.env`, `site_config.json` ou `~/.ssh/*`.
+
+  4. Tester sans déranger :
+       Ajouter `--dry-run` (`-n`) pour valider filtres et arguments sans notification ni fenêtre.
+
+Codes retour :
+  0  Succès ou action autorisée
+  1  Bloqué par un filtre déterministe ou alerte de sécurité (`check`, `ssh`, `vault`, `guard`)
+  2  Erreur de configuration, d'arguments ou d'environnement
+  3  Refus humain explicite, notification/fenêtre ignorée ou délai expiré
+
+Règle anti-nuisance :
+  Toujours préciser un `-m` / `--reason` honnête expliquant le pourquoi de la demande.
+  Sur un code retour `3`, ne JAMAIS relancer en boucle : suivre `[DIRECTIVE AGENT IA]`
+  sur `stderr` (continuer une autre tâche indépendante ou attendre que l'utilisateur soit prêt).";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "malo",
     version,
-    about = "Suite SI locale déterministe : gouvernance IA, intégrité, garde SSH et protection fichiers (zéro IA, zéro réseau sortant)."
+    about = "Suite SI locale déterministe : gouvernance IA, intégrité, garde SSH, coffre à secrets et protection fichiers (zéro IA, zéro réseau sortant).",
+    after_help = ROOT_AFTER_HELP
 )]
 pub struct Cli {
     /// Force le mode portable (configurations et journaux stockés à côté de l'exécutable).
@@ -563,7 +597,7 @@ pub enum VaultSubcommand {
         #[arg(long)]
         env_var: Option<String>,
         /// Motif déclaré par l'appelant (affiché comme non vérifié).
-        #[arg(long, default_value = "")]
+        #[arg(short = 'm', long, default_value = "")]
         reason: String,
         /// Décision simulée pour tests automatisés (aucun pop-up ouvert).
         #[arg(long, value_enum)]
@@ -583,7 +617,7 @@ pub enum SecretKindArg {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Exemples :\n  malo vault exec --secret github-token=GH_TOKEN -- gh run list\n  malo vault exec --secret api-a --secret api-b=KEY_B -- curl https://api.exemple.test"
+    after_help = "Exemples :\n  malo vault exec --secret github-token=GH_TOKEN -m \"Lister la CI\" -- gh run list\n  malo vault exec --secret api-a --secret api-b=KEY_B -m \"Test API\" -n -- curl https://api.exemple.test"
 )]
 pub struct VaultExecArgs {
     /// Secret à injecter (`nom` ou `nom=VAR_ENV`) ; drapeau répétable jusqu'à 5 fois.
@@ -591,7 +625,7 @@ pub struct VaultExecArgs {
     pub secrets: Vec<String>,
 
     /// Motif déclaré par l'appelant (toujours affiché comme non vérifié).
-    #[arg(long, default_value = "")]
+    #[arg(short = 'm', long, default_value = "")]
     pub reason: String,
 
     /// Refuse immédiatement si un secret est absent du coffre au lieu d'ouvrir le pop-up de saisie.
@@ -603,7 +637,7 @@ pub struct VaultExecArgs {
     pub mock_decision: Option<MockDecision>,
 
     /// Prévisualise les vérifications sans déchiffrement, sans pop-up et sans exécution.
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     pub dry_run: bool,
 
     /// Commande exécutée directement par `argv` (jamais via un shell).

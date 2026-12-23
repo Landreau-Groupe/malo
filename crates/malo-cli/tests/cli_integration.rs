@@ -1617,3 +1617,65 @@ fn ssh_sshm_parity_hosts_multihost_cp_tunnel_ping_connect_import_export_and_log(
     assert!(stdout_str(&ssh_log).contains("ssh_connect_mock"));
     Ok(())
 }
+
+#[test]
+fn root_help_is_self_contained_for_ai_agents_and_vault_accepts_short_m_and_n() -> TestResult {
+    let help = Command::new(malo_bin()).arg("--help").output()?;
+    assert_eq!(help.status.code(), Some(0), "{}", stderr_str(&help));
+    let out = stdout_str(&help);
+    for required in [
+        "malo ssh host list",
+        "malo vault list",
+        "malo status",
+        "malo ssh exec",
+        "malo vault exec",
+        "malo vault request",
+        "malo check --staged",
+        "--dry-run",
+        "Codes retour",
+        "[DIRECTIVE AGENT IA]",
+        "relancer en boucle",
+    ] {
+        assert!(
+            out.contains(required),
+            "malo --help doit mentionner '{required}'"
+        );
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("malo").join("malo.toml");
+    set_vault_secret_via_stdin(&cfg, "demo-tok", "tok_synth_ShortMTest_2026!")?;
+
+    let v_req = run_malo(
+        &cfg,
+        &[
+            "vault",
+            "request",
+            "--name",
+            "other-tok",
+            "-m",
+            "Motif court",
+            "--mock-decision",
+            "deny",
+        ],
+    )?;
+    assert_eq!(v_req.status.code(), Some(3), "{}", stderr_str(&v_req));
+
+    let v_exec = run_malo(
+        &cfg,
+        &[
+            "vault",
+            "exec",
+            "--secret",
+            "demo-tok=DEMO_TOK",
+            "-m",
+            "Vérification sans déranger",
+            "-n",
+            "--",
+            "curl",
+            "https://example.invalid",
+        ],
+    )?;
+    assert_eq!(v_exec.status.code(), Some(0), "{}", stderr_str(&v_exec));
+    Ok(())
+}
