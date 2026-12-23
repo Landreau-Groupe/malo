@@ -525,8 +525,23 @@ const BLOCKED_ENV_EXACT: &[&str] = &[
     "JDK_JAVA_OPTIONS",
     "GCONV_PATH",
     "GLIBC_TUNABLES",
+    "LOCPATH",
+    "NLSPATH",
+    "HOSTALIASES",
+    "TZDIR",
     "RUSTC_WRAPPER",
     "RUSTFLAGS",
+    "RUSTDOCFLAGS",
+    "GOFLAGS",
+    "GOENV",
+    "GOPATH",
+    "GOCACHE",
+    "CC",
+    "CXX",
+    "CFLAGS",
+    "LDFLAGS",
+    "MAKEFLAGS",
+    "GNUMAKEFLAGS",
     "GIT_SSH",
     "GIT_SSH_COMMAND",
     "GIT_EXEC_PATH",
@@ -541,6 +556,16 @@ const BLOCKED_ENV_EXACT: &[&str] = &[
     "GIT_RECEIVE_PACK",
     "GIT_DIR",
     "GIT_WORK_TREE",
+    "GIT_CONFIG",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GH_CONFIG_DIR",
+    "GH_EDITOR",
+    "GH_PAGER",
+    "GH_BROWSER",
+    "GH_HOST",
+    "GH_DEBUG",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
@@ -584,6 +609,10 @@ const BLOCKED_ENV_PREFIXES: &[&str] = &[
     "PYTHON",
     "CARGO_",
     "GIT_CONFIG_",
+    "GIT_TRACE",
+    "GIT_SSL_",
+    "OPENSSL_",
+    "CURL_",
     "XDG_",
     "DBUS_",
     "MALO_",
@@ -690,6 +719,23 @@ const BLOCKED_VAULT_BINARIES: &[&str] = &[
     "find",
     "tar",
     "make",
+    "gcc",
+    "g++",
+    "cc",
+    "c++",
+    "clang",
+    "clang++",
+    "rustc",
+    "cargo",
+    "go",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "cp",
+    "ln",
+    "install",
+    "mv",
     "vim",
     "nvim",
     "vi",
@@ -857,8 +903,22 @@ fn is_dynamic_loader_binary(base: &str) -> bool {
         || (base.starts_with("ld-") && base.contains(".so"))
 }
 
+fn is_blocked_compiler_binary(base: &str) -> bool {
+    base.ends_with("-gcc")
+        || base.contains("-gcc-")
+        || base.ends_with("-g++")
+        || base.contains("-g++-")
+        || base.starts_with("gcc-")
+        || base.starts_with("g++-")
+        || base.starts_with("clang")
+        || is_versioned_prefix(base, "gcc")
+        || is_versioned_prefix(base, "g++")
+        || is_versioned_prefix(base, "go")
+}
+
 /// Validates a single binary name or canonical path against the anti-exfiltration blocklist
-/// (normalizing `.exe`/`.com` and rejecting Windows script wrappers, dynamic loaders, and versioned interpreters).
+/// (normalizing `.exe`/`.com` and rejecting Windows script wrappers, dynamic loaders, compilers,
+/// and versioned interpreters).
 ///
 /// # Errors
 /// Returns `MaloError::Vault` if the binary is forbidden.
@@ -866,6 +926,7 @@ pub fn validate_vault_exec_binary_name(raw_bin: &str) -> Result<String> {
     let base = normalize_binary_basename(raw_bin)?;
     if BLOCKED_VAULT_BINARIES.contains(&base.as_str())
         || is_blocked_versioned_binary(&base)
+        || is_blocked_compiler_binary(&base)
         || is_dynamic_loader_binary(&base)
     {
         return Err(MaloError::Vault(format!(
@@ -931,13 +992,23 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
                     | "--experimental-loader"
                     | "--preload"
                     | "--interactive"
+                    | "--inspect"
+                    | "--inspect-brk"
+                    | "--inspect-wait"
+                    | "--inspect-port"
+                    | "--env-file"
             ) || arg.starts_with("--eval=")
                 || arg.starts_with("--print=")
                 || arg.starts_with("--require=")
                 || arg.starts_with("--import=")
                 || arg.starts_with("--loader=")
                 || arg.starts_with("--experimental-loader=")
-                || arg.starts_with("--preload=");
+                || arg.starts_with("--preload=")
+                || arg.starts_with("--inspect=")
+                || arg.starts_with("--inspect-brk=")
+                || arg.starts_with("--inspect-wait=")
+                || arg.starts_with("--inspect-port=")
+                || arg.starts_with("--env-file=");
             if blocked_long || short_flag_cluster_has_any(arg, b"epri") {
                 return Err(MaloError::Vault(format!(
                     "exécution inline/module '{arg}' sur '{base}' interdite avec injection de secrets"
@@ -977,35 +1048,137 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
 }
 
 fn validate_git_args(rest: &[String]) -> Result<()> {
+    if crate::ssh::git_has_exec_override(rest) {
+        return Err(MaloError::Vault(
+            "option ou sous-commande git dangereuse interdite avec injection de secrets".to_owned(),
+        ));
+    }
     for arg in rest {
-        let bad = matches!(
-            arg.as_str(),
-            "-c" | "-C"
-                | "-u"
-                | "--config"
-                | "--config-env"
-                | "--exec"
-                | "--exec-path"
-                | "--upload-pack"
-                | "--receive-pack"
-                | "--git-dir"
-                | "--work-tree"
-        ) || arg.starts_with("-c")
-            || arg.starts_with("-C")
-            || arg.starts_with("-u")
-            || arg.starts_with("--config=")
+        let bad = matches!(arg.as_str(), "--config-env" | "--exec-path")
             || arg.starts_with("--config-env=")
-            || arg.starts_with("--exec=")
-            || arg.starts_with("--exec-path=")
-            || arg.starts_with("--upload-pack=")
-            || arg.starts_with("--receive-pack=")
-            || arg.starts_with("--git-dir=")
-            || arg.starts_with("--work-tree=");
+            || arg.starts_with("--exec-path=");
         if bad {
             return Err(MaloError::Vault(format!(
                 "option git dangereuse '{arg}' interdite avec injection de secrets"
             )));
         }
+    }
+    Ok(())
+}
+
+fn validate_curl_args(rest: &[String]) -> Result<()> {
+    for arg in rest {
+        let lower = arg.to_ascii_lowercase();
+        let blocked_long = matches!(
+            lower.as_str(),
+            "-:" | "--config"
+                | "--libcurl"
+                | "--trace"
+                | "--trace-ascii"
+                | "--trace-config"
+                | "--dump-header"
+                | "--stderr"
+                | "--output"
+                | "--output-dir"
+                | "--remote-name"
+                | "--remote-name-all"
+                | "--upload-file"
+                | "--next"
+                | "--cookie-jar"
+                | "--write-out"
+        ) || lower.starts_with("--config=")
+            || lower.starts_with("--expand-")
+            || lower.starts_with("--libcurl=")
+            || lower.starts_with("--trace=")
+            || lower.starts_with("--trace-ascii=")
+            || lower.starts_with("--trace-config=")
+            || lower.starts_with("--dump-header=")
+            || lower.starts_with("--stderr=")
+            || lower.starts_with("--output=")
+            || lower.starts_with("--output-dir=")
+            || lower.starts_with("--remote-name")
+            || lower.starts_with("--upload-file=")
+            || lower.starts_with("--cookie-jar=")
+            || lower.starts_with("--write-out=");
+        if blocked_long || short_flag_cluster_has_any(arg, b"KoOTDcw") {
+            return Err(MaloError::Vault(format!(
+                "option curl dangereuse '{arg}' interdite avec injection de secrets"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_gh_args(rest: &[String]) -> Result<()> {
+    const SAFE_GH_SUBCOMMANDS: &[&str] = &[
+        "api", "run", "workflow", "pr", "issue", "release", "repo", "status", "search", "cache",
+        "label", "ruleset", "project",
+    ];
+    let first_sub = rest
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str);
+    if let Some(sub) = first_sub
+        && !SAFE_GH_SUBCOMMANDS.contains(&sub)
+    {
+        return Err(MaloError::Vault(format!(
+            "sous-commande gh '{sub}' interdite avec injection de secrets (liste blanche stricte)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_container_args(rest: &[String]) -> Result<()> {
+    for arg in rest {
+        let lower = arg.to_ascii_lowercase();
+        let blocked = matches!(
+            lower.as_str(),
+            "run"
+                | "exec"
+                | "create"
+                | "build"
+                | "buildx"
+                | "compose"
+                | "unshare"
+                | "cp"
+                | "export"
+                | "save"
+                | "load"
+                | "commit"
+                | "attach"
+                | "debug"
+                | "-v"
+                | "--volume"
+                | "--mount"
+                | "-e"
+                | "--env"
+                | "--env-file"
+                | "--privileged"
+                | "--entrypoint"
+        ) || lower.starts_with("--volume=")
+            || lower.starts_with("--mount=")
+            || lower.starts_with("--env=")
+            || lower.starts_with("--env-file=")
+            || lower.starts_with("--entrypoint=")
+            || short_flag_cluster_has_any(arg, b"ve");
+        if blocked {
+            return Err(MaloError::Vault(format!(
+                "sous-commande/option conteneur '{arg}' interdite avec injection de secrets"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_tool_specific_args(base: &str, rest: &[String]) -> Result<()> {
+    validate_interpreter_args(base, rest)?;
+    match base {
+        "git" => validate_git_args(rest)?,
+        "curl" => validate_curl_args(rest)?,
+        "gh" => validate_gh_args(rest)?,
+        "docker" | "podman" | "docker-compose" | "podman-compose" | "nerdctl" | "ctr"
+        | "crictl" => validate_container_args(rest)?,
+        _ => {}
     }
     Ok(())
 }
@@ -1052,17 +1225,11 @@ pub fn validate_vault_exec_with_resolved_binary(
     };
     let rest = argv.get(1..).unwrap_or(&[]);
     let base_argv = validate_vault_exec_binary_name(first)?;
-    validate_interpreter_args(&base_argv, rest)?;
-    if base_argv == "git" {
-        validate_git_args(rest)?;
-    }
+    validate_tool_specific_args(&base_argv, rest)?;
 
     if let Some(resolved) = resolved_binary {
         let base_real = validate_vault_exec_binary_name(resolved)?;
-        validate_interpreter_args(&base_real, rest)?;
-        if base_real == "git" {
-            validate_git_args(rest)?;
-        }
+        validate_tool_specific_args(&base_real, rest)?;
     }
     for arg in rest {
         let lower = arg.to_ascii_lowercase();
@@ -1082,8 +1249,10 @@ fn is_high_risk_binary(raw: &str) -> bool {
         "curl"
             | "wget"
             | "git"
+            | "gh"
             | "docker"
             | "podman"
+            | "nerdctl"
             | "kubectl"
             | "terraform"
             | "ansible"
@@ -1155,21 +1324,72 @@ fn encode_base64(input: &[u8], alphabet: &[u8; 64], pad: bool) -> Zeroizing<Stri
     out
 }
 
-fn percent_encode_ascii(input: &str, hex_table: &[u8; 16]) -> Zeroizing<String> {
-    let cap: usize = input
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                1
-            } else {
-                3
+fn encode_base32_interior(input: &[u8]) -> Zeroizing<String> {
+    const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let full_chars = input.len().saturating_mul(8) / 5;
+    let mut out = Zeroizing::new(String::with_capacity(full_chars));
+    let mut acc = 0_u32;
+    let mut bits = 0_u32;
+    for &b in input {
+        acc = (acc << 8) | u32::from(b);
+        bits = bits.saturating_add(8);
+        while bits >= 5 {
+            bits = bits.saturating_sub(5);
+            let idx = usize::try_from((acc >> bits) & 0x1f).unwrap_or(0);
+            if let Some(&ch) = B32.get(idx) {
+                out.push(char::from(ch));
             }
-        })
-        .sum();
+        }
+    }
+    out
+}
+
+fn push_b64_shifted_interiors(
+    bytes: &[u8],
+    alphabet: &[u8; 64],
+    variants: &mut Vec<Zeroizing<String>>,
+) {
+    // Only generate phase-shifted interior substrings for secrets >= 6 bytes to avoid short false positives.
+    if bytes.len() < 6 {
+        return;
+    }
+    for shift in 0_usize..=2 {
+        let mut padded = Zeroizing::new(Vec::with_capacity(shift.saturating_add(bytes.len())));
+        padded.resize(shift, 0_u8);
+        padded.extend_from_slice(bytes);
+        let encoded = encode_base64(&padded, alphabet, false);
+        let start = match shift {
+            0 => 0,
+            1 => 2,
+            _ => 3,
+        };
+        let end = padded.len().saturating_mul(8) / 6;
+        if end > start
+            && end.saturating_sub(start) >= 6
+            && let Some(slice) = encoded.get(start..end)
+            && !variants.iter().any(|e| e.as_str() == slice)
+        {
+            variants.push(Zeroizing::new(slice.to_owned()));
+        }
+    }
+}
+
+fn percent_encode_ascii(
+    input: &str,
+    hex_table: &[u8; 16],
+    keep_slash: bool,
+    space_as_plus: bool,
+) -> Zeroizing<String> {
+    let cap: usize = input.len().saturating_mul(3);
     let mut out = Zeroizing::new(String::with_capacity(cap));
     for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (keep_slash && b == b'/')
+        {
             out.push(char::from(b));
+        } else if space_as_plus && b == b' ' {
+            out.push('+');
         } else {
             out.push('%');
             let hi = usize::from(b >> 4);
@@ -1222,6 +1442,16 @@ fn json_escape_secret(input: &str, escape_slash: bool) -> Zeroizing<String> {
     out
 }
 
+fn push_unique_variant(variants: &mut Vec<Zeroizing<String>>, candidate: Zeroizing<String>) {
+    if candidate.len() >= 4
+        && !variants
+            .iter()
+            .any(|existing| existing.as_str() == candidate.as_str())
+    {
+        variants.push(candidate);
+    }
+}
+
 fn build_scrub_variants(value: &str) -> Vec<Zeroizing<String>> {
     const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -1238,8 +1468,12 @@ fn build_scrub_variants(value: &str) -> Vec<Zeroizing<String>> {
             encode_base64(bytes, B64_STD, true),
             encode_base64(bytes, B64_STD, false),
             encode_base64(bytes, B64_URL, false),
-            percent_encode_ascii(value, HEX_UP),
-            percent_encode_ascii(value, HEX_LO),
+            percent_encode_ascii(value, HEX_UP, false, false),
+            percent_encode_ascii(value, HEX_LO, false, false),
+            percent_encode_ascii(value, HEX_UP, true, false),
+            percent_encode_ascii(value, HEX_LO, true, false),
+            percent_encode_ascii(value, HEX_UP, false, true),
+            percent_encode_ascii(value, HEX_LO, false, true),
             json_escape_secret(value, false),
             json_escape_secret(value, true),
             hex_lo,
@@ -1247,21 +1481,123 @@ fn build_scrub_variants(value: &str) -> Vec<Zeroizing<String>> {
             rev,
         ];
         for v in candidates {
-            if v.len() >= 4
-                && !variants
-                    .iter()
-                    .any(|existing| existing.as_str() == v.as_str())
-            {
-                variants.push(v);
+            push_unique_variant(&mut variants, v);
+        }
+        push_b64_shifted_interiors(bytes, B64_STD, &mut variants);
+        push_b64_shifted_interiors(bytes, B64_URL, &mut variants);
+        if bytes.len() >= 6 {
+            let b32_up = encode_base32_interior(bytes);
+            let b32_lo = Zeroizing::new(b32_up.to_ascii_lowercase());
+            push_unique_variant(&mut variants, b32_up);
+            push_unique_variant(&mut variants, b32_lo);
+        }
+        if value.contains('\n') {
+            let crlf = Zeroizing::new(value.replace("\r\n", "\n").replace('\n', "\r\n"));
+            push_unique_variant(&mut variants, crlf);
+            for line in value.lines() {
+                let t = line.trim();
+                if t.len() >= 8 && !t.starts_with("-----BEGIN ") && !t.starts_with("-----END ") {
+                    push_unique_variant(&mut variants, Zeroizing::new(t.to_owned()));
+                }
             }
         }
     }
     variants
 }
 
-/// Scrubs raw, Base64 (standard/unpadded/URL-safe), percent-encoded (upper/lower),
-/// JSON-escaped (standard and `\/`), hex (lower/upper), and reversed forms of every injected
-/// secret in a **single non-overlapping leftmost-longest pass** over `input`.
+fn is_b64_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'=')
+}
+
+/// Scrubs Base64-encoded secrets even when wrapped across lines (e.g. 64/76-column MIME/PEM wraps).
+fn scrub_wrapped_base64_pass(
+    data: &[u8],
+    patterns: &[(usize, Zeroizing<String>)],
+    markers: &[Vec<u8>],
+    redacted_flags: &mut [bool],
+) -> Option<Vec<u8>> {
+    if !data.contains(&b'\n') && !data.contains(&b'\r') {
+        return None;
+    }
+    let b64_patterns: Vec<(usize, &[u8])> = patterns
+        .iter()
+        .filter(|(_, pat)| pat.len() >= 8 && pat.bytes().all(is_b64_char))
+        .map(|(sec_idx, pat)| (*sec_idx, pat.as_bytes()))
+        .collect();
+    if b64_patterns.is_empty() {
+        return None;
+    }
+
+    let mut stripped: Vec<u8> = Vec::with_capacity(data.len());
+    let mut orig_idx: Vec<usize> = Vec::with_capacity(data.len());
+    for (idx, &b) in data.iter().enumerate() {
+        if matches!(b, b'\r' | b'\n') {
+            continue;
+        }
+        stripped.push(b);
+        orig_idx.push(idx);
+    }
+
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut pos = 0_usize;
+    while pos < stripped.len() {
+        let mut matched: Option<(usize, usize)> = None;
+        for &(sec_idx, pat) in &b64_patterns {
+            if stripped
+                .get(pos..)
+                .is_some_and(|rest| rest.starts_with(pat))
+            {
+                matched = Some((sec_idx, pat.len()));
+                break;
+            }
+        }
+        if let Some((sec_idx, mlen)) = matched
+            && let (Some(&o_start), Some(&o_end_incl)) = (
+                orig_idx.get(pos),
+                orig_idx.get(pos.saturating_add(mlen).saturating_sub(1)),
+            )
+        {
+            let o_end = o_end_incl.saturating_add(1);
+            if data
+                .get(o_start..o_end)
+                .is_some_and(|s| s.contains(&b'\n') || s.contains(&b'\r'))
+            {
+                spans.push((o_start, o_end, sec_idx));
+                if let Some(flag) = redacted_flags.get_mut(sec_idx) {
+                    *flag = true;
+                }
+            }
+            pos = pos.saturating_add(mlen);
+        } else {
+            pos = pos.saturating_add(1);
+        }
+    }
+
+    if spans.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut cursor = 0_usize;
+    for (start, end, sec_idx) in spans {
+        if start >= cursor {
+            if let Some(chunk) = data.get(cursor..start) {
+                out.extend_from_slice(chunk);
+            }
+            if let Some(marker) = markers.get(sec_idx) {
+                out.extend_from_slice(marker);
+            }
+            cursor = end;
+        }
+    }
+    if let Some(tail) = data.get(cursor..) {
+        out.extend_from_slice(tail);
+    }
+    Some(out)
+}
+
+/// Scrubs raw, Base64 (standard/unpadded/URL-safe/3-phase-shifted/line-wrapped), Base32,
+/// percent-encoded (upper/lower, safe `/`, `+` spaces), JSON-escaped (standard and `\/`),
+/// hex (lower/upper), reversed, and multi-line CRLF/per-line forms of every injected secret.
 /// Never re-scans inserted `[MALO-SECRET-MASQUÉ:...]` markers (zero amplification / corruption),
 /// prioritizes longer superstring secrets first, and returns `Cow::Borrowed` with zero allocation
 /// when nothing matches.
@@ -1337,6 +1673,22 @@ pub fn scrub_secrets_from_bytes<'a>(
         }
     }
 
+    let primary: Cow<'a, [u8]> = match out {
+        Some(mut buf) => {
+            buf.extend_from_slice(input.get(last_copy..).unwrap_or(&[]));
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    };
+
+    let final_bytes = if let Some(wrapped) =
+        scrub_wrapped_base64_pass(primary.as_ref(), &patterns, &markers, &mut redacted_flags)
+    {
+        Cow::Owned(wrapped)
+    } else {
+        primary
+    };
+
     let redacted_names: Vec<String> = secrets
         .iter()
         .enumerate()
@@ -1349,13 +1701,7 @@ pub fn scrub_secrets_from_bytes<'a>(
         })
         .collect();
 
-    match out {
-        Some(mut buf) => {
-            buf.extend_from_slice(input.get(last_copy..).unwrap_or(&[]));
-            (Cow::Owned(buf), redacted_names)
-        }
-        None => (Cow::Borrowed(input), redacted_names),
-    }
+    (final_bytes, redacted_names)
 }
 
 #[cfg(test)]
@@ -1369,6 +1715,7 @@ mod tests {
         let key = [0x42_u8; 32];
         let nonce1 = [0x11_u8; 12];
         let nonce2 = [0x22_u8; 12];
+        let synth = ["sk-", "synthetic-test-value-9999"].concat();
         let mut vault = VaultFile::default();
         let meta = vault.upsert_secret(
             &key,
@@ -1377,7 +1724,7 @@ mod tests {
             SecretKind::ApiKey,
             None,
             "Clé de test synthétique",
-            "sk-synthetic-test-value-9999",
+            &synth,
         )?;
         assert_eq!(meta.env_var_default, "OPENAI_KEY");
         assert!(meta.fingerprint.starts_with("keyed:"));
@@ -1388,15 +1735,15 @@ mod tests {
         assert_eq!(unkeyed_secret_fingerprint("short"), "redacted");
 
         let plain = vault.get_decrypted(&key, "openai-key")?;
-        assert_eq!(plain.as_str(), "sk-synthetic-test-value-9999");
+        assert_eq!(plain.as_str(), synth.as_str());
 
         // JSON serialization must NEVER contain plaintext.
         let json = vault.to_json_string()?;
-        assert!(!json.contains("sk-synthetic-test-value-9999"));
+        assert!(!json.contains(synth.as_str()));
         let reloaded = VaultFile::from_json_str(&json)?;
         assert_eq!(
             reloaded.get_decrypted(&key, "openai-key")?.as_str(),
-            "sk-synthetic-test-value-9999"
+            synth.as_str()
         );
 
         // Wrong key fails AEAD authentication.

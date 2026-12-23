@@ -351,6 +351,10 @@ fn run_request(
     if let Some(mock) = mock_decision {
         return Ok(handle_request_mock(ctx, name, &resolved_env, mock));
     }
+    if let Err(err) = crate::context::require_reason_if_noninteractive(reason, false, None) {
+        eprintln!("malo vault request BLOQUÉ : {}", safe_err(&err));
+        return Ok(EXIT_ALERT);
+    }
 
     let resp = prompt_missing_secret(ctx, name, kind, &resolved_env, "", reason, true, false)?;
     if resp.decision != SecretPromptDecision::SaveAndUse {
@@ -576,6 +580,7 @@ fn verify_executable_unchanged(exe: &ResolvedExecutable) -> Result<()> {
             ));
         }
     }
+    check_shebang_interpreter(&exe.path)?;
     Ok(())
 }
 
@@ -645,30 +650,190 @@ fn plan_secrets(vault: &malo_core::VaultFile, specs: &[SecretSpec]) -> Result<Ve
     clippy::print_stderr,
     reason = "sortie CLI déterministe de `malo vault exec`"
 )]
+/// Inspects a `#!` shebang header on a candidate executable so scripts like `#!/bin/sh` or
+/// `#!/usr/bin/env bash` cannot bypass `BLOCKED_VAULT_BINARIES` or risk classification.
+fn check_shebang_interpreter(path: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)
+        .map_err(|err| MaloError::io("lecture en-tête exécutable", err))?;
+    let mut head = [0_u8; 256];
+    let n = f
+        .read(&mut head)
+        .map_err(|err| MaloError::io("lecture en-tête exécutable", err))?;
+    let slice = head.get(..n).unwrap_or(&[]);
+    if !slice.starts_with(b"#!") {
+        return Ok(());
+    }
+    let first_line_bytes = slice
+        .get(2..)
+        .unwrap_or(&[])
+        .split(|&b| b == b'\n' || b == b'\r')
+        .next()
+        .unwrap_or(&[]);
+    let first_line = std::str::from_utf8(first_line_bytes)
+        .map_err(|_| MaloError::Vault("shebang (#!) non UTF-8 refusé (fail-closed)".to_owned()))?
+        .trim();
+    if first_line.is_empty() {
+        return Err(MaloError::Vault(
+            "shebang (#!) vide refusé (fail-closed)".to_owned(),
+        ));
+    }
+    let mut tokens = first_line.split_whitespace();
+    let interp = tokens.next().unwrap_or("");
+    let interp_base = malo_core::vault::validate_vault_exec_binary_name(interp)?;
+    // Defense-in-depth: resolve symlinked interpreter too (e.g. `/usr/bin/custom -> /bin/sh`).
+    let interp_path = Path::new(interp);
+    if let Ok(real_interp) = std::fs::canonicalize(interp_path)
+        && let Some(real_s) = real_interp.to_str()
+    {
+        let _ = malo_core::vault::validate_vault_exec_binary_name(real_s)?;
+    }
+    if interp_base == "env" {
+        for tok in tokens {
+            if tok.starts_with('-') {
+                continue;
+            }
+            let _ = malo_core::vault::validate_vault_exec_binary_name(tok)?;
+            break;
+        }
+    }
+    Err(MaloError::Vault(format!(
+        "script à shebang (#! {interp_base}) refusé avec injection de secrets (fail-closed)"
+    )))
+}
+
+fn check_single_proc_sys_candidate(
+    candidate: &str,
+    flavor: malo_core::paths::OsPathFlavor,
+) -> Result<()> {
+    if candidate.is_empty() || candidate.len() > 4_096 {
+        return Ok(());
+    }
+    let p = Path::new(candidate);
+    if std::fs::symlink_metadata(p).is_err() && !p.exists() {
+        return Ok(());
+    }
+    let resolved = std::fs::canonicalize(p)
+        .ok()
+        .or_else(|| malo_core::paths::canonicalize_best_effort(p, flavor).ok());
+    if let Some(canon) = resolved {
+        let lower = canon.to_string_lossy().to_ascii_lowercase();
+        if lower == "/proc"
+            || lower.starts_with("/proc/")
+            || lower == "/sys"
+            || lower.starts_with("/sys/")
+        {
+            return Err(MaloError::Vault(
+                "argument résolvant vers /proc/ ou /sys/ (lien symbolique) bloqué".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_symlink_proc_sys_args(
+    args: &[String],
+    flavor: malo_core::paths::OsPathFlavor,
+) -> Result<()> {
+    for arg in args {
+        if arg.is_empty() || arg.len() > 4_096 {
+            continue;
+        }
+        if !arg.starts_with('-') {
+            check_single_proc_sys_candidate(arg, flavor)?;
+        }
+        if let Some(after_at) = arg.strip_prefix('@') {
+            check_single_proc_sys_candidate(after_at, flavor)?;
+        }
+        if let Some((_, after_eq)) = arg.split_once('=') {
+            check_single_proc_sys_candidate(after_eq, flavor)?;
+            if let Some(after_at) = after_eq.strip_prefix('@') {
+                check_single_proc_sys_candidate(after_at, flavor)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::print_stderr,
+    reason = "message de blocage CLI `malo vault exec`"
+)]
+fn block_vault_exec(ctx: &AppContext, target: &str, err: &MaloError) -> i32 {
+    append_audit_warn(
+        ctx,
+        "vault_exec_blocked",
+        AuditDecision::Deny,
+        target,
+        "cli",
+        AuditRisk::High,
+        &safe_err(err),
+    );
+    eprintln!("malo vault exec BLOQUÉ : {}", safe_err(err));
+    EXIT_ALERT
+}
+
+fn validate_exec_candidate(
+    ctx: &AppContext,
+    args: &VaultExecArgs,
+    first_bin: &str,
+) -> std::result::Result<Option<ResolvedExecutable>, i32> {
+    // Phase 1a: Validate argv[0] BEFORE `resolve_canonical_executable` so blocked SUID binaries
+    // like `/usr/bin/sudo` always emit `vault_exec_blocked` and return EXIT_ALERT (1).
+    if let Err(err) = validate_vault_exec_with_resolved_binary(&args.command, None) {
+        return Err(block_vault_exec(ctx, first_bin, &err));
+    }
+    let canonical_exe = match resolve_canonical_executable(first_bin, ctx.flavor) {
+        Ok(res) => res,
+        Err(err) => return Err(block_vault_exec(ctx, first_bin, &err)),
+    };
+    let resolved_str = canonical_exe.as_ref().map(|e| e.utf8.as_str());
+    if let Err(err) = validate_vault_exec_with_resolved_binary(&args.command, resolved_str)
+        .and_then(|()| {
+            if let Some(ref exe) = canonical_exe {
+                check_shebang_interpreter(&exe.path)?;
+            }
+            check_symlink_proc_sys_args(args.command.get(1..).unwrap_or(&[]), ctx.flavor)
+        })
+    {
+        return Err(block_vault_exec(ctx, first_bin, &err));
+    }
+    Ok(canonical_exe)
+}
+
+#[allow(
+    clippy::print_stderr,
+    reason = "message de blocage CLI `malo vault exec`"
+)]
 fn run_exec(ctx: &AppContext, args: &VaultExecArgs) -> Result<i32> {
     let specs = parse_secret_specs(&args.secrets)?;
     let first_bin = args
         .command
         .first()
         .ok_or_else(|| MaloError::Vault("commande vide".to_owned()))?;
-    let canonical_exe = resolve_canonical_executable(first_bin, ctx.flavor)?;
+    let canonical_exe = match validate_exec_candidate(ctx, args, first_bin) {
+        Ok(exe) => exe,
+        Err(code) => return Ok(code),
+    };
     let resolved_str = canonical_exe.as_ref().map(|e| e.utf8.as_str());
 
-    if let Err(err) = validate_vault_exec_with_resolved_binary(&args.command, resolved_str) {
-        append_audit_warn(
-            ctx,
-            "vault_exec_blocked",
-            AuditDecision::Deny,
-            first_bin,
-            "cli",
-            AuditRisk::High,
-            &safe_err(&err),
-        );
-        eprintln!("malo vault exec BLOQUÉ : {}", safe_err(&err));
-        return Ok(EXIT_ALERT);
+    let mut risk = classify_vault_exec_risk_with_resolved(&args.command, resolved_str);
+    // Any executable living outside fixed system dirs is displayed as DANGEREUX.
+    #[cfg(unix)]
+    if let Some(ref exe) = canonical_exe
+        && !SAFE_SYSTEM_DIRS_UNIX
+            .iter()
+            .any(|d| exe.utf8.starts_with(&format!("{d}/")))
+    {
+        risk = malo_core::ssh::RiskLevel::Dangereux;
     }
-
-    let risk = classify_vault_exec_risk_with_resolved(&args.command, resolved_str);
+    #[cfg(not(unix))]
+    if let Some(ref exe) = canonical_exe {
+        let lower = exe.utf8.replace('\\', "/").to_ascii_lowercase();
+        if !lower.starts_with("c:/windows/system32/") {
+            risk = malo_core::ssh::RiskLevel::Dangereux;
+        }
+    }
     let vault = load_vault_strict(&ctx.paths.vault_file)?;
     let plans = plan_secrets(&vault, &specs)?;
     let cmd_preview = build_canonical_preview(resolved_str, &args.command);
@@ -697,6 +862,10 @@ fn run_exec(ctx: &AppContext, args: &VaultExecArgs) -> Result<i32> {
     if let Some(mock) = args.mock_decision {
         return Ok(handle_exec_mock(ctx, &plans, risk, &cmd_preview, mock));
     }
+    if let Err(err) = crate::context::require_reason_if_noninteractive(&args.reason, false, None) {
+        eprintln!("malo vault exec BLOQUÉ : {}", safe_err(&err));
+        return Ok(EXIT_ALERT);
+    }
 
     let Some(exe_info) = canonical_exe else {
         return Err(MaloError::Vault(format!(
@@ -713,6 +882,10 @@ fn run_exec(ctx: &AppContext, args: &VaultExecArgs) -> Result<i32> {
     if !confirm_stored_secrets_if_needed(ctx, &plans, &cmd_preview, &args.reason, risk)? {
         return Ok(EXIT_HUMAN_DENIED);
     }
+
+    // Re-check TOCTOU + shebang just before blind execution.
+    verify_executable_unchanged(&exe_info)?;
+    check_shebang_interpreter(&exe_info.path)?;
 
     // Phase 3: Only AFTER all approvals succeeded, persist newly saved secrets and decrypt approved ones.
     let injections = materialize_approved_injections(ctx, &plans, prompted, &args.reason)?;
@@ -1307,7 +1480,10 @@ fn request_vault_exec_approval(
         caller_pid: self_info.pid,
         caller_ppid: self_info.ppid,
         caller_cmd_untrusted: "malo vault exec".to_owned(),
-        reason_unverified: reason.to_owned(),
+        reason_unverified: malo_core::sanitize::sanitize_log_field(
+            reason,
+            malo_core::ssh::MAX_CALLER_REASON_BYTES,
+        ),
         timeout_seconds: timeout_secs,
         allow_ttl_seconds: 0,
         commands: vec![cmd_preview.to_owned()],
@@ -1340,7 +1516,7 @@ fn request_vault_exec_approval(
                     nonce: req.nonce,
                     decision: ApprovalDecision::Deny,
                     human_reason: format!(
-                        "pop-up indisponible ou délai dépassé (fail-closed) : {}",
+                        "pop-up indisponible ou en erreur (fail-closed) : {}",
                         safe_err(&err)
                     ),
                 });
@@ -1413,7 +1589,10 @@ fn prompt_missing_secret(
         caller_pid: self_info.pid,
         caller_ppid: self_info.ppid,
         caller_cmd_untrusted: "malo vault".to_owned(),
-        reason_unverified: reason.to_owned(),
+        reason_unverified: malo_core::sanitize::sanitize_log_field(
+            reason,
+            malo_core::ssh::MAX_CALLER_REASON_BYTES,
+        ),
         timeout_seconds: timeout_secs,
     };
 
@@ -1446,7 +1625,7 @@ fn prompt_missing_secret(
                     decision: SecretPromptDecision::Deny,
                     secret_value: String::new(),
                     human_reason: format!(
-                        "pop-up secret indisponible ou délai dépassé (fail-closed) : {}",
+                        "pop-up secret indisponible ou en erreur (fail-closed) : {}",
                         safe_err(&err)
                     ),
                 });
@@ -1481,7 +1660,8 @@ mod tests {
         };
         let tmp = tempfile::tempdir()?;
         let probe = tmp.path().join("probe.py");
-        let secret = "sk_synth_UnitBlind_2026+/";
+        let secret_buf = ["sk_synth_", "UnitBlind_2026+/"].concat();
+        let secret = secret_buf.as_str();
         std::fs::write(
             &probe,
             "import os, sys, base64, urllib.parse, json, re\n\

@@ -102,7 +102,7 @@ pub struct InitArgs {
     pub install_hook: bool,
 
     /// Affiche le plan sans rien écrire sur le disque.
-    #[arg(long)]
+    #[arg(short = 'n', long)]
     pub dry_run: bool,
 
     /// Profil de gouvernance (`standard` ou `strict`).
@@ -261,7 +261,7 @@ pub enum SshHostAction {
         /// Cible SSH suggérée (toujours vérifiable et modifiable par l'opérateur).
         #[arg(long)]
         target: Option<String>,
-        /// Motif déclaré par l'appelant (affiché comme non vérifié).
+        /// Motif déclaré par l'appelant (obligatoire hors terminal interactif ; affiché comme non vérifié).
         #[arg(short = 'm', long, default_value = "")]
         reason: String,
         /// Décision simulée pour tests automatisés (aucun pop-up ouvert).
@@ -277,7 +277,7 @@ pub enum SshHostAction {
         #[arg(long, value_enum, default_value_t = EnvArg::Dev)]
         env: EnvArg,
         /// Prévisualise les hôtes détectés sans modifier `malo.toml`.
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         dry_run: bool,
     },
     /// Exporte les hôtes Malo au format OpenSSH `~/.ssh/config` sur `stdout`.
@@ -317,7 +317,7 @@ pub struct SshExecArgs {
     pub dry_run: bool,
 
     /// Commandes atomiques séparées par `--` (max 5, max 1 000 caractères au total).
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1.., required = true)]
     pub raw_args: Vec<String>,
 }
 
@@ -325,7 +325,7 @@ pub struct SshExecArgs {
 pub struct SshConnectArgs {
     /// Alias ou préfixe unique de l'hôte SSH.
     pub alias: String,
-    /// Motif déclaré par l'appelant (affiché comme non vérifié).
+    /// Motif déclaré par l'appelant (obligatoire hors terminal interactif ; affiché comme non vérifié).
     #[arg(short = 'm', long, default_value = "")]
     pub reason: String,
     /// Prévisualise la commande OpenSSH sans pop-up ni connexion.
@@ -338,13 +338,13 @@ pub struct SshConnectArgs {
 
 #[derive(Debug, Args)]
 pub struct SshPingArgs {
-    /// Sélecteur d'hôtes (`alias`, préfixe ou `#tag,alias2`) ; tous les hôtes si omis avec `--tag` absent.
-    #[arg(long)]
+    /// Sélecteur d'hôtes (`alias`, préfixe ou `#tag,alias2`) ; tous les hôtes non-prod si omis avec `--tag` absent.
+    #[arg(long, conflicts_with = "tag")]
     pub host: Option<String>,
     /// Filtre par tag (ex. `dev`).
     #[arg(short = 't', long)]
     pub tag: Option<String>,
-    /// Motif déclaré par l'appelant (affiché comme non vérifié).
+    /// Motif déclaré par l'appelant (obligatoire hors terminal interactif ; affiché comme non vérifié).
     #[arg(short = 'm', long, default_value = "")]
     pub reason: String,
     /// Prévisualise les sondes sans pop-up ni connexion réseau.
@@ -361,7 +361,7 @@ pub struct SshCpArgs {
     pub src: String,
     /// Chemin destination (local ou `alias:/chemin`).
     pub dst: String,
-    /// Motif déclaré par l'appelant (affiché comme non vérifié).
+    /// Motif déclaré par l'appelant (obligatoire hors terminal interactif ; affiché comme non vérifié).
     #[arg(short = 'm', long, default_value = "")]
     pub reason: String,
     /// Prévisualise la commande `scp` sans pop-up ni transfert.
@@ -624,7 +624,7 @@ pub struct VaultExecArgs {
     #[arg(long = "secret", required = true)]
     pub secrets: Vec<String>,
 
-    /// Motif déclaré par l'appelant (toujours affiché comme non vérifié).
+    /// Motif déclaré par l'appelant (obligatoire hors terminal interactif ; toujours affiché comme non vérifié).
     #[arg(short = 'm', long, default_value = "")]
     pub reason: String,
 
@@ -641,7 +641,7 @@ pub struct VaultExecArgs {
     pub dry_run: bool,
 
     /// Commande exécutée directement par `argv` (jamais via un shell).
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1.., required = true)]
     pub command: Vec<String>,
 }
 

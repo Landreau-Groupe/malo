@@ -183,6 +183,16 @@ pub fn run_popup_request(req: &ApprovalRequest, has_gui_session: bool) -> Approv
         Err(err) => return make_deny_response(req, &err),
     };
 
+    #[cfg(target_os = "linux")]
+    {
+        let weak_theme = built.win.as_weak();
+        crate::wayland_fallback::set_theme_change_handler(move |is_dark| {
+            if let Some(w) = weak_theme.upgrade() {
+                w.set_dark_mode(is_dark);
+            }
+        });
+    }
+
     if let Err(err) = built.win.run() {
         built.grace_timer.stop();
         built.countdown_timer.stop();
@@ -202,6 +212,7 @@ fn populate_popup_window(win: &ApprovalPopupWindow, req: &ApprovalRequest) {
     let (title, kind_icon) = match req.kind {
         ApprovalKind::FileAccess => ("Accès fichier protégé", "folder"),
         ApprovalKind::SshExec => ("Exécution SSH distante", "ssh"),
+        ApprovalKind::SshOp => ("Opération SSH distante", "ssh"),
         ApprovalKind::VaultExec => ("Exécution aveugle avec secret", "vault"),
     };
     win.set_title_text(title.into());

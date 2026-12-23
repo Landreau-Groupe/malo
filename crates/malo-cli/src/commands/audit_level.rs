@@ -114,7 +114,7 @@ fn run_audit_export(ctx: &AppContext, format: ExportFormat, output: Option<&Path
             strip_unsafe_display_chars(report.reason.as_deref().unwrap_or("inconnue"))
         );
     }
-    let (entries, _) = read_all_audit_entries(ctx)?;
+    let (entries, _) = read_all_audit_entries_forensic(ctx)?;
     let payload = match format {
         ExportFormat::Json => export_json(&entries)?,
         ExportFormat::Csv => export_csv(&entries),
@@ -252,13 +252,51 @@ fn read_tail_audit_entries(ctx: &AppContext, limit: usize) -> Result<(Vec<AuditE
     Ok((out, archived_used))
 }
 
-fn read_all_audit_entries(ctx: &AppContext) -> Result<(Vec<AuditEntry>, usize)> {
+#[allow(
+    clippy::print_stderr,
+    reason = "mode forensique `malo audit export` signalant les segments/lignes corrompus"
+)]
+fn read_all_audit_entries_forensic(ctx: &AppContext) -> Result<(Vec<AuditEntry>, usize)> {
     let max_bytes = malo_core::audit::MAX_AUDIT_FILE_BYTES.saturating_mul(2);
     let archives = list_archived_audit_segments(&ctx.paths.state_dir);
     let mut all = Vec::new();
+    let mut expected_prev: Option<(u64, String)> = None;
     for (_, path) in &archives {
         let content = read_regular_bounded(path, max_bytes)?;
-        all.extend(tail_entries(&content, usize::MAX)?);
+        let (parsed, bad_lines) = parse_entries_forensic(&content);
+        if !bad_lines.is_empty() {
+            eprintln!(
+                "AVERTISSEMENT : {} ligne(s) corrompue(s) ignorée(s) dans l'archive {} (lignes : {}).",
+                bad_lines.len(),
+                safe_disp(path),
+                bad_lines
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        let (start_seq, start_prev) = expected_prev.clone().unwrap_or_else(|| {
+            parsed.first().map_or_else(
+                || (0, malo_core::audit::GENESIS_HASH.to_owned()),
+                |e| (e.seq, e.prev_hash.clone()),
+            )
+        });
+        let seg_report = malo_core::audit::verify_jsonl_from(&content, start_seq, &start_prev);
+        if !seg_report.ok {
+            let line_suffix = seg_report
+                .error_line
+                .map_or_else(String::new, |n| format!(" (ligne {n})"));
+            eprintln!(
+                "AVERTISSEMENT : intégrité du segment archivé {} compromise{line_suffix} : {}",
+                safe_disp(path),
+                strip_unsafe_display_chars(seg_report.reason.as_deref().unwrap_or("inconnue"))
+            );
+        }
+        if let Some(last) = parsed.last() {
+            expected_prev = Some((last.seq.saturating_add(1), last.entry_hash.clone()));
+        }
+        all.extend(parsed);
     }
     match std::fs::symlink_metadata(&ctx.paths.audit_file) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -268,10 +306,39 @@ fn read_all_audit_entries(ctx: &AppContext) -> Result<(Vec<AuditEntry>, usize)> 
         }
         Ok(_) => {
             let content = read_regular_bounded(&ctx.paths.audit_file, max_bytes)?;
-            all.extend(tail_entries(&content, usize::MAX)?);
+            let (parsed, bad_lines) = parse_entries_forensic(&content);
+            if !bad_lines.is_empty() {
+                eprintln!(
+                    "AVERTISSEMENT : {} ligne(s) corrompue(s)/tronquée(s) ignorée(s) dans {} (lignes : {}).",
+                    bad_lines.len(),
+                    safe_disp(&ctx.paths.audit_file),
+                    bad_lines
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            all.extend(parsed);
         }
     }
     Ok((all, archives.len()))
+}
+
+fn parse_entries_forensic(content: &str) -> (Vec<AuditEntry>, Vec<usize>) {
+    let mut entries = Vec::new();
+    let mut bad_lines = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match malo_core::audit::deserialize_entry_jsonl(trimmed) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => bad_lines.push(idx.saturating_add(1)),
+        }
+    }
+    (entries, bad_lines)
 }
 
 #[allow(

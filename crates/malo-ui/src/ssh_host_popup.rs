@@ -415,6 +415,15 @@ pub fn run_ssh_host_prompt_request(
         Ok(b) => b,
         Err(err) => return make_deny_response(req, &err),
     };
+    #[cfg(target_os = "linux")]
+    {
+        let weak_theme = built.win.as_weak();
+        crate::wayland_fallback::set_theme_change_handler(move |is_dark| {
+            if let Some(w) = weak_theme.upgrade() {
+                w.set_dark_mode(is_dark);
+            }
+        });
+    }
     if let Err(err) = built.win.run() {
         built.grace_timer.stop();
         built.countdown_timer.stop();

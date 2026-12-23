@@ -5,11 +5,14 @@ use std::time::{Duration, Instant};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Serialize;
 
-use crate::config::{AccessKind, MAX_ALLOW_TTL_SECONDS, MaloConfig};
+use crate::config::{
+    AccessKind, MAX_ALLOW_TTL_SECONDS, MaloConfig, is_overly_broad_normalized_prefix,
+};
 use crate::error::{MaloError, Result};
 use crate::paths::{
-    OsPathFlavor, canonicalize_best_effort, is_absolute_for_flavor, is_subpath_normalized,
-    normalize_for_glob, path_to_strict_utf8, resolve_relative_to,
+    OsPathFlavor, canonicalize_best_effort, is_absolute_for_flavor,
+    is_case_insensitive_mount_linux, is_subpath_normalized, normalize_for_glob,
+    path_to_strict_utf8, resolve_relative_to,
 };
 
 const MAX_TTL_CACHE_ENTRIES: usize = 4_096;
@@ -38,6 +41,7 @@ pub enum PolicyDecision {
 #[derive(Debug)]
 struct CompiledDirRule {
     root_norm: String,
+    root_norm_lower: String,
     actions: Vec<AccessKind>,
     strict: bool,
     label: String,
@@ -59,6 +63,7 @@ pub struct GuardPolicy {
     user_exclusions: Vec<String>,
     dir_rules: Vec<CompiledDirRule>,
     file_matcher: GlobSet,
+    file_matcher_ci: GlobSet,
     file_rules: Vec<CompiledFileRule>,
 }
 
@@ -105,22 +110,7 @@ fn compile_user_exclusions(
         let canonical = canonicalize_best_effort(&resolved, flavor)?;
         let canon_str = path_to_strict_utf8(&canonical, flavor)?;
         let excl_norm = normalize_for_glob(&canon_str, flavor)?;
-        if matches!(
-            excl_norm.as_str(),
-            "/" | "."
-                | ".."
-                | "/home"
-                | "/users"
-                | "/root"
-                | "/etc"
-                | "/var"
-                | "/private/etc"
-                | "/private/var"
-                | "c:/users"
-        ) || (flavor == OsPathFlavor::Windows
-            && excl_norm.len() == 3
-            && excl_norm.ends_with(":/"))
-        {
+        if is_overly_broad_normalized_prefix(&excl_norm, flavor) {
             return Err(MaloError::Config(format!(
                 "exclusion canonique trop large refusée : '{excl_norm}'"
             )));
@@ -150,10 +140,7 @@ fn compile_runtime_exclusions(
         let canonical = canonicalize_best_effort(rt, flavor)?;
         let s = path_to_strict_utf8(&canonical, flavor)?;
         let rt_norm = normalize_for_glob(&s, flavor)?;
-        if matches!(
-            rt_norm.as_str(),
-            "/" | "." | ".." | "/home" | "/users" | "/root" | "/etc" | "/var" | "c:/users"
-        ) {
+        if is_overly_broad_normalized_prefix(&rt_norm, flavor) {
             return Err(MaloError::Config(format!(
                 "exclusion runtime trop large refusée : '{rt_norm}'"
             )));
@@ -202,8 +189,10 @@ impl GuardPolicy {
             } else {
                 rule.label.clone()
             };
+            let root_norm_lower = root_norm.to_lowercase();
             dir_rules.push(CompiledDirRule {
                 root_norm,
+                root_norm_lower,
                 actions: rule.actions.clone(),
                 strict: rule.strict,
                 label,
@@ -214,6 +203,7 @@ impl GuardPolicy {
             compile_user_exclusions(&config.guard.exclusions, config_dir, &dir_rules, flavor)?;
 
         let mut glob_builder = GlobSetBuilder::new();
+        let mut glob_builder_ci = GlobSetBuilder::new();
         let mut file_rules = Vec::with_capacity(config.guard.protected_files.len());
         for rule in &config.guard.protected_files {
             let pattern = if flavor == OsPathFlavor::Windows {
@@ -228,7 +218,15 @@ impl GuardPolicy {
                 .map_err(|err| {
                     MaloError::Config(format!("glob invalide '{}' : {err}", rule.glob))
                 })?;
+            let glob_ci = GlobBuilder::new(&pattern)
+                .case_insensitive(true)
+                .literal_separator(false)
+                .build()
+                .map_err(|err| {
+                    MaloError::Config(format!("glob invalide '{}' : {err}", rule.glob))
+                })?;
             glob_builder.add(glob);
+            glob_builder_ci.add(glob_ci);
             let label = if rule.label.is_empty() {
                 rule.glob.clone()
             } else {
@@ -244,6 +242,9 @@ impl GuardPolicy {
         let file_matcher = glob_builder
             .build()
             .map_err(|err| MaloError::Config(format!("échec compilation globset : {err}")))?;
+        let file_matcher_ci = glob_builder_ci
+            .build()
+            .map_err(|err| MaloError::Config(format!("échec compilation globset CI : {err}")))?;
 
         let mut immutable_exclusions = Vec::new();
         for os_excl in immutable_os_exclusions(flavor) {
@@ -265,6 +266,7 @@ impl GuardPolicy {
             user_exclusions,
             dir_rules,
             file_matcher,
+            file_matcher_ci,
             file_rules,
         })
     }
@@ -347,24 +349,7 @@ impl GuardPolicy {
         }
 
         // 2. Evaluate matching dir & file rules (strictest always wins).
-        let mut best_match: Option<(String, bool)> = None;
-        for rule in &self.dir_rules {
-            if rule.actions.contains(&action) && is_subpath_normalized(&normalized, &rule.root_norm)
-            {
-                best_match = Some(pick_stricter(best_match, &rule.label, rule.strict));
-            }
-        }
-
-        let mut matches_buf = Vec::new();
-        self.file_matcher
-            .matches_into(&normalized, &mut matches_buf);
-        for idx in matches_buf {
-            if let Some(rule) = self.file_rules.get(idx)
-                && rule.actions.contains(&action)
-            {
-                best_match = Some(pick_stricter(best_match, &rule.label, rule.strict));
-            }
-        }
+        let best_match = self.match_rules(&canonical, &normalized, action);
 
         // 3. `strict = true` rules can NEVER be neutralized by user exclusions.
         if let Some((rule_label, true)) = best_match {
@@ -399,6 +384,73 @@ impl GuardPolicy {
         PolicyDecision::Allow {
             reason: "aucune règle de protection applicable".to_owned(),
         }
+    }
+
+    fn match_rules(
+        &self,
+        canonical: &Path,
+        normalized: &str,
+        action: AccessKind,
+    ) -> Option<(String, bool)> {
+        let use_ci =
+            self.flavor == OsPathFlavor::Linux && is_case_insensitive_mount_linux(canonical);
+        let normalized_lower = if use_ci {
+            Some(normalized.to_lowercase())
+        } else {
+            None
+        };
+
+        let mut best_match: Option<(String, bool)> = None;
+        for rule in &self.dir_rules {
+            let dir_matched = if let Some(ref nl) = normalized_lower {
+                is_subpath_normalized(nl, &rule.root_norm_lower)
+            } else {
+                is_subpath_normalized(normalized, &rule.root_norm)
+            };
+            if rule.actions.contains(&action) && dir_matched {
+                best_match = Some(pick_stricter(best_match, &rule.label, rule.strict));
+            }
+        }
+
+        let mut matches_buf = Vec::new();
+        if use_ci {
+            self.file_matcher_ci
+                .matches_into(normalized, &mut matches_buf);
+        } else {
+            self.file_matcher.matches_into(normalized, &mut matches_buf);
+        }
+        for idx in matches_buf {
+            if let Some(rule) = self.file_rules.get(idx)
+                && rule.actions.contains(&action)
+            {
+                best_match = Some(pick_stricter(best_match, &rule.label, rule.strict));
+            }
+        }
+        best_match
+    }
+
+    /// Evaluates BOTH `AccessKind::Read` and `AccessKind::Write` for `path`, retaining the
+    /// strictest decision (`DenyError` > `Protected(strict=true)` > `Protected(strict=false)` >
+    /// `Excluded` > `Allow`). Used by Level 3 `FAN_OPEN_PERM` where open intent is unknown.
+    #[must_use]
+    pub fn evaluate_any_action(&self, path: &Path) -> PolicyDecision {
+        let r = self.evaluate(path, AccessKind::Read);
+        let w = self.evaluate(path, AccessKind::Write);
+        if decision_strictness(&r) >= decision_strictness(&w) {
+            r
+        } else {
+            w
+        }
+    }
+}
+
+const fn decision_strictness(decision: &PolicyDecision) -> u8 {
+    match decision {
+        PolicyDecision::DenyError { .. } => 4,
+        PolicyDecision::Protected { strict: true, .. } => 3,
+        PolicyDecision::Protected { strict: false, .. } => 2,
+        PolicyDecision::Excluded { .. } => 1,
+        PolicyDecision::Allow { .. } => 0,
     }
 }
 

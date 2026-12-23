@@ -1,10 +1,8 @@
 <p align="center">
-  <img src="docs/media/malo-icon.png" alt="Icône Malo" width="84" />
+  <img src="docs/media/malo-icon.png" alt="Icône Malo" width="68" />
 </p>
 
 # malo
-
-![Malo — Bouclier déterministe local pour agents IA](docs/media/malo-hero.jpg)
 
 Suite locale de sécurité déterministe pour encadrer les agents de développement IA (fichiers sensibles, gestionnaire & garde SSH remplaçant `sshm`, coffre à secrets/API, gouvernance de dépôts et journal d'audit SHA-256).
 
@@ -44,9 +42,7 @@ L'interface native (`malo gui` et `malo popup`) utilise un design system moderne
 
 ### Notifications système natives multi-OS et pop-ups d'approbation
 
-![Chaîne de validation : notification système native, fenêtre d'approbation Malo et exécution aveugle](docs/media/malo-notification-flow.jpg)
-
-Par défaut (`guard.notify_before_popup = true`, réglable dans *Paramètres*), toute demande d'un agent déclenche d'abord une **notification système native de l'OS** signée **Malo** (avec l'icône Malo, **zéro bouton interne** et **zéro seconde fenêtre**) ; un clic sur cette notification ouvre la fenêtre Malo complète :
+Par défaut (`guard.notify_before_popup = true`, réglable dans *Paramètres*), toute demande d'un agent déclenche d'abord une **notification système native de l'OS** signée **Malo** (avec l'icône d'application Malo dans l'en-tête, **zéro image dans le corps**, **zéro bouton interne** et **zéro seconde fenêtre**) ; un clic sur cette notification ouvre la fenêtre Malo complète :
 
 | Système | Mécanisme de notification système | Identité & icône | Comportement au clic |
 |---|---|---|---|
@@ -62,8 +58,6 @@ Dans chaque fenêtre Malo, le focus clavier est placé par défaut sur **Refuser
 ---
 
 ## Fonctionnalités principales
-
-![Quatre piliers déterministes Malo : Coffre à secrets, Garde SSH, Protection fichiers et Journal d'audit SHA-256](docs/media/malo-security-pillars.jpg)
 
 ### 1. Coffre à secrets chiffré et injection aveugle (`malo vault`)
 
@@ -124,15 +118,13 @@ sequenceDiagram
 
 ## Niveaux de sécurité progressifs
 
-![Trois niveaux de sécurité progressifs Malo : Portable, Renforcé espace utilisateur, Bouclier Système OS](docs/media/malo-levels-architecture.jpg)
-
 | Niveau | Nom | Privilèges | Effet sur le système | Support par OS |
 |---|---|---|---|---|
 | **1** *(défaut)* | Portable | Utilisateur | Aucune modification système | Linux, WSL2, macOS, Windows |
 | **2** | Renforcé | Utilisateur *(opt-in)* | IPC local authentifié (`0` port TCP : socket Unix `SO_PEERCRED`/`getpeereid` ou Named Pipe Windows SDDL DACL), audit obligatoire, durcissement `0700`, hook Git `pre-commit` assisté | Linux, WSL2, macOS, Windows |
 | **3** | Bouclier Système | Élévation manuelle documentée | Interception temps réel `fanotify` (`FAN_OPEN_PERM`), règles lecture seule `root`, kill-switch figé `/run/malo/disable` | **Linux / WSL2 actif** ; macOS (`LaunchDaemon` modèle, `proc_pidinfo` natif, interception N3 planifiée) ; Windows (script ACL généré, primitives Win32 actives, broker N3 planifié) |
 
-`malo` n'exécute jamais d'élévation automatique (`sudo`, UAC) ni `curl | sh`, `eval` ou `powershell -EncodedCommand`. Les scripts Niveau 3 sont générés pour relecture humaine via `malo level script --os linux|macos|windows` (voir [`docs/INSTALL_LEVEL3.md`](docs/INSTALL_LEVEL3.md)).
+`malo` n'exécute jamais d'élévation automatique (`sudo`, UAC) ni téléchargement pipe-shell, `eval` ou commande PowerShell encodée. Les scripts Niveau 3 sont générés pour relecture humaine via `malo level script --os linux|macos|windows` (voir [`docs/INSTALL_LEVEL3.md`](docs/INSTALL_LEVEL3.md)).
 
 ---
 
@@ -156,7 +148,34 @@ Le workflow CI (`.github/workflows/ci.yml`) compile et vérifie `malo` sur `ubun
 - **macOS (`arm64`)** : image disque `malo-macos-arm64.dmg` contenant le bundle natif `Malo.app` (double-clic ouvre directement `malo gui`, utilisable également en CLI) et archive `malo-macos-arm64.tar.gz`.
 - **Windows (`x86_64`)** : exécutable autonome `malo-windows-x86_64.exe` et archive portable `malo-windows-x86_64.zip`.
 
-### Compilation du binaire unique
+### Téléchargement direct (GitHub Releases — zéro compilation requise)
+
+Chaque tag de version (`v*`, ex. `v0.1.0`) déclenche automatiquement la publication dans **GitHub Releases** de tous les binaires précompilés, vérifiables par `.sha256` et accompagnés du SBOM CycloneDX (`malo-sbom.json`) :
+- **macOS (`arm64`)** : téléchargez `malo-macos-arm64.dmg`, ouvrez-le et glissez `Malo.app` dans `Applications` (ou archive `malo-macos-arm64.tar.gz` contenant `./install.sh`).
+- **Windows (`x86_64`)** : téléchargez directement `malo-windows-x86_64.exe` (autonome) ou `malo-windows-x86_64.zip` (contenant `.\install.ps1` pour PATH + raccourci Menu Démarrer + notifications natives Windows 11).
+- **Linux / WSL2 (`x86_64`)** : téléchargez `malo-linux-x86_64.tar.gz`, décompressez et lancez `./install.sh` (ou exécutez `./malo` directement en mode portable ; bascule automatique Wayland natif sans `libxkbcommon-x11`).
+
+### Installation automatisée depuis les sources ou une archive (sans privilège admin)
+
+Les scripts `install.sh` / `install.ps1` détectent automatiquement le binaire `malo` adjacent (dans une archive téléchargée) ou le compilent en `--release --locked` depuis le dépôt (zéro téléchargement pipe-shell, installation atomique, icône et lanceur bureau inclus) :
+
+```bash
+# Linux / WSL2 / macOS : compile en release, installe ~/.local/bin/malo + icône + lanceur bureau et lance malo doctor
+./scripts/install.sh
+
+# Options utiles : réutiliser un binaire existant, importer ~/.ssh/config et initialiser un dépôt
+./scripts/install.sh --no-build --import-ssh --init-repo .
+
+# Désinstallation propre (conserve config, coffre et audit par défaut ; --purge pour tout retirer)
+./scripts/uninstall.sh
+```
+
+```powershell
+# Windows 10/11 (PowerShell, espace utilisateur : %LOCALAPPDATA%\Malo\bin\malo.exe, PATH, identité notif Malo, raccourci)
+.\scripts\install.ps1
+```
+
+### Compilation manuelle du binaire unique
 
 ```bash
 cargo build --release --locked
@@ -183,7 +202,7 @@ Créez un fichier vide `.malo-portable` (ou un `malo.toml`) à côté du binaire
 # Garde SSH (simulation et test du blocage anti-obfuscation)
 ./target/release/malo ssh host add --alias dev-api --env dev --target dev@10.0.10.21
 ./target/release/malo ssh exec --host dev-api --reason "Santé serveur" --dry-run -- "uptime"
-./target/release/malo ssh exec --host dev-api --reason "Test filtre" -- "echo id | base64 -d | bash"
+./target/release/malo ssh exec --host dev-api --reason "Test filtre" -- "echo id | eval ls"
 
 # Coffre à secrets et injection aveugle
 ./target/release/malo vault set stripe-api-dev --kind api-key --description "Clé paiement dev"

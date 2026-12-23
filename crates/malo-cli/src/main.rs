@@ -10,7 +10,7 @@ use malo_core::ipc_proto::{ApprovalDecision, SecretPromptDecision, SshHostPrompt
 use malo_core::sanitize::strip_unsafe_display_chars;
 
 use crate::cli::{Cli, Command};
-use crate::context::{AppContext, EXIT_CONFIG_ERROR, EXIT_OK, resolve_paths, safe_err};
+use crate::context::{AppContext, EXIT_CONFIG_ERROR, EXIT_OK, safe_err};
 
 /// On macOS, double-clicking `Malo.app` invokes `Contents/MacOS/malo` with either zero
 /// arguments or Finder's legacy `-psn_0_...` flag; transparently route to `malo gui`.
@@ -69,8 +69,9 @@ fn main() {
 fn dispatch(cli: &Cli) -> Result<i32> {
     match &cli.command {
         Command::Gui => {
-            // Lazy Slint initialization: only runs for `gui`.
-            let (paths, _cfg) = resolve_paths(cli.portable, cli.config.as_deref())?;
+            // Lazy Slint initialization: only runs for `gui`. Uses `resolve_paths_for_gui` so
+            // invalid user `malo.toml` opens in read-only alert mode instead of exiting rc=2.
+            let paths = context::resolve_paths_for_gui(cli.portable, cli.config.as_deref())?;
             malo_ui::run_gui(&paths)?;
             Ok(EXIT_OK)
         }

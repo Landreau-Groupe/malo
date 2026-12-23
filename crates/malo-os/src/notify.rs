@@ -9,17 +9,22 @@
 //! - **macOS** : `terminal-notifier` (si installé, cliquable avec icône et `com.landreau.malo`) ou
 //!   Centre de notifications natif via `osascript` (sans bouton), puis ouverture directe de la fenêtre.
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use std::io::Read;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, Instant};
 
 use malo_core::sanitize::{strip_unsafe_display_chars, truncate_utf8};
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+static ICON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Embedded 128x128 rounded Malo shield PNG (~25 KB) used for OS system notifications on all 3 OSes.
 const MALO_ICON_PNG: &[u8] = include_bytes!("../assets/malo-icon-128.png");
@@ -85,8 +90,22 @@ if (-not $portable) {
             if (-not (Test-Path -LiteralPath $localDir)) {
                 New-Item -ItemType Directory -Path $localDir -Force | Out-Null
             }
+            $dirItem = Get-Item -LiteralPath $localDir -Force
+            if (($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw 'Malo local directory is a reparse point'
+            }
             $localIcon = Join-Path $localDir 'malo-icon.png'
-            Copy-Item -LiteralPath $iconSrc -Destination $localIcon -Force
+            $srcFull = [System.IO.Path]::GetFullPath($iconSrc)
+            $dstFull = [System.IO.Path]::GetFullPath($localIcon)
+            if (Test-Path -LiteralPath $localIcon) {
+                $dstItem = Get-Item -LiteralPath $localIcon -Force
+                if (($dstItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw 'Malo local icon is a reparse point'
+                }
+            }
+            if ($srcFull -ine $dstFull) {
+                Copy-Item -LiteralPath $iconSrc -Destination $localIcon -Force
+            }
             $iconUri = $localIcon
         }
         $regPath = "HKCU:\Software\Classes\AppUserModelId\$aumid"
@@ -111,12 +130,7 @@ if (-not $portable) {
 
 $t = [System.Security.SecurityElement]::Escape($env:MALO_NOTIF_TITLE)
 $b = [System.Security.SecurityElement]::Escape($env:MALO_NOTIF_BODY)
-$logoXml = ''
-if (-not [string]::IsNullOrWhiteSpace($iconUri)) {
-    $logoEsc = [System.Security.SecurityElement]::Escape($iconUri)
-    $logoXml = '<image placement="appLogoOverride" src="' + $logoEsc + '"/>'
-}
-$xmlStr = '<toast duration="long"><visual><binding template="ToastGeneric">' + $logoXml + '<text>' + $t + '</text><text>' + $b + '</text></binding></visual></toast>'
+$xmlStr = '<toast duration="long"><visual><binding template="ToastGeneric"><text>' + $t + '</text><text>' + $b + '</text></binding></visual></toast>'
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
 $xml.LoadXml($xmlStr)
 $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
@@ -163,7 +177,8 @@ fn sanitize_notif_field(raw: &str, max_bytes: usize) -> String {
 }
 
 /// Writes the embedded `malo-icon.png` into `state_dir` once (never follows symlinks, owner-only
-/// dir) so Windows 11, Linux D-Bus, and macOS notifications display the real Malo shield icon.
+/// dir, `O_NOFOLLOW | O_CLOEXEC`, atomic sequence tmp file) so Windows 11, Linux D-Bus, and macOS
+/// notifications display the real Malo shield icon.
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn ensure_notification_icon_file(state_dir: &Path) -> Option<PathBuf> {
     if !state_dir.is_absolute() {
@@ -173,22 +188,24 @@ fn ensure_notification_icon_file(state_dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let icon_path = state_dir.join("malo-icon.png");
-    let expected_len = u64::try_from(MALO_ICON_PNG.len()).ok()?;
-    if let Ok(meta) = std::fs::symlink_metadata(&icon_path) {
-        if meta.file_type().is_symlink() {
-            return None;
-        }
-        if meta.file_type().is_file() && meta.len() == expected_len {
-            return Some(icon_path);
-        }
+    if crate::fs_safe::validate_secure_regular_file(&icon_path).is_ok()
+        && std::fs::read(&icon_path).ok().as_deref() == Some(MALO_ICON_PNG)
+    {
+        return Some(icon_path);
     }
-    let tmp_path = state_dir.join(format!(".malo-icon.{}.tmp", std::process::id()));
+    let seq = ICON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = state_dir.join(format!(".malo-icon.{}.{seq}.tmp", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o644);
+        opts.mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        crate::windows::apply_open_reparse_flag(&mut opts);
     }
     let mut f = opts.open(&tmp_path).ok()?;
     if f.write_all(MALO_ICON_PNG).is_err() {
@@ -230,23 +247,26 @@ fn linux_path_to_windows_wslpath(path: &Path) -> Option<String> {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-fn wait_child_output_bounded(mut child: std::process::Child, max_wait: Duration) -> Option<String> {
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn wait_child_output_bounded(
+    mut child: std::process::Child,
+    max_wait: Duration,
+) -> Option<(Option<std::process::ExitStatus>, String)> {
     let deadline = Instant::now().checked_add(max_wait)?;
     loop {
         match child.try_wait() {
-            Ok(Some(_status)) => {
+            Ok(Some(status)) => {
                 let mut out = String::new();
                 if let Some(stdout) = child.stdout.take() {
                     let _ = stdout.take(1_024).read_to_string(&mut out);
                 }
-                return Some(out);
+                return Some((Some(status), out));
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Some("TIMEOUT".to_owned());
+                    return Some((None, "TIMEOUT".to_owned()));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -257,6 +277,30 @@ fn wait_child_output_bounded(mut child: std::process::Child, max_wait: Duration)
             }
         }
     }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn build_clean_wslenv(inherited: Option<&str>) -> String {
+    let mut parts: Vec<&str> = inherited
+        .unwrap_or("")
+        .split(':')
+        .filter(|entry| {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let key = trimmed.split('/').next().unwrap_or(trimmed);
+            !key.starts_with("MALO_NOTIF_")
+        })
+        .collect();
+    parts.extend([
+        "MALO_NOTIF_TITLE/u",
+        "MALO_NOTIF_BODY/u",
+        "MALO_NOTIF_TIMEOUT/u",
+        "MALO_NOTIF_PORTABLE/u",
+        "MALO_NOTIF_ICON/u",
+    ]);
+    parts.join(":")
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -305,31 +349,26 @@ fn run_windows_toast_via_powershell(
     .stderr(Stdio::null());
 
     if is_wsl {
-        let mut wslenv = std::env::var("WSLENV").unwrap_or_default();
-        for key in [
-            "MALO_NOTIF_TITLE",
-            "MALO_NOTIF_BODY",
-            "MALO_NOTIF_TIMEOUT",
-            "MALO_NOTIF_PORTABLE",
-            "MALO_NOTIF_ICON",
-        ] {
-            if !wslenv.is_empty() {
-                wslenv.push(':');
-            }
-            wslenv.push_str(key);
-        }
-        cmd.env("WSLENV", wslenv);
+        let inherited = std::env::var("WSLENV").ok();
+        cmd.env("WSLENV", build_clean_wslenv(inherited.as_deref()));
     }
 
     let Ok(child) = cmd.spawn() else {
         return SystemNotifyOutcome::Unavailable;
     };
-    let Some(stdout) =
+    let Some((_status, stdout)) =
         wait_child_output_bounded(child, Duration::from_secs(timeout_secs.saturating_add(10)))
     else {
         return SystemNotifyOutcome::Unavailable;
     };
     parse_windows_toast_result(&stdout)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn escape_pango_markup(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[cfg(target_os = "linux")]
@@ -339,9 +378,9 @@ fn run_linux_desktop_notification(
     timeout_secs: u64,
     icon_path: Option<&Path>,
 ) -> SystemNotifyOutcome {
-    // Only invoke `notify-send` when a D-Bus session bus is present; on FreeDesktop daemons,
-    // action key `default` binds clicking the notification body itself with zero visible buttons.
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+    // Only invoke `notify-send` when a non-empty D-Bus session bus is present; on FreeDesktop
+    // daemons, action key `default` binds clicking the notification body with zero visible buttons.
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
         return SystemNotifyOutcome::Unavailable;
     }
     let Some(notify_bin) = ["/usr/bin/notify-send", "/usr/local/bin/notify-send"]
@@ -351,6 +390,7 @@ fn run_linux_desktop_notification(
     else {
         return SystemNotifyOutcome::Unavailable;
     };
+    let safe_body = escape_pango_markup(body);
     let expire_ms = timeout_secs.saturating_mul(1_000).min(300_000);
     let started = Instant::now();
     let mut cmd = Command::new(notify_bin);
@@ -364,7 +404,7 @@ fn run_linux_desktop_notification(
         &format!("--expire-time={expire_ms}"),
         "--",
         title,
-        body,
+        &safe_body,
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
@@ -373,17 +413,16 @@ fn run_linux_desktop_notification(
     let Ok(child) = cmd.spawn() else {
         return SystemNotifyOutcome::Unavailable;
     };
-    let Some(stdout) =
+    let Some((status_opt, stdout)) =
         wait_child_output_bounded(child, Duration::from_secs(timeout_secs.saturating_add(5)))
     else {
         return SystemNotifyOutcome::Unavailable;
     };
     let trimmed = stdout.trim();
-    if trimmed == "default" {
-        SystemNotifyOutcome::Clicked
-    } else if trimmed == "TIMEOUT" || started.elapsed().as_secs() >= timeout_secs {
-        SystemNotifyOutcome::TimedOut
-    } else if started.elapsed() < Duration::from_millis(250) {
+    let Some(status) = status_opt else {
+        return SystemNotifyOutcome::TimedOut;
+    };
+    if !status.success() {
         // Older `libnotify` (< 0.8) rejects `--wait`/`--action`: emit a basic non-blocking
         // notification with Malo branding and return `Unavailable` so the window opens directly.
         let mut fallback = Command::new(notify_bin);
@@ -391,15 +430,32 @@ fn run_linux_desktop_notification(
         if let Some(ico) = icon_path {
             fallback.arg("--icon").arg(ico);
         }
-        let _ = fallback
-            .args(["--", title, body])
+        if let Ok(fb_child) = fallback
+            .args(["--", title, &safe_body])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        SystemNotifyOutcome::Unavailable
+            .spawn()
+        {
+            let _ = wait_child_output_bounded(fb_child, Duration::from_secs(3));
+        }
+        return SystemNotifyOutcome::Unavailable;
+    }
+    if trimmed == "default" {
+        SystemNotifyOutcome::Clicked
+    } else if trimmed == "TIMEOUT" || started.elapsed().as_secs() >= timeout_secs {
+        SystemNotifyOutcome::TimedOut
     } else {
         SystemNotifyOutcome::Dismissed
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn escape_terminal_notifier_arg(raw: &str) -> String {
+    if raw.starts_with(['-', '[', '{', '(']) {
+        format!("\\{raw}")
+    } else {
+        raw.to_owned()
     }
 }
 
@@ -420,12 +476,14 @@ fn run_macos_notification(
     .map(Path::new)
     .find(|p| p.is_file())
     {
+        let escaped_title = escape_terminal_notifier_arg(title);
+        let escaped_body = escape_terminal_notifier_arg(body);
         let mut cmd = Command::new(tn_bin);
         cmd.args([
             "-title",
-            title,
+            &escaped_title,
             "-message",
-            body,
+            &escaped_body,
             "-sender",
             "com.landreau.malo",
             "-timeout",
@@ -434,16 +492,31 @@ fn run_macos_notification(
         if let Some(ico) = icon_path {
             cmd.arg("-appIcon").arg(ico);
         }
-        let _ = cmd
+        if let Ok(child) = cmd
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+            && let Some((status_opt, stdout)) = wait_child_output_bounded(
+                child,
+                Duration::from_secs(timeout_secs.saturating_add(5)),
+            )
+        {
+            if status_opt.is_none() || stdout.contains("@TIMEOUT") {
+                return SystemNotifyOutcome::TimedOut;
+            }
+            if stdout.contains("@CONTENTCLICKED") {
+                return SystemNotifyOutcome::Clicked;
+            }
+            if stdout.contains("@CLOSED") {
+                return SystemNotifyOutcome::Dismissed;
+            }
+        }
         return SystemNotifyOutcome::Unavailable;
     }
 
     // Built-in macOS Notification Center alert via osascript (zero buttons, zero third-party deps).
-    let _ = Command::new("/usr/bin/osascript")
+    if let Ok(child) = Command::new("/usr/bin/osascript")
         .args([
             "-e",
             "on run argv",
@@ -458,7 +531,10 @@ fn run_macos_notification(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn()
+    {
+        let _ = wait_child_output_bounded(child, Duration::from_secs(5));
+    }
     SystemNotifyOutcome::Unavailable
 }
 
@@ -533,6 +609,10 @@ mod tests {
     fn sanitizes_notification_fields_and_script_has_malo_branding_zero_encoded_or_buttons() {
         let s = sanitize_notif_field("Malo\n\u{001B}[31mTest\t<tag>", 64);
         assert_eq!(s, "Malo Test <tag>");
+        assert_eq!(escape_terminal_notifier_arg("-flag"), r"\-flag");
+        assert_eq!(escape_terminal_notifier_arg("[list]"), r"\[list]");
+        assert_eq!(escape_terminal_notifier_arg("Malo"), "Malo");
+        assert_eq!(escape_pango_markup("a & <b>"), "a &amp; &lt;b&gt;");
         assert!(MALO_ICON_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
@@ -541,6 +621,12 @@ mod tests {
             assert!(!WINDOWS_TOAST_PS_SCRIPT.contains("EncodedCommand"));
             assert!(!WINDOWS_TOAST_PS_SCRIPT.contains("<actions>"));
             assert!(!WINDOWS_TOAST_PS_SCRIPT.contains("<action "));
+            assert!(!WINDOWS_TOAST_PS_SCRIPT.contains("<image "));
+            let cleaned_wsl = build_clean_wslenv(Some("FOO/u:MALO_NOTIF_PORTABLE/w:BAR"));
+            assert!(cleaned_wsl.contains("FOO/u"));
+            assert!(cleaned_wsl.contains("BAR"));
+            assert!(!cleaned_wsl.contains("MALO_NOTIF_PORTABLE/w"));
+            assert!(cleaned_wsl.contains("MALO_NOTIF_PORTABLE/u"));
             assert_eq!(
                 parse_windows_toast_result("noise\r\nCLICKED\r\n"),
                 SystemNotifyOutcome::Clicked

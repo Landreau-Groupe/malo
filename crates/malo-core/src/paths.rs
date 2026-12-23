@@ -262,6 +262,15 @@ pub fn lexical_normalize_str(raw: &str, flavor: OsPathFlavor) -> String {
     }
 }
 
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    let slash = raw.replace('\\', "/");
+    if let Some(rest) = slash.strip_prefix("//?/") {
+        rest.to_owned()
+    } else {
+        slash
+    }
+}
+
 fn reset_resolved_for_symlink_target(
     resolved: &mut PathBuf,
     target_str: &str,
@@ -270,10 +279,7 @@ fn reset_resolved_for_symlink_target(
     if is_absolute_for_flavor(target_str, flavor) {
         resolved.clear();
         if flavor == OsPathFlavor::Windows {
-            let t_clean = target_str
-                .strip_prefix(r"\\?\")
-                .or_else(|| target_str.strip_prefix("//?/"))
-                .unwrap_or(target_str);
+            let t_clean = strip_windows_verbatim_prefix(target_str);
             if let Some(drive) = t_clean.get(..3) {
                 resolved.push(drive);
             }
@@ -292,18 +298,41 @@ fn reset_resolved_for_symlink_target(
     }
 }
 
+#[cfg(windows)]
+fn expand_windows_short_names_best_effort(resolved: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(resolved) {
+        return real;
+    }
+    // Walk up to the longest existing ancestor so 8.3 short names (e.g. `MYSECR~1`) are expanded
+    // even when creating a new file or pointing at a non-existent leaf.
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = resolved.to_path_buf();
+    while let Some(name) = cur.file_name().map(std::ffi::OsStr::to_os_string) {
+        if !cur.pop() {
+            break;
+        }
+        suffix.push(name);
+        if let Ok(real_prefix) = std::fs::canonicalize(&cur) {
+            let mut out = real_prefix;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+    }
+    resolved.to_path_buf()
+}
+
 /// Resolves `path` component-by-component from the root, following **every** existing and dangling
 /// symlink BEFORE collapsing `..`, preventing `<symlink>/../secret` and dangling-symlink bypasses.
+/// Fails closed on `EACCES` / non-`NotFound` metadata errors so unreadable symlink parents cannot bypass rules.
 ///
 /// # Errors
-/// Returns `MaloError::InvalidPath` on non-UTF-8 paths, invalid Windows syntax, or symlink loops.
+/// Returns `MaloError::InvalidPath` on non-UTF-8 paths, invalid Windows syntax, `EACCES`, or symlink loops.
 pub fn canonicalize_best_effort(path: &Path, flavor: OsPathFlavor) -> Result<PathBuf> {
     let raw = path_to_strict_utf8(path, flavor)?;
     let cleaned = if flavor == OsPathFlavor::Windows {
-        raw.strip_prefix(r"\\?\")
-            .or_else(|| raw.strip_prefix("//?/"))
-            .unwrap_or(&raw)
-            .to_owned()
+        strip_windows_verbatim_prefix(&raw)
     } else {
         raw
     };
@@ -350,27 +379,39 @@ pub fn canonicalize_best_effort(path: &Path, flavor: OsPathFlavor) -> Result<Pat
             resolved.join(&part)
         };
 
-        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
-            && meta.file_type().is_symlink()
-        {
-            symloops = symloops.saturating_add(1);
-            if symloops > MAX_SYMLOOPS {
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                symloops = symloops.saturating_add(1);
+                if symloops > MAX_SYMLOOPS {
+                    return Err(MaloError::InvalidPath {
+                        path: safe_display(&cleaned),
+                        reason: format!("boucle de liens symboliques (> {MAX_SYMLOOPS})"),
+                    });
+                }
+                let target =
+                    std::fs::read_link(&candidate).map_err(|err| MaloError::InvalidPath {
+                        path: safe_display(&cleaned),
+                        reason: format!("lecture de lien symbolique impossible : {err}"),
+                    })?;
+                let target_str = path_to_strict_utf8(&target, flavor)?;
+                reset_resolved_for_symlink_target(&mut resolved, &target_str, flavor);
+                let target_parts = split_pending_components(&target_str, flavor);
+                for tp in target_parts.into_iter().rev() {
+                    pending.push(tp);
+                }
+                continue;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
                 return Err(MaloError::InvalidPath {
                     path: safe_display(&cleaned),
-                    reason: format!("boucle de liens symboliques (> {MAX_SYMLOOPS})"),
+                    reason: format!(
+                        "inspection du composant '{}' refusée (fail-closed) : {err}",
+                        safe_display(&candidate.display().to_string())
+                    ),
                 });
             }
-            let target = std::fs::read_link(&candidate).map_err(|err| MaloError::InvalidPath {
-                path: safe_display(&cleaned),
-                reason: format!("lecture de lien symbolique impossible : {err}"),
-            })?;
-            let target_str = path_to_strict_utf8(&target, flavor)?;
-            reset_resolved_for_symlink_target(&mut resolved, &target_str, flavor);
-            let target_parts = split_pending_components(&target_str, flavor);
-            for tp in target_parts.into_iter().rev() {
-                pending.push(tp);
-            }
-            continue;
         }
 
         resolved = candidate;
@@ -380,24 +421,84 @@ pub fn canonicalize_best_effort(path: &Path, flavor: OsPathFlavor) -> Result<Pat
         resolved.push(".");
     }
 
-    // On native Windows, resolve 8.3 short names (e.g. `VAULT~1`) on the existing resolved path.
+    // On native Windows, resolve 8.3 short names (e.g. `VAULT~1`) even when leaf does not exist yet.
     #[cfg(windows)]
-    if flavor == OsPathFlavor::Windows
-        && let Ok(real) = std::fs::canonicalize(&resolved)
-    {
-        resolved = real;
+    if flavor == OsPathFlavor::Windows {
+        resolved = expand_windows_short_names_best_effort(&resolved);
     }
 
     let resolved_str = path_to_strict_utf8(&resolved, flavor)?;
     let stripped = if flavor == OsPathFlavor::Windows {
-        resolved_str
-            .strip_prefix(r"\\?\")
-            .or_else(|| resolved_str.strip_prefix("//?/"))
-            .unwrap_or(&resolved_str)
+        strip_windows_verbatim_prefix(&resolved_str)
     } else {
-        &resolved_str
+        resolved_str
     };
     Ok(PathBuf::from(stripped))
+}
+
+/// Detects whether a Linux path resides on a case-insensitive filesystem mount (such as WSL2
+/// `drvfs`/`9p` under `/mnt/*`, NTFS, VFAT, exFAT, or SMB/CIFS) by inspecting `/proc/self/mountinfo`.
+#[must_use]
+pub fn is_case_insensitive_mount_linux(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(path_str) = path.to_str() else {
+            return false;
+        };
+        let Ok(content) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            return false;
+        };
+        is_case_insensitive_in_mountinfo(path_str, &content)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_case_insensitive_in_mountinfo(path_str: &str, mountinfo: &str) -> bool {
+    let norm = lexical_normalize_str(path_str, OsPathFlavor::Linux);
+    let mut best_len = 0_usize;
+    let mut best_ci = false;
+
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut left_fields = left.split_whitespace();
+        let Some(raw_mp) = left_fields.nth(4) else {
+            continue;
+        };
+        let mp = unescape_mountinfo_field(raw_mp);
+        let Some(fstype) = right.split_whitespace().next() else {
+            continue;
+        };
+        if is_subpath_normalized(&norm, &mp) && mp.len() >= best_len {
+            best_len = mp.len();
+            best_ci = matches!(
+                fstype,
+                "9p" | "drvfs"
+                    | "vfat"
+                    | "msdos"
+                    | "ntfs"
+                    | "ntfs3"
+                    | "fuseblk"
+                    | "cifs"
+                    | "smb3"
+                    | "exfat"
+            );
+        }
+    }
+    best_ci
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mountinfo_field(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\134", "\\")
 }
 
 fn split_pending_components(raw: &str, flavor: OsPathFlavor) -> Vec<String> {

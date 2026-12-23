@@ -7,8 +7,8 @@ use malo_core::levels::SecurityLevel;
 use malo_core::paths::OsPathFlavor;
 use malo_core::sanitize::strip_unsafe_display_chars;
 use malo_os::fs_safe::{
-    append_audit_entry, read_regular_bounded, validate_secure_dir, validate_secure_regular_file,
-    write_atomic_nofollow,
+    append_audit_entry, read_regular_bounded, validate_nearest_existing_ancestor,
+    validate_secure_dir, validate_secure_regular_file, write_atomic_nofollow,
 };
 use malo_os::{AppPaths, resolve_app_paths, resolve_level3_system_paths};
 
@@ -35,6 +35,39 @@ pub fn safe_disp(path: &Path) -> String {
     strip_unsafe_display_chars(&path.display().to_string())
 }
 
+/// Enforces an explicit non-empty `--reason` (`-m`) when invoked non-interactively (e.g. by an AI
+/// agent) outside `--dry-run` and `--mock-decision` modes. Strips ANSI escapes and invisible/bidi
+/// Unicode characters before checking emptiness so `-m $'\u200b'` or `-m $'\x1b[0m'` cannot bypass it.
+pub fn require_reason_if_noninteractive(
+    reason: &str,
+    dry_run: bool,
+    mock_decision: Option<crate::cli::MockDecision>,
+) -> Result<()> {
+    use std::io::IsTerminal;
+
+    if dry_run || mock_decision.is_some() || std::io::stdin().is_terminal() {
+        return Ok(());
+    }
+    if strip_unsafe_display_chars(reason).trim().is_empty() {
+        return Err(MaloError::SshRejected(
+            "motif obligatoire en mode non interactif (agent IA) : précisez `--reason` / `-m \"<pourquoi>\"`".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Ensures an explicit `--config <path>` exists on disk for read/evaluation/daemon commands
+/// instead of silently falling back to `MaloConfig::default()`.
+pub fn require_existing_config_override(ctx: &AppContext) -> Result<()> {
+    if ctx.config_override.is_some() && std::fs::symlink_metadata(&ctx.paths.config_file).is_err() {
+        return Err(MaloError::Config(format!(
+            "fichier de configuration introuvable : {}",
+            safe_disp(&ctx.paths.config_file)
+        )));
+    }
+    Ok(())
+}
+
 /// Prints the fail-closed human denial/timeout reason AND an explicit deterministic directive for
 /// calling AI assistants so they never loop on prompts when the human is not ready.
 #[allow(
@@ -46,7 +79,11 @@ pub fn print_human_denial_for_agent(kind: &str, target: &str, why: &str) {
     let clean_target = strip_unsafe_display_chars(target);
     eprintln!("Refus humain : {clean_why}");
     let lower = clean_why.to_ascii_lowercase();
-    if lower.contains("délai expiré")
+    if lower.contains("erreur") || lower.contains("indisponible") {
+        eprintln!(
+            "[DIRECTIVE AGENT IA] Interface graphique indisponible ou en erreur pour {kind} ('{clean_target}'). Ne relancez pas en boucle ; signalez l'erreur à l'humain."
+        );
+    } else if lower.contains("délai expiré")
         || lower.contains("timeout dépassé")
         || lower.contains("délai dépassé")
     {
@@ -59,10 +96,6 @@ pub fn print_human_denial_for_agent(kind: &str, target: &str, why: &str) {
     {
         eprintln!(
             "[DIRECTIVE AGENT IA] La fenêtre/notification pour {kind} ('{clean_target}') a été fermée ou ignorée sans saisie. Ne la rouvrez pas en boucle ; poursuivez sur un autre point ou demandez à l'humain s'il est prêt."
-        );
-    } else if lower.contains("erreur") || lower.contains("indisponible") {
-        eprintln!(
-            "[DIRECTIVE AGENT IA] Interface graphique indisponible ou en erreur pour {kind} ('{clean_target}'). Ne relancez pas en boucle ; signalez l'erreur à l'humain."
         );
     } else {
         eprintln!(
@@ -134,6 +167,95 @@ fn system_level3_is_active() -> Result<Option<(AppPaths, MaloConfig)>> {
     }
 }
 
+fn resolve_config_override_paths(cfg_path: &Path) -> Result<(AppPaths, PathBuf)> {
+    let flavor = OsPathFlavor::current();
+    let abs = if cfg_path.is_absolute() {
+        cfg_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| MaloError::io("lecture dossier courant", err))?
+            .join(cfg_path)
+    };
+    let abs_str = malo_core::paths::path_to_strict_utf8(&abs, flavor)?;
+    let abs_norm = PathBuf::from(malo_core::paths::lexical_normalize_str(&abs_str, flavor));
+    let parent = abs_norm
+        .parent()
+        .ok_or_else(|| MaloError::Config("chemin --config sans dossier parent".to_owned()))?
+        .to_path_buf();
+    let parent_str = parent.to_str().unwrap_or("");
+    if matches!(
+        parent_str,
+        "/tmp" | "/private/tmp" | "/var/tmp" | "/private/var/tmp" | "/dev/shm" | "/"
+    ) || parent_str.starts_with("/dev/shm/")
+    {
+        return Err(MaloError::Config(
+            "dossier partagé (/tmp, /private/tmp, /var/tmp, /private/var/tmp, /dev/shm, /) interdit comme parent de --config"
+                .to_owned(),
+        ));
+    }
+    validate_nearest_existing_ancestor(&parent)?;
+    if std::fs::symlink_metadata(&parent).is_ok() {
+        validate_secure_dir(&parent)?;
+    }
+    let runtime_dir = parent.join("runtime");
+    #[cfg(target_os = "macos")]
+    let socket_file = runtime_dir.join("m.sock");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let socket_file = runtime_dir.join("malo.sock");
+    #[cfg(windows)]
+    let socket_file = runtime_dir.join("malo.pipe");
+    #[cfg(not(any(unix, windows)))]
+    let socket_file = PathBuf::new();
+
+    Ok((
+        AppPaths {
+            portable: false,
+            audit_file: parent.join("audit.jsonl"),
+            audit_state_file: parent.join("audit.state"),
+            audit_anchor_file: parent.join("audit.head"),
+            vault_file: parent.join("vault.enc.json"),
+            vault_key_file: parent.join("vault.key"),
+            config_dir: parent.clone(),
+            state_dir: parent,
+            runtime_dir,
+            config_file: abs_norm.clone(),
+            socket_file,
+        },
+        abs_norm,
+    ))
+}
+
+/// Resolves validated `AppPaths` for `malo gui` without aborting on malformed user TOML, so the
+/// dashboard's read-only alert mode (`controller::wire_main_window`) stays reachable while still
+/// enforcing Level 3 precedence and full `--config` symlink/ancestor security checks.
+///
+/// # Errors
+/// Returns an error if Level 3 checks, symlink checks, or shared-dir rules fail.
+pub fn resolve_paths_for_gui(
+    portable_flag: bool,
+    config_override: Option<&Path>,
+) -> Result<AppPaths> {
+    if let Some((sys_paths, _)) = system_level3_is_active()? {
+        if portable_flag || config_override.is_some() {
+            return Err(MaloError::Config(
+                "le mode portable et --config sont interdits lorsqu'un déploiement Niveau 3 système est actif"
+                    .to_owned(),
+            ));
+        }
+        return Ok(sys_paths);
+    }
+    if let Some(cfg_path) = config_override {
+        if portable_flag {
+            return Err(MaloError::Config(
+                "--portable et --config sont mutuellement exclusifs".to_owned(),
+            ));
+        }
+        let (paths, _) = resolve_config_override_paths(cfg_path)?;
+        return Ok(paths);
+    }
+    resolve_app_paths(portable_flag, SecurityLevel::Portable)
+}
+
 /// Resolves validated `AppPaths` and optional already-parsed `MaloConfig` (single read).
 /// Always checks immutable Level 3 system config first so `--portable` / `--config` can never
 /// downgrade or bypass a host-level `SystemShield` deployment.
@@ -160,29 +282,7 @@ pub fn resolve_paths(
                 "--portable et --config sont mutuellement exclusifs".to_owned(),
             ));
         }
-        let abs = if cfg_path.is_absolute() {
-            cfg_path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|err| MaloError::io("lecture dossier courant", err))?
-                .join(cfg_path)
-        };
-        let parent = abs
-            .parent()
-            .ok_or_else(|| MaloError::Config("chemin --config sans dossier parent".to_owned()))?
-            .to_path_buf();
-        if matches!(
-            parent.to_str(),
-            Some("/tmp" | "/private/tmp" | "/var/tmp" | "/dev/shm" | "/")
-        ) {
-            return Err(MaloError::Config(
-                "dossier partagé (/tmp, /private/tmp, /var/tmp, /dev/shm, /) interdit comme parent de --config"
-                    .to_owned(),
-            ));
-        }
-        if std::fs::symlink_metadata(&parent).is_ok() {
-            validate_secure_dir(&parent)?;
-        }
+        let (paths, abs) = resolve_config_override_paths(cfg_path)?;
         let loaded_cfg = load_optional_config(&abs)?;
         if loaded_cfg
             .as_ref()
@@ -193,32 +293,7 @@ pub fn resolve_paths(
                     .to_owned(),
             ));
         }
-        let runtime_dir = parent.join("runtime");
-        #[cfg(target_os = "macos")]
-        let socket_file = runtime_dir.join("m.sock");
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let socket_file = runtime_dir.join("malo.sock");
-        #[cfg(windows)]
-        let socket_file = runtime_dir.join("malo.pipe");
-        #[cfg(not(any(unix, windows)))]
-        let socket_file = PathBuf::new();
-
-        return Ok((
-            AppPaths {
-                portable: false,
-                audit_file: parent.join("audit.jsonl"),
-                audit_state_file: parent.join("audit.state"),
-                audit_anchor_file: parent.join("audit.head"),
-                vault_file: parent.join("vault.enc.json"),
-                vault_key_file: parent.join("vault.key"),
-                config_dir: parent.clone(),
-                state_dir: parent,
-                runtime_dir,
-                config_file: abs,
-                socket_file,
-            },
-            loaded_cfg,
-        ));
+        return Ok((paths, loaded_cfg));
     }
 
     let initial = resolve_app_paths(portable_flag, SecurityLevel::Portable)?;
@@ -227,14 +302,9 @@ pub fn resolve_paths(
         .as_ref()
         .is_some_and(|c| c.security_level == SecurityLevel::SystemShield)
     {
-        if portable_flag {
-            return Err(MaloError::Config(
-                "le mode portable est interdit au Niveau 3 (Bouclier Système)".to_owned(),
-            ));
-        }
-        return Ok((
-            resolve_app_paths(false, SecurityLevel::SystemShield)?,
-            loaded_cfg,
+        return Err(MaloError::Config(
+            "security_level = 3 (Bouclier Système) détecté dans une configuration utilisateur/portable sans déploiement système actif (utilisez `malo level set 3` selon docs/INSTALL_LEVEL3.md)"
+                .to_owned(),
         ));
     }
     Ok((initial, loaded_cfg))

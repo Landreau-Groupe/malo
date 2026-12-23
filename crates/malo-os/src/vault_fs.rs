@@ -395,11 +395,12 @@ pub fn read_secret_from_stdin(from_pipe: bool) -> Result<Zeroizing<String>> {
     }
 
     let cap = MAX_SECRET_VALUE_BYTES.saturating_add(2);
-    let mut raw = Zeroizing::new(Vec::with_capacity(256));
+    // Pre-allocate full capacity so plaintext bytes are never copied across heap reallocations.
+    let mut raw = Zeroizing::new(Vec::with_capacity(cap));
+    let mut byte = Zeroizing::new([0_u8; 1]);
 
     #[cfg(unix)]
     {
-        let mut byte = [0_u8; 1];
         loop {
             // SAFETY: reads 1 byte directly from `STDIN_FILENO` into `byte` without any
             // hidden `std::io::stdin().lock()` 8 KiB BufReader leaving plaintext in heap memory.
@@ -417,7 +418,7 @@ pub fn read_secret_from_stdin(from_pipe: bool) -> Result<Zeroizing<String>> {
                 }
                 return Err(MaloError::io("lecture secret stdin", err));
             }
-            if n == 0 || (!from_pipe && byte[0] == b'\n') {
+            if n == 0 || (!from_pipe && byte.as_slice() == b"\n") {
                 break;
             }
             if raw.len() >= cap {
@@ -425,19 +426,36 @@ pub fn read_secret_from_stdin(from_pipe: bool) -> Result<Zeroizing<String>> {
                     "valeur de secret trop volumineuse (> {MAX_SECRET_VALUE_BYTES} octets)"
                 )));
             }
-            raw.push(byte[0]);
+            raw.extend_from_slice(byte.as_slice());
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        loop {
+            let Some(slot) = byte.get_mut(0) else {
+                break;
+            };
+            let n = crate::windows::read_stdin_byte_unbuffered(slot)?;
+            if n == 0 || (!from_pipe && byte.as_slice() == b"\n") {
+                break;
+            }
+            if raw.len() >= cap {
+                return Err(MaloError::Vault(format!(
+                    "valeur de secret trop volumineuse (> {MAX_SECRET_VALUE_BYTES} octets)"
+                )));
+            }
+            raw.extend_from_slice(byte.as_slice());
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let stdin = std::io::stdin();
         let mut handle = stdin.lock();
-        let mut byte = [0_u8; 1];
         loop {
             let n = handle
-                .read(&mut byte)
+                .read(&mut *byte)
                 .map_err(|err| MaloError::io("lecture secret stdin", err))?;
-            if n == 0 || (!from_pipe && byte[0] == b'\n') {
+            if n == 0 || (!from_pipe && byte.as_slice() == b"\n") {
                 break;
             }
             if raw.len() >= cap {
@@ -445,7 +463,7 @@ pub fn read_secret_from_stdin(from_pipe: bool) -> Result<Zeroizing<String>> {
                     "valeur de secret trop volumineuse (> {MAX_SECRET_VALUE_BYTES} octets)"
                 )));
             }
-            raw.push(byte[0]);
+            raw.extend_from_slice(byte.as_slice());
         }
     }
 
@@ -455,11 +473,10 @@ pub fn read_secret_from_stdin(from_pipe: bool) -> Result<Zeroizing<String>> {
     if raw.last() == Some(&b'\r') {
         let _ = raw.pop();
     }
-    let bytes_owned = std::mem::take(&mut *raw);
-    let line = Zeroizing::new(
-        String::from_utf8(bytes_owned)
-            .map_err(|_| MaloError::Vault("valeur de secret non UTF-8".to_owned()))?,
-    );
+    // Validate UTF-8 in place so `raw` stays inside `Zeroizing` even on UTF-8 errors.
+    let valid_str = std::str::from_utf8(&raw)
+        .map_err(|_| MaloError::Vault("valeur de secret non UTF-8".to_owned()))?;
+    let line = Zeroizing::new(valid_str.to_owned());
     malo_core::vault::validate_secret_value(&line)?;
     Ok(line)
 }

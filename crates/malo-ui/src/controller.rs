@@ -567,6 +567,17 @@ pub fn wire_main_window(
         (None, None) => {}
     }
 
+    // Sync live WSLg/Wayland OS theme changes bidirectionally into the Slint UI.
+    #[cfg(target_os = "linux")]
+    {
+        let weak_theme = ui.as_weak();
+        crate::wayland_fallback::set_theme_change_handler(move |is_dark| {
+            if let Some(w) = weak_theme.upgrade() {
+                w.set_dark_mode(is_dark);
+            }
+        });
+    }
+
     // Wipe pending secret input & close any active modal pop-up when the main window closes.
     let weak_close = ui.as_weak();
     let st_close = Rc::clone(&state);

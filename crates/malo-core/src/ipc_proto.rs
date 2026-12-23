@@ -24,6 +24,9 @@ pub const MAX_JSON_DEPTH: usize = 8;
 pub enum ApprovalKind {
     FileAccess,
     SshExec,
+    /// Non-exec SSH operations (`connect`, `ping`, `cp`, `tunnel`, `copy-id`) whose summary lines
+    /// may contain localized French labels or UTF-8 local filenames while still banning ANSI/bidi.
+    SshOp,
     VaultExec,
 }
 
@@ -131,11 +134,14 @@ impl std::fmt::Debug for SecretPromptResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecretPromptResponse")
             .field("version", &self.version)
-            .field("id", &self.id)
+            .field("id", &crate::sanitize::strip_unsafe_display_chars(&self.id))
             .field("nonce", &"<redacted>")
             .field("decision", &self.decision)
             .field("secret_value", &"<redacted>")
-            .field("human_reason", &self.human_reason)
+            .field(
+                "human_reason",
+                &crate::sanitize::strip_unsafe_display_chars(&self.human_reason),
+            )
             .finish()
     }
 }
@@ -433,6 +439,20 @@ pub fn decode_payload(payload: &[u8]) -> Result<IpcMessage> {
     Ok(msg)
 }
 
+fn validate_ipc_id(id: &str, ctx: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(MaloError::Ipc(format!(
+            "id {ctx} invalide (caractères [A-Za-z0-9._:-] requis, 1..=128 octets)"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
     match msg {
         IpcMessage::StatusResponse { audit_head, .. }
@@ -444,9 +464,7 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
         }
         IpcMessage::ApprovalRequest(req) => validate_approval_request(req),
         IpcMessage::ApprovalResponse(resp) => {
-            if resp.id.is_empty() || resp.id.len() > 128 {
-                return Err(MaloError::Ipc("id ApprovalResponse invalide".to_owned()));
-            }
+            validate_ipc_id(&resp.id, "ApprovalResponse")?;
             if !is_valid_nonce_hex(&resp.nonce) {
                 return Err(MaloError::Ipc(
                     "nonce invalide dans ApprovalResponse".to_owned(),
@@ -456,11 +474,7 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
         }
         IpcMessage::SecretPromptRequest(req) => validate_secret_prompt_request(req),
         IpcMessage::SecretPromptResponse(resp) => {
-            if resp.id.is_empty() || resp.id.len() > 128 {
-                return Err(MaloError::Ipc(
-                    "id SecretPromptResponse invalide".to_owned(),
-                ));
-            }
+            validate_ipc_id(&resp.id, "SecretPromptResponse")?;
             if !is_valid_nonce_hex(&resp.nonce) {
                 return Err(MaloError::Ipc(
                     "nonce invalide dans SecretPromptResponse".to_owned(),
@@ -480,11 +494,7 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
         }
         IpcMessage::SshHostPromptRequest(req) => validate_ssh_host_prompt_request(req),
         IpcMessage::SshHostPromptResponse(resp) => {
-            if resp.id.is_empty() || resp.id.len() > 128 {
-                return Err(MaloError::Ipc(
-                    "id SshHostPromptResponse invalide".to_owned(),
-                ));
-            }
+            validate_ipc_id(&resp.id, "SshHostPromptResponse")?;
             if !is_valid_nonce_hex(&resp.nonce) {
                 return Err(MaloError::Ipc(
                     "nonce invalide dans SshHostPromptResponse".to_owned(),
@@ -516,9 +526,7 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
             "version ApprovalRequest invalide".to_owned(),
         ));
     }
-    if req.id.is_empty() || req.id.len() > 128 {
-        return Err(MaloError::Ipc("id ApprovalRequest invalide".to_owned()));
-    }
+    validate_ipc_id(&req.id, "ApprovalRequest")?;
     if !is_valid_nonce_hex(&req.nonce) {
         return Err(MaloError::Ipc(
             "nonce CSPRNG invalide dans ApprovalRequest".to_owned(),
@@ -532,6 +540,15 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
     if req.allow_ttl_seconds > MAX_ALLOW_TTL_SECONDS {
         return Err(MaloError::Ipc(
             "allow_ttl_seconds hors bornes dans ApprovalRequest".to_owned(),
+        ));
+    }
+    if matches!(
+        req.kind,
+        ApprovalKind::SshExec | ApprovalKind::SshOp | ApprovalKind::VaultExec
+    ) && req.commands.is_empty()
+    {
+        return Err(MaloError::Ipc(
+            "commands vide interdit dans ApprovalRequest pour une exécution SSH/Vault".to_owned(),
         ));
     }
     if req.commands.len() > HARD_MAX_SSH_COMMANDS {
@@ -559,11 +576,19 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
             ));
         }
     }
-    if req.kind == ApprovalKind::SshExec
-        && req.commands.iter().map(String::len).sum::<usize>() > HARD_MAX_SSH_TOTAL_CHARS
+    let total_cmd_bytes: usize = req.commands.iter().map(String::len).sum();
+    if matches!(req.kind, ApprovalKind::SshExec | ApprovalKind::SshOp)
+        && total_cmd_bytes > HARD_MAX_SSH_TOTAL_CHARS
     {
         return Err(MaloError::Ipc(
             "longueur cumulée des commandes SSH dépassée dans ApprovalRequest".to_owned(),
+        ));
+    }
+    if req.kind == ApprovalKind::VaultExec
+        && total_cmd_bytes > crate::vault::MAX_EXEC_TOTAL_CMD_BYTES
+    {
+        return Err(MaloError::Ipc(
+            "longueur cumulée des commandes Vault dépassée dans ApprovalRequest".to_owned(),
         ));
     }
     for cmd in &req.commands {
@@ -597,9 +622,7 @@ pub fn validate_secret_prompt_request(req: &SecretPromptRequest) -> Result<()> {
             "version SecretPromptRequest invalide".to_owned(),
         ));
     }
-    if req.id.is_empty() || req.id.len() > 128 {
-        return Err(MaloError::Ipc("id SecretPromptRequest invalide".to_owned()));
-    }
+    validate_ipc_id(&req.id, "SecretPromptRequest")?;
     if !is_valid_nonce_hex(&req.nonce) {
         return Err(MaloError::Ipc(
             "nonce invalide dans SecretPromptRequest".to_owned(),
@@ -641,11 +664,7 @@ pub fn validate_ssh_host_prompt_request(req: &SshHostPromptRequest) -> Result<()
             "version SshHostPromptRequest invalide".to_owned(),
         ));
     }
-    if req.id.is_empty() || req.id.len() > 128 {
-        return Err(MaloError::Ipc(
-            "id SshHostPromptRequest invalide".to_owned(),
-        ));
-    }
+    validate_ipc_id(&req.id, "SshHostPromptRequest")?;
     if !is_valid_nonce_hex(&req.nonce) {
         return Err(MaloError::Ipc(
             "nonce invalide dans SshHostPromptRequest".to_owned(),

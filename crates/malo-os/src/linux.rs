@@ -147,28 +147,33 @@ pub fn check_gui_runtime_prereqs() -> Result<()> {
     Ok(())
 }
 
-/// Safe RAII wrapper around `smithay-clipboard` bound to a live Wayland display handle.
-/// Kept in `malo-os` so `malo-ui` remains 100% `#![forbid(unsafe_code)]`.
-pub struct WaylandClipboard {
+/// Sound RAII wrapper around `smithay-clipboard` owning a `HasDisplayHandle` display token
+/// (such as `winit::event_loop::OwnedDisplayHandle`).
+/// Because `HasDisplayHandle` is an `unsafe trait` and `inner` is declared strictly before
+/// `_owner` (so Rust drops `inner` before `_owner`), safe callers in `malo-ui` cannot pass a
+/// dangling `wl_display` or violate drop order.
+pub struct WaylandClipboard<D: raw_window_handle::HasDisplayHandle> {
     inner: smithay_clipboard::Clipboard,
+    _owner: D,
 }
 
-impl WaylandClipboard {
-    /// Creates a Wayland clipboard from an active `winit` display handle.
-    ///
-    /// # Safety contract
-    /// The caller MUST drop `WaylandClipboard` before the underlying Wayland `EventLoop` /
-    /// `wl_display` is destroyed.
+impl<D: raw_window_handle::HasDisplayHandle> WaylandClipboard<D> {
+    /// Creates a Wayland clipboard bound to the lifetime of `owner`.
     #[must_use]
-    pub fn from_raw_display_handle(handle: raw_window_handle::RawDisplayHandle) -> Option<Self> {
-        let raw_window_handle::RawDisplayHandle::Wayland(wl) = handle else {
+    pub fn new(owner: D) -> Option<Self> {
+        let dh = owner.display_handle().ok()?;
+        let raw_window_handle::RawDisplayHandle::Wayland(wl) = dh.as_raw() else {
             return None;
         };
         let ptr = wl.display.as_ptr();
-        // SAFETY: `wl.display` is a live `NonNull<wl_display>` obtained from `EventLoop::display_handle()`;
-        // `WaylandClipboard` is owned by the event-loop scope and dropped before `EventLoop` drops.
+        // SAFETY: `HasDisplayHandle` is an `unsafe trait` guaranteeing `wl.display` is valid
+        // for the lifetime of `owner`. `inner` is dropped strictly before `_owner` by Rust
+        // field-drop order, and `_owner` is never exposed mutably.
         let inner = unsafe { smithay_clipboard::Clipboard::new(ptr) };
-        Some(Self { inner })
+        Some(Self {
+            inner,
+            _owner: owner,
+        })
     }
 
     #[must_use]
@@ -595,58 +600,13 @@ impl FanotifyGuard {
         }
     }
 
-    /// Adds a `FAN_OPEN_PERM` mark (plus `FAN_EVENT_ON_CHILD` on directories) after validating the
-    /// target is NOT a pseudo-FS (`fstatfs`), NOT a symlink (`O_NOFOLLOW` + `FAN_MARK_DONT_FOLLOW`),
-    /// NOT a broad root/system directory, and NOT in `extra_exclusions`.
-    ///
-    /// # Errors
-    /// Returns an error on forbidden filesystems/paths, symlinks, NUL bytes, or `fanotify_mark` failure.
-    pub fn mark_path(&self, path: &Path, extra_exclusions: &[PathBuf]) -> Result<()> {
-        let meta = std::fs::symlink_metadata(path).map_err(|err| {
-            MaloError::io(
-                format!(
-                    "stat mark {}",
-                    strip_unsafe_display_chars(&path.display().to_string())
-                ),
-                err,
-            )
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(MaloError::SymlinkRejected(path.to_path_buf()));
-        }
-        let canon = std::fs::canonicalize(path).map_err(|err| {
-            MaloError::io(
-                format!(
-                    "canonicalisation mark {}",
-                    strip_unsafe_display_chars(&path.display().to_string())
-                ),
-                err,
-            )
-        })?;
-        for exact in FORBIDDEN_MARK_EXACT_DIRS {
-            if canon == Path::new(exact) {
-                return Err(MaloError::Policy(format!(
-                    "refus de poser fanotify_mark sur la racine système large {exact}"
-                )));
-            }
-        }
-        for forbidden in IMMUTABLE_SYSTEM_DIRS {
-            if canon.starts_with(forbidden) {
-                return Err(MaloError::Policy(format!(
-                    "refus de poser fanotify_mark sur le dossier système/runtime immuable {forbidden}"
-                )));
-            }
-        }
-        for excl in extra_exclusions {
-            if canon == *excl || canon.starts_with(excl) {
-                return Err(MaloError::Policy(
-                    "refus de poser fanotify_mark sur un dossier/binaire runtime Malo".to_owned(),
-                ));
-            }
-        }
-
+    fn open_verified_mark_fd(
+        path: &Path,
+        extra_exclusions: &[PathBuf],
+    ) -> Result<(OwnedFd, libc::stat)> {
         let c_path = path_to_cstring(path)?;
-        // Open with O_PATH | O_NOFOLLOW | O_CLOEXEC to verify filesystem magic without side effects.
+        // Open FIRST with `O_PATH | O_NOFOLLOW | O_CLOEXEC` so every subsequent check and
+        // `fanotify_mark(fd, flags, mask, check_fd, NULL)` operate on the exact same inode (0 TOCTOU).
         // SAFETY: `c_path` is a live NUL-terminated string; returned fd is wrapped in `OwnedFd`.
         let check_raw = unsafe {
             libc::open(
@@ -655,78 +615,45 @@ impl FanotifyGuard {
             )
         };
         if check_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(MaloError::SymlinkRejected(path.to_path_buf()));
+            }
             return Err(MaloError::io(
-                "open O_PATH|O_NOFOLLOW avant fanotify_mark",
-                std::io::Error::last_os_error(),
+                format!(
+                    "open O_PATH|O_NOFOLLOW {}",
+                    strip_unsafe_display_chars(&path.display().to_string())
+                ),
+                err,
             ));
         }
         // SAFETY: `check_raw >= 0` is uniquely owned by `check_fd`.
         let check_fd = unsafe { OwnedFd::from_raw_fd(check_raw) };
-        if is_forbidden_pseudo_fs(&check_fd) {
-            return Err(MaloError::Policy(
-                "refus de poser fanotify_mark sur pseudo-filesystem noyau (procfs/sysfs/devtmpfs/cgroup)".to_owned(),
-            ));
-        }
 
-        let mask = if meta.file_type().is_dir() {
-            libc::FAN_OPEN_PERM | libc::FAN_EVENT_ON_CHILD
-        } else {
-            libc::FAN_OPEN_PERM
-        };
-        let flags = libc::FAN_MARK_ADD | libc::FAN_MARK_DONT_FOLLOW;
-        // SAFETY: `self.fd` is valid; `c_path` is a live NUL-terminated string.
-        let rc = unsafe {
-            libc::fanotify_mark(
-                self.fd.as_raw_fd(),
-                flags,
-                mask,
-                libc::AT_FDCWD,
-                c_path.as_ptr(),
-            )
-        };
-        if rc != 0 {
+        // SAFETY: zeroed `libc::stat` is valid to initialize via `fstat`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `check_fd` is a valid open `O_PATH` descriptor; `st` is valid writable memory.
+        if unsafe { libc::fstat(check_fd.as_raw_fd(), &raw mut st) } != 0 {
             return Err(MaloError::io(
-                format!(
-                    "fanotify_mark {}",
-                    strip_unsafe_display_chars(&path.display().to_string())
-                ),
+                "fstat O_PATH avant fanotify_mark",
                 std::io::Error::last_os_error(),
             ));
         }
-        Ok(())
-    }
-
-    /// Marks the mountpoint containing `path` with `FAN_OPEN_PERM | FAN_MARK_MOUNT | FAN_MARK_DONT_FOLLOW`
-    /// after verifying `path` is not a symlink, not a forbidden root/system/runtime path, and not a
-    /// pseudo-filesystem (`fstatfs`). Eliminates the newly-created-subdirectory race condition of
-    /// non-recursive `FAN_EVENT_ON_CHILD` marks and covers scattered `protected_files` on that mount.
-    ///
-    /// # Errors
-    /// Returns an error if `path` is a symlink, forbidden path, pseudo-FS, or `fanotify_mark` fails.
-    pub fn mark_mount(&self, path: &Path, extra_exclusions: &[PathBuf]) -> Result<u64> {
-        use std::os::unix::fs::MetadataExt;
-
-        let meta = std::fs::symlink_metadata(path).map_err(|err| {
-            MaloError::io(
-                format!(
-                    "stat mount {}",
-                    strip_unsafe_display_chars(&path.display().to_string())
-                ),
-                err,
-            )
-        })?;
-        if meta.file_type().is_symlink() {
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
             return Err(MaloError::SymlinkRejected(path.to_path_buf()));
         }
-        let canon = std::fs::canonicalize(path).map_err(|err| {
-            MaloError::io(
-                format!(
-                    "canonicalisation mount {}",
-                    strip_unsafe_display_chars(&path.display().to_string())
-                ),
-                err,
-            )
-        })?;
+
+        let canon = std::fs::read_link(format!("/proc/self/fd/{}", check_fd.as_raw_fd())).map_err(
+            |err| {
+                MaloError::io(
+                    format!(
+                        "résolution /proc/self/fd pour {}",
+                        strip_unsafe_display_chars(&path.display().to_string())
+                    ),
+                    err,
+                )
+            },
+        )?;
         for exact in FORBIDDEN_MARK_EXACT_DIRS {
             if canon == Path::new(exact) {
                 return Err(MaloError::Policy(format!(
@@ -749,38 +676,68 @@ impl FanotifyGuard {
                 "refus de poser fanotify_mark sur un dossier/binaire runtime Malo".to_owned(),
             ));
         }
+        if is_forbidden_pseudo_fs(&check_fd) {
+            return Err(MaloError::Policy(
+                "refus de poser fanotify_mark sur pseudo-filesystem noyau (procfs/sysfs/devtmpfs/cgroup)".to_owned(),
+            ));
+        }
+        Ok((check_fd, st))
+    }
 
-        let c_path = path_to_cstring(path)?;
-        // SAFETY: `c_path` is a live NUL-terminated string; returned fd is wrapped in `OwnedFd`.
-        let check_raw = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    /// Adds a `FAN_OPEN_PERM` mark (plus `FAN_EVENT_ON_CHILD` on directories) directly on the
+    /// verified `O_PATH | O_NOFOLLOW` descriptor (`pathname == NULL`, zero path TOCTOU).
+    ///
+    /// # Errors
+    /// Returns an error on forbidden filesystems/paths, symlinks, NUL bytes, or `fanotify_mark` failure.
+    pub fn mark_path(&self, path: &Path, extra_exclusions: &[PathBuf]) -> Result<()> {
+        let (check_fd, st) = Self::open_verified_mark_fd(path, extra_exclusions)?;
+        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        let mask = if is_dir {
+            libc::FAN_OPEN_PERM | libc::FAN_EVENT_ON_CHILD
+        } else {
+            libc::FAN_OPEN_PERM
+        };
+        let flags = libc::FAN_MARK_ADD | libc::FAN_MARK_DONT_FOLLOW;
+        // SAFETY: `self.fd` and `check_fd` are live descriptors; Linux `fanotify_mark` supports
+        // `pathname == NULL` with an `O_PATH` `dirfd` to mark the exact opened inode without TOCTOU.
+        let rc = unsafe {
+            libc::fanotify_mark(
+                self.fd.as_raw_fd(),
+                flags,
+                mask,
+                check_fd.as_raw_fd(),
+                std::ptr::null(),
             )
         };
-        if check_raw < 0 {
+        if rc != 0 {
             return Err(MaloError::io(
-                "open O_PATH|O_NOFOLLOW avant fanotify_mark FAN_MARK_MOUNT",
+                format!(
+                    "fanotify_mark {}",
+                    strip_unsafe_display_chars(&path.display().to_string())
+                ),
                 std::io::Error::last_os_error(),
             ));
         }
-        // SAFETY: `check_raw >= 0` is uniquely owned by `check_fd`.
-        let check_fd = unsafe { OwnedFd::from_raw_fd(check_raw) };
-        if is_forbidden_pseudo_fs(&check_fd) {
-            return Err(MaloError::Policy(
-                "refus de poser FAN_MARK_MOUNT sur pseudo-filesystem noyau (procfs/sysfs/devtmpfs/tmpfs/cgroup)".to_owned(),
-            ));
-        }
+        Ok(())
+    }
 
+    /// Marks the mountpoint containing `path` directly on its verified `O_PATH | O_NOFOLLOW`
+    /// descriptor (`pathname == NULL`, zero path TOCTOU) and returns `st.st_dev` from `fstat`.
+    ///
+    /// # Errors
+    /// Returns an error if `path` is a symlink, forbidden path, pseudo-FS, or `fanotify_mark` fails.
+    pub fn mark_mount(&self, path: &Path, extra_exclusions: &[PathBuf]) -> Result<u64> {
+        let (check_fd, st) = Self::open_verified_mark_fd(path, extra_exclusions)?;
         let flags = libc::FAN_MARK_ADD | libc::FAN_MARK_MOUNT | libc::FAN_MARK_DONT_FOLLOW;
-        // SAFETY: `self.fd` is valid; `c_path` is a live NUL-terminated string.
+        // SAFETY: `self.fd` and `check_fd` are live descriptors; `pathname == NULL` marks the exact
+        // mount backing `check_fd` without re-traversing path components.
         let rc = unsafe {
             libc::fanotify_mark(
                 self.fd.as_raw_fd(),
                 flags,
                 libc::FAN_OPEN_PERM,
-                libc::AT_FDCWD,
-                c_path.as_ptr(),
+                check_fd.as_raw_fd(),
+                std::ptr::null(),
             )
         };
         if rc != 0 {
@@ -792,7 +749,11 @@ impl FanotifyGuard {
                 std::io::Error::last_os_error(),
             ));
         }
-        Ok(meta.dev())
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "st_dev est u64 sur x86_64/aarch64 mais varie selon l'architecture Linux"
+        )]
+        Ok(st.st_dev as u64)
     }
 
     /// Polls for a single permission event with timeout (ms), strictly validating metadata headers.
@@ -1081,10 +1042,10 @@ fn filter_validated_display_env(
 
 fn kill_child_process_group(child: &mut std::process::Child) {
     if let Ok(pgid) = i32::try_from(child.id())
-        && pgid > 0
+        && pgid > 1
     {
         // SAFETY: `child` called `setpgid(0, 0)` in `pre_exec` and has not yet been reaped,
-        // so `-pgid` targets exclusively the child process group.
+        // so `-pgid` (`pgid > 1`) targets exclusively the child process group.
         unsafe {
             let _ = libc::kill(-pgid, libc::SIGKILL);
         }
@@ -1095,7 +1056,9 @@ fn kill_child_process_group(child: &mut std::process::Child) {
 
 fn prepare_popup_child(drop_ids: Option<(u32, u32)>) -> std::io::Result<()> {
     // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the popup in its own process group.
-    let _ = unsafe { libc::setpgid(0, 0) };
+    if unsafe { libc::setpgid(0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     if let Some((uid, gid)) = drop_ids {
         drop_privileges_ordered(uid, gid)?;
     }

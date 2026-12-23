@@ -6,11 +6,13 @@
 use std::collections::BTreeSet;
 
 use crate::config::{
-    Environment, SshConfig, SshHost, validate_ssh_alias, validate_ssh_identity_file,
-    validate_ssh_jump_host, validate_ssh_target,
+    Environment, SshConfig, SshHost, normalized_ssh_hostname, validate_ssh_alias,
+    validate_ssh_identity_file, validate_ssh_jump_host, validate_ssh_target,
 };
 use crate::error::{MaloError, Result};
-use crate::sanitize::strip_unsafe_display_chars;
+use crate::sanitize::{
+    is_dangerous_unicode, is_strict_printable_ascii, strip_unsafe_display_chars,
+};
 
 pub const MAX_MULTI_HOSTS: usize = 10;
 
@@ -41,6 +43,9 @@ pub fn split_ssh_target(target: &str) -> (Option<&str>, &str, Option<&str>) {
 /// Returns an error if no host matches or if the prefix matches multiple hosts ambiguously.
 pub fn resolve_host_exact_or_prefix<'a>(config: &'a SshConfig, query: &str) -> Result<&'a SshHost> {
     let q = query.trim();
+    if q.is_empty() {
+        return Err(MaloError::SshRejected("hôte SSH vide".to_owned()));
+    }
     if let Some(exact) = config.hosts.iter().find(|h| h.alias == q) {
         return Ok(exact);
     }
@@ -127,18 +132,32 @@ pub fn resolve_host_selectors<'a>(
 }
 
 /// Resolves a host's `jump_host` specification recursively across `malo.toml` aliases into
-/// concrete OpenSSH `-J` hop target(s) (with cycle detection up to depth 5).
+/// concrete OpenSSH `-J` hop target(s) (with cycle detection up to depth 5 and prod-pivot block).
 ///
 /// # Errors
-/// Returns an error if a cycle or invalid hop is encountered.
+/// Returns an error if a cycle, prod-pivot from non-prod, or invalid hop is encountered.
 pub fn resolve_jump_spec(config: &SshConfig, host: &SshHost) -> Result<Option<String>> {
     let Some(ref raw_jump) = host.jump_host else {
         return Ok(None);
     };
+    let prod_hostnames: BTreeSet<String> = config
+        .hosts
+        .iter()
+        .filter(|h| h.environment.is_prod())
+        .map(|h| normalized_ssh_hostname(&h.target))
+        .collect();
     let mut hops = Vec::new();
-    let mut visited = BTreeSet::new();
-    visited.insert(host.alias.clone());
-    expand_jump_recursive(config, raw_jump, &mut visited, &mut hops, 0)?;
+    let mut active = BTreeSet::new();
+    active.insert(host.alias.clone());
+    expand_jump_recursive(
+        config,
+        &prod_hostnames,
+        raw_jump,
+        host.environment.is_prod(),
+        &mut active,
+        &mut hops,
+        0,
+    )?;
     if hops.is_empty() {
         Ok(None)
     } else {
@@ -148,8 +167,10 @@ pub fn resolve_jump_spec(config: &SshConfig, host: &SshHost) -> Result<Option<St
 
 fn expand_jump_recursive(
     config: &SshConfig,
+    prod_hostnames: &BTreeSet<String>,
     spec: &str,
-    visited: &mut BTreeSet<String>,
+    allow_prod_hops: bool,
+    active: &mut BTreeSet<String>,
     out: &mut Vec<String>,
     depth: usize,
 ) -> Result<()> {
@@ -163,23 +184,61 @@ fn expand_jump_recursive(
         if hop.is_empty() {
             continue;
         }
+        if out.len() >= 16 {
+            return Err(MaloError::SshRejected(
+                "chaîne de rebonds SSH (-J) trop étendue (max 16 sauts)".to_owned(),
+            ));
+        }
         if let Some(jump_host) = config.hosts.iter().find(|h| h.alias == hop) {
-            if !visited.insert(jump_host.alias.clone()) {
+            if !allow_prod_hops && jump_host.environment.is_prod() {
+                return Err(MaloError::SshRejected(format!(
+                    "rebond ProxyJump (-J) vers l'hôte PROD '{}' interdit depuis un hôte non-PROD",
+                    strip_unsafe_display_chars(&jump_host.alias)
+                )));
+            }
+            if !active.insert(jump_host.alias.clone()) {
                 return Err(MaloError::SshRejected(format!(
                     "boucle de rebonds SSH (-J) détectée sur '{}'",
                     strip_unsafe_display_chars(&jump_host.alias)
                 )));
             }
             if let Some(ref parent_jump) = jump_host.jump_host {
-                expand_jump_recursive(config, parent_jump, visited, out, depth.saturating_add(1))?;
+                expand_jump_recursive(
+                    config,
+                    prod_hostnames,
+                    parent_jump,
+                    allow_prod_hops,
+                    active,
+                    out,
+                    depth.saturating_add(1),
+                )?;
             }
+            active.remove(&jump_host.alias);
             out.push(jump_host.target.clone());
         } else {
             validate_ssh_target(hop)?;
+            if !allow_prod_hops && prod_hostnames.contains(&normalized_ssh_hostname(hop)) {
+                return Err(MaloError::SshRejected(format!(
+                    "rebond ProxyJump (-J) vers la cible PROD '{}' interdit depuis un hôte non-PROD",
+                    strip_unsafe_display_chars(hop)
+                )));
+            }
             out.push(hop.to_owned());
         }
     }
     Ok(())
+}
+
+fn format_user_host(user: Option<&str>, clean_host: &str, bracket_ipv6: bool) -> String {
+    let host_part = if bracket_ipv6 && clean_host.contains(':') && !clean_host.starts_with('[') {
+        format!("[{clean_host}]")
+    } else {
+        clean_host.to_owned()
+    };
+    match user {
+        Some(u) => format!("{u}@{host_part}"),
+        None => host_part,
+    }
 }
 
 fn push_common_host_opts(
@@ -187,6 +246,7 @@ fn push_common_host_opts(
     config: &SshConfig,
     host: &SshHost,
     port_flag: &str,
+    bracket_ipv6: bool,
 ) -> Result<String> {
     validate_ssh_target(&host.target)?;
     if let Some(jump) = resolve_jump_spec(config, host)? {
@@ -203,10 +263,7 @@ fn push_common_host_opts(
         argv.push(port_flag.to_owned());
         argv.push(p.to_owned());
     }
-    Ok(match user {
-        Some(u) => format!("{u}@{clean_host}"),
-        None => clean_host.to_owned(),
-    })
+    Ok(format_user_host(user, clean_host, bracket_ipv6))
 }
 
 /// Builds hardened OpenSSH arguments for either batch execution (`interactive = false`) or an
@@ -235,7 +292,7 @@ pub fn build_host_ssh_argv(
         argv.push("-o".to_owned());
         argv.push("RequestTTY=no".to_owned());
     }
-    let formatted_target = push_common_host_opts(&mut argv, config, host, "-p")?;
+    let formatted_target = push_common_host_opts(&mut argv, config, host, "-p", false)?;
     argv.push("--".to_owned());
     argv.push(formatted_target);
     Ok(argv)
@@ -244,8 +301,14 @@ pub fn build_host_ssh_argv(
 /// Builds hardened non-interactive OpenSSH connectivity probe arguments (`malo ssh ping`).
 ///
 /// # Errors
-/// Returns an error if host metadata fails validation.
+/// Returns an error if the host is `prod` (with `allow_prod_readonly = false`) or metadata fails validation.
 pub fn build_ping_argv(config: &SshConfig, host: &SshHost) -> Result<Vec<String>> {
+    if host.environment.is_prod() && !config.allow_prod_readonly {
+        return Err(MaloError::SshRejected(format!(
+            "ping SSH sur l'hôte PROD '{}' bloqué par défaut (allow_prod_readonly = false)",
+            strip_unsafe_display_chars(&host.alias)
+        )));
+    }
     let mut argv = vec![
         "-o".to_owned(),
         "BatchMode=yes".to_owned(),
@@ -264,7 +327,7 @@ pub fn build_ping_argv(config: &SshConfig, host: &SshHost) -> Result<Vec<String>
         "-o".to_owned(),
         "RequestTTY=no".to_owned(),
     ];
-    let formatted_target = push_common_host_opts(&mut argv, config, host, "-p")?;
+    let formatted_target = push_common_host_opts(&mut argv, config, host, "-p", false)?;
     argv.push("--".to_owned());
     argv.push(formatted_target);
     argv.push("true".to_owned());
@@ -281,15 +344,77 @@ pub struct ScpOperation {
     pub summary: String,
 }
 
-fn validate_cp_path(path: &str) -> Result<()> {
+fn validate_cp_local_path(path: &str) -> Result<()> {
     if path.is_empty() || path.len() > 1_024 {
         return Err(MaloError::SshRejected(
-            "chemin scp vide ou trop long".to_owned(),
+            "chemin local scp vide ou trop long".to_owned(),
         ));
     }
-    if path.starts_with('-') || path.contains('\0') || path.bytes().any(|b| b < 0x20 || b == 0x7F) {
+    if path.starts_with('-')
+        || path.trim_start().starts_with('-')
+        || path.contains('\0')
+        || path.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || path.chars().any(is_dangerous_unicode)
+    {
         return Err(MaloError::SshRejected(format!(
-            "chemin scp invalide : '{}'",
+            "chemin local scp invalide : '{}'",
+            strip_unsafe_display_chars(path)
+        )));
+    }
+    // On Unix, OpenSSH `scp` treats any argument with `:` before `/` as a remote host spec!
+    let is_win_drive = cfg!(windows)
+        && path.len() >= 3
+        && path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && path.as_bytes().get(1) == Some(&b':')
+        && matches!(path.as_bytes().get(2), Some(b'/' | b'\\'));
+    if !is_win_drive
+        && let Some(colon_idx) = path.find(':')
+        && path.find('/').is_none_or(|slash_idx| colon_idx < slash_idx)
+    {
+        return Err(MaloError::SshRejected(
+            "chemin local scp ambigu contenant ':' avant '/' (utilisez './...' ou un chemin absolu)"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_cp_remote_path(path: &str) -> Result<()> {
+    if path.is_empty() || path.len() > 1_024 {
+        return Err(MaloError::SshRejected(
+            "chemin distant scp vide ou trop long".to_owned(),
+        ));
+    }
+    if !is_strict_printable_ascii(path)
+        || path.starts_with('-')
+        || path.trim_start().starts_with('-')
+        || path.chars().any(|c| {
+            c.is_ascii_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|'
+                        | '&'
+                        | '$'
+                        | '`'
+                        | '('
+                        | ')'
+                        | '{'
+                        | '}'
+                        | '*'
+                        | '?'
+                        | '<'
+                        | '>'
+                        | '\''
+                        | '"'
+                        | '\\'
+                        | '~'
+                        | '#'
+                        | '!'
+                )
+        })
+    {
+        return Err(MaloError::SshRejected(format!(
+            "chemin distant scp invalide (ASCII strict sans espace ni métacaractère shell requis) : '{}'",
             strip_unsafe_display_chars(path)
         )));
     }
@@ -297,9 +422,18 @@ fn validate_cp_path(path: &str) -> Result<()> {
 }
 
 fn parse_remote_spec(spec: &str) -> Option<(&str, &str)> {
-    // Avoid confusing Windows drive letters (`C:\...`) with `alias:/path`.
+    // Handle bracketed IPv6 remote targets `[ipv6]:path` (even with empty path so caller rejects it).
+    if let Some(after_open) = spec.strip_prefix('[')
+        && let Some((host, rhs)) = after_open.split_once("]:")
+    {
+        return Some((host, rhs));
+    }
     let (lhs, rhs) = spec.split_once(':')?;
-    if lhs.len() <= 1 || lhs.contains(['/', '\\']) || rhs.is_empty() {
+    // Avoid confusing Windows drive letters (`C:\...` or `C:/...` on Windows) with `alias:/path`.
+    let is_win_drive = lhs.len() == 1
+        && lhs.bytes().all(|b| b.is_ascii_alphabetic())
+        && (rhs.starts_with('\\') || (cfg!(windows) && rhs.starts_with('/')));
+    if is_win_drive || lhs.contains('/') {
         return None;
     }
     Some((lhs, rhs))
@@ -337,9 +471,9 @@ pub fn build_scp_operation(config: &SshConfig, src: &str, dst: &str) -> Result<S
             ));
         }
     };
-    validate_cp_path(local_path)?;
-    validate_cp_path(remote_path)?;
-    if host.environment.is_prod() && (is_upload || !config.allow_prod_readonly) {
+    validate_cp_local_path(local_path)?;
+    validate_cp_remote_path(remote_path)?;
+    if host.environment.is_prod() {
         return Err(MaloError::SshRejected(format!(
             "transfert scp sur l'hôte PROD '{}' bloqué par défaut",
             strip_unsafe_display_chars(&host.alias)
@@ -358,7 +492,7 @@ pub fn build_scp_operation(config: &SshConfig, src: &str, dst: &str) -> Result<S
         "-o".to_owned(),
         "BatchMode=no".to_owned(),
     ];
-    let formatted_target = push_common_host_opts(&mut argv, config, host, "-P")?;
+    let formatted_target = push_common_host_opts(&mut argv, config, host, "-P", true)?;
     let remote_arg = format!("{formatted_target}:{remote_path}");
     argv.push("--".to_owned());
     if is_upload {
@@ -373,7 +507,11 @@ pub fn build_scp_operation(config: &SshConfig, src: &str, dst: &str) -> Result<S
         environment: host.environment,
         direction,
         argv,
-        summary: format!("scp {src} -> {dst} ({direction})"),
+        summary: format!(
+            "scp {} -> {} ({direction})",
+            strip_unsafe_display_chars(src),
+            strip_unsafe_display_chars(dst)
+        ),
     })
 }
 
@@ -387,20 +525,64 @@ pub struct TunnelOperation {
 }
 
 fn parse_port(raw: &str) -> Result<u16> {
-    let p = raw
-        .parse::<u16>()
-        .map_err(|_| MaloError::SshRejected(format!("port TCP invalide : '{raw}'")))?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(MaloError::SshRejected(format!(
+            "port TCP invalide : '{}'",
+            strip_unsafe_display_chars(raw)
+        )));
+    }
+    let p = raw.parse::<u16>().map_err(|_| {
+        MaloError::SshRejected(format!(
+            "port TCP invalide : '{}'",
+            strip_unsafe_display_chars(raw)
+        ))
+    })?;
     if p == 0 {
         return Err(MaloError::SshRejected("port TCP 0 interdit".to_owned()));
     }
     Ok(p)
 }
 
+fn parse_tunnel_spec(spec: &str) -> Result<(u16, String, u16)> {
+    let trimmed = spec.trim();
+    if let Some((lp, rest)) = trimmed.split_once(':') {
+        if let Some(after_open) = rest.strip_prefix('[') {
+            let Some((ipv6, rp)) = after_open.split_once("]:") else {
+                return Err(MaloError::SshRejected(
+                    "spécification de tunnel IPv6 invalide (attendu : LOCAL:[ipv6]:DISTANT)"
+                        .to_owned(),
+                ));
+            };
+            let bracketed = format!("[{ipv6}]");
+            validate_ssh_target(&bracketed)?;
+            return Ok((parse_port(lp)?, bracketed, parse_port(rp)?));
+        }
+        if let Some((rhost, rp)) = rest.split_once(':') {
+            if rp.contains(':') {
+                return Err(MaloError::SshRejected(
+                    "spécification de tunnel invalide : utilisez [ipv6] pour IPv6".to_owned(),
+                ));
+            }
+            validate_ssh_target(rhost)?;
+            if rhost.contains('@') {
+                return Err(MaloError::SshRejected(
+                    "hôte distant de tunnel invalide (pas de '@')".to_owned(),
+                ));
+            }
+            return Ok((parse_port(lp)?, rhost.to_owned(), parse_port(rp)?));
+        }
+        return Ok((parse_port(lp)?, "127.0.0.1".to_owned(), parse_port(rest)?));
+    }
+    let port = parse_port(trimmed)?;
+    Ok((port, "127.0.0.1".to_owned(), port))
+}
+
 /// Builds a strictly loopback-bound (`127.0.0.1`) SSH local port-forwarding invocation.
-/// Accepts `<port>`, `<local_port>:<remote_port>`, or `<local_port>:<remote_host>:<remote_port>`.
+/// Accepts `<port>`, `<local_port>:<remote_port>`, or `<local_port>:<remote_host>:<remote_port>`
+/// (including bracketed IPv6 `LOCAL:[ipv6]:DISTANT`).
 ///
 /// # Errors
-/// Returns an error on invalid port/host, non-loopback bind attempt, or `prod` host.
+/// Returns an error on invalid port/host, lateral pivot to a `prod` host, or `prod` tunnel host.
 pub fn build_tunnel_operation(
     config: &SshConfig,
     host: &SshHost,
@@ -412,33 +594,27 @@ pub fn build_tunnel_operation(
             strip_unsafe_display_chars(&host.alias)
         )));
     }
-    let parts: Vec<&str> = spec.trim().split(':').collect();
-    let (local_port, remote_host, remote_port) = match parts.as_slice() {
-        [p] => {
-            let port = parse_port(p)?;
-            (port, "127.0.0.1", port)
-        }
-        [lp, rp] => (parse_port(lp)?, "127.0.0.1", parse_port(rp)?),
-        [lp, rhost, rp] => {
-            validate_ssh_target(rhost)?;
-            if rhost.contains('@') {
-                return Err(MaloError::SshRejected(
-                    "hôte distant de tunnel invalide (pas de '@')".to_owned(),
-                ));
-            }
-            (parse_port(lp)?, *rhost, parse_port(rp)?)
-        }
-        _ => {
-            return Err(MaloError::SshRejected(
-                "spécification de tunnel invalide (attendu : PORT, LOCAL:DISTANT ou LOCAL:HOTE:DISTANT)"
-                    .to_owned(),
-            ));
-        }
-    };
+    let (local_port, remote_host, remote_port) = parse_tunnel_spec(spec)?;
+    let norm_rhost = normalized_ssh_hostname(&remote_host);
+    if let Some(prod_match) = config
+        .hosts
+        .iter()
+        .find(|h| h.environment.is_prod() && normalized_ssh_hostname(&h.target) == norm_rhost)
+    {
+        return Err(MaloError::SshRejected(format!(
+            "pivot de tunnel SSH vers l'hôte PROD '{}' ({}) interdit",
+            strip_unsafe_display_chars(&prod_match.alias),
+            strip_unsafe_display_chars(&remote_host)
+        )));
+    }
     let forward_spec = format!("127.0.0.1:{local_port}:{remote_host}:{remote_port}");
     let mut argv = vec![
+        "-F".to_owned(),
+        "none".to_owned(),
         "-N".to_owned(),
         "-T".to_owned(),
+        "-o".to_owned(),
+        "GatewayPorts=no".to_owned(),
         "-o".to_owned(),
         "ExitOnForwardFailure=yes".to_owned(),
         "-o".to_owned(),
@@ -452,7 +628,7 @@ pub fn build_tunnel_operation(
         "-L".to_owned(),
         forward_spec.clone(),
     ];
-    let formatted_target = push_common_host_opts(&mut argv, config, host, "-p")?;
+    let formatted_target = push_common_host_opts(&mut argv, config, host, "-p", false)?;
     argv.push("--".to_owned());
     argv.push(formatted_target);
     Ok(TunnelOperation {
@@ -464,6 +640,7 @@ pub fn build_tunnel_operation(
 }
 
 /// Builds a hardened `ssh-copy-id` invocation (blocked on `prod`).
+/// Uses `-o ProxyJump=...` instead of `-J` for compatibility with `/usr/bin/ssh-copy-id`.
 ///
 /// # Errors
 /// Returns an error if the host is `prod` or metadata fails validation.
@@ -474,6 +651,7 @@ pub fn build_copy_id_argv(config: &SshConfig, host: &SshHost) -> Result<Vec<Stri
             strip_unsafe_display_chars(&host.alias)
         )));
     }
+    validate_ssh_target(&host.target)?;
     let mut argv = vec![
         "-o".to_owned(),
         "ForwardAgent=no".to_owned(),
@@ -481,8 +659,29 @@ pub fn build_copy_id_argv(config: &SshConfig, host: &SshHost) -> Result<Vec<Stri
         "ForwardX11=no".to_owned(),
         "-o".to_owned(),
         "PermitLocalCommand=no".to_owned(),
+        "-o".to_owned(),
+        "ClearAllForwardings=yes".to_owned(),
     ];
-    let formatted_target = push_common_host_opts(&mut argv, config, host, "-p")?;
+    if let Some(jump) = resolve_jump_spec(config, host)? {
+        argv.push("-o".to_owned());
+        argv.push(format!("ProxyJump={jump}"));
+    }
+    if let Some(ref id_file) = host.identity_file {
+        validate_ssh_identity_file(id_file)?;
+        if id_file.contains('\\') {
+            return Err(MaloError::SshRejected(
+                "chemin IdentityFile avec '\\' interdit pour ssh-copy-id".to_owned(),
+            ));
+        }
+        argv.push("-i".to_owned());
+        argv.push(id_file.clone());
+    }
+    let (user, clean_host, port) = split_ssh_target(&host.target);
+    if let Some(p) = port {
+        argv.push("-p".to_owned());
+        argv.push(p.to_owned());
+    }
+    let formatted_target = format_user_host(user, clean_host, false);
     argv.push("--".to_owned());
     argv.push(formatted_target);
     Ok(argv)
@@ -542,14 +741,16 @@ fn finalize_openssh_block(block: &OpenSshBlock, default_env: Environment, out: &
     }
 }
 
-/// Parses an OpenSSH `config` text deterministically into validated `SshHost` entries, skipping
+/// Parses an OpenSSH `config` text deterministically into validated `SshHost` entries, applying
+/// OpenSSH first-match-wins semantics, normalizing `\r`, stripping `#` comments, and skipping
 /// wildcard blocks (`Host *`, `Host *.example.com`) and invalid directives.
 #[must_use]
 pub fn parse_openssh_config(content: &str, default_env: Environment) -> Vec<SshHost> {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = Vec::new();
     let mut current: Option<OpenSshBlock> = None;
 
-    for raw_line in content.lines() {
+    for raw_line in normalized.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -558,17 +759,21 @@ pub fn parse_openssh_config(content: &str, default_env: Environment) -> Vec<SshH
         let Some(key) = parts.next().map(str::trim) else {
             continue;
         };
-        let val = parts.next().map_or("", |s| {
+        let raw_val = parts.next().map_or("", |s| {
             s.trim().trim_start_matches('=').trim().trim_matches('"')
         });
-        if val.is_empty() {
+        if raw_val.is_empty() {
             continue;
         }
         if key.eq_ignore_ascii_case("Host") {
             if let Some(prev) = current.take() {
                 finalize_openssh_block(&prev, default_env, &mut out);
             }
-            let aliases = val.split_whitespace().map(ToOwned::to_owned).collect();
+            let without_comment = raw_val.split('#').next().unwrap_or("").trim();
+            let aliases = without_comment
+                .split_whitespace()
+                .map(ToOwned::to_owned)
+                .collect();
             current = Some(OpenSshBlock {
                 aliases,
                 ..OpenSshBlock::default()
@@ -581,16 +786,33 @@ pub fn parse_openssh_config(content: &str, default_env: Environment) -> Vec<SshH
             }
             continue;
         }
+        let val = raw_val
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        if val.is_empty() {
+            continue;
+        }
         if let Some(ref mut blk) = current {
             if key.eq_ignore_ascii_case("HostName") {
-                blk.hostname = Some(val.to_owned());
+                if blk.hostname.is_none() {
+                    blk.hostname = Some(val.to_owned());
+                }
             } else if key.eq_ignore_ascii_case("User") {
-                blk.user = Some(val.to_owned());
+                if blk.user.is_none() {
+                    blk.user = Some(val.to_owned());
+                }
             } else if key.eq_ignore_ascii_case("Port") {
-                blk.port = Some(val.to_owned());
+                if blk.port.is_none() {
+                    blk.port = Some(val.to_owned());
+                }
             } else if key.eq_ignore_ascii_case("ProxyJump") {
-                blk.jump_host = Some(val.to_owned());
-            } else if key.eq_ignore_ascii_case("IdentityFile") {
+                if blk.jump_host.is_none() {
+                    blk.jump_host = Some(val.to_owned());
+                }
+            } else if key.eq_ignore_ascii_case("IdentityFile") && blk.identity_file.is_none() {
                 blk.identity_file = Some(val.to_owned());
             }
         }
@@ -614,29 +836,44 @@ pub fn export_openssh_config(hosts: &[SshHost]) -> String {
             out.push('\n');
         }
         out.push_str("Host ");
-        out.push_str(&h.alias);
+        out.push_str(&strip_unsafe_display_chars(&h.alias));
         out.push('\n');
         out.push_str("    HostName ");
-        out.push_str(clean_host);
+        out.push_str(&strip_unsafe_display_chars(clean_host));
         out.push('\n');
         if let Some(u) = user {
             out.push_str("    User ");
-            out.push_str(u);
+            out.push_str(&strip_unsafe_display_chars(u));
             out.push('\n');
         }
         if let Some(p) = port {
             out.push_str("    Port ");
-            out.push_str(p);
+            out.push_str(&strip_unsafe_display_chars(p));
             out.push('\n');
         }
         if let Some(ref jump) = h.jump_host {
-            out.push_str("    ProxyJump ");
-            out.push_str(jump);
-            out.push('\n');
+            let clean_jump: String = jump
+                .split(',')
+                .map(|hop| strip_unsafe_display_chars(hop.trim()))
+                .filter(|hop| !hop.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            if !clean_jump.is_empty() {
+                out.push_str("    ProxyJump ");
+                out.push_str(&clean_jump);
+                out.push('\n');
+            }
         }
         if let Some(ref id_file) = h.identity_file {
+            let clean_id = strip_unsafe_display_chars(id_file.trim());
             out.push_str("    IdentityFile ");
-            out.push_str(id_file);
+            if clean_id.chars().any(char::is_whitespace) {
+                out.push('"');
+                out.push_str(&clean_id);
+                out.push('"');
+            } else {
+                out.push_str(&clean_id);
+            }
             out.push('\n');
         }
     }

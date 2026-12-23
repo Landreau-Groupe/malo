@@ -33,21 +33,23 @@ export component MaloIcon inherits Rectangle {
     }
 }
 
-// Emblème officiel Malo dans la barre latérale (icône bouclier obsidian-cyan haute netteté).
+// Emblème vectoriel géométrique Malo dans la barre latérale (SVG pur, zéro rendu IA).
 export component MaloBrandMark inherits Rectangle {
     in property <length> box-size: 34px;
 
     width: root.box-size;
     height: root.box-size;
-    border-radius: 10px;
-    background: transparent;
-    clip: true;
+    border-radius: 9px;
+    background: @linear-gradient(180deg, #3B82F6 0%, #1D4ED8 100%);
+    border-width: 1px;
+    border-color: Theme.dark-mode ? #60A5FA : #1D4ED8;
 
-    Image {
-        width: root.box-size;
-        height: root.box-size;
-        image-fit: contain;
-        source: @image-url("../assets/malo-icon-64.png");
+    MaloIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: "mark";
+        size: root.box-size * 0.62;
+        tint: #FFFFFF;
     }
 }
 

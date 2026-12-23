@@ -1,4 +1,3 @@
-use std::io::IsTerminal;
 use std::path::Path;
 use std::process::Command;
 
@@ -25,7 +24,7 @@ use crate::cli::{
 };
 use crate::context::{
     AppContext, EXIT_ALERT, EXIT_HUMAN_DENIED, EXIT_OK, gate_with_system_notification,
-    print_human_denial_for_agent, safe_disp, safe_err,
+    print_human_denial_for_agent, require_reason_if_noninteractive, safe_disp, safe_err,
 };
 
 pub(crate) const fn env_from_arg(e: EnvArg) -> Environment {
@@ -34,24 +33,6 @@ pub(crate) const fn env_from_arg(e: EnvArg) -> Environment {
         EnvArg::Staging => Environment::Staging,
         EnvArg::Prod => Environment::Prod,
     }
-}
-
-/// Enforces an explicit non-empty `--reason` (`-m`) when invoked non-interactively (e.g. by an AI
-/// agent) outside `--dry-run` and `--mock-decision` modes, matching `sshm` governance discipline.
-pub(crate) fn require_reason_if_noninteractive(
-    reason: &str,
-    dry_run: bool,
-    mock_decision: Option<MockDecision>,
-) -> Result<()> {
-    if dry_run || mock_decision.is_some() || std::io::stdin().is_terminal() {
-        return Ok(());
-    }
-    if reason.trim().is_empty() {
-        return Err(MaloError::SshRejected(
-            "motif obligatoire en mode non interactif (agent IA) : précisez `--reason` / `-m \"<pourquoi>\"`".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn parse_tags_csv(raw: &str) -> Result<Vec<String>> {
@@ -190,8 +171,27 @@ pub fn run_host_edit(
         updated.identity_file = Some(i.trim().to_owned());
     }
 
+    let prev_hosts = ctx.config.ssh.hosts.clone();
     if let Some(slot) = ctx.config.ssh.hosts.get_mut(pos) {
         *slot = updated.clone();
+    }
+    if updated.alias != prev.alias {
+        for h in &mut ctx.config.ssh.hosts {
+            if let Some(ref mut j) = h.jump_host {
+                let rewritten: Vec<String> = j
+                    .split(',')
+                    .map(|hop| {
+                        let t = hop.trim();
+                        if t == prev.alias {
+                            updated.alias.clone()
+                        } else {
+                            t.to_owned()
+                        }
+                    })
+                    .collect();
+                *j = rewritten.join(",");
+            }
+        }
     }
     let detail = format!(
         "modification hôte SSH '{}' -> '{}' [{}]",
@@ -214,9 +214,7 @@ pub fn run_host_edit(
             Ok(EXIT_OK)
         }
         Err(err) => {
-            if let Some(slot) = ctx.config.ssh.hosts.get_mut(pos) {
-                *slot = prev;
-            }
+            ctx.config.ssh.hosts = prev_hosts;
             Err(err)
         }
     }
@@ -268,10 +266,14 @@ pub fn run_host_import(
             strip_unsafe_display_chars(&h.target)
         );
     }
-    if dry_run || added.is_empty() {
-        if dry_run {
-            println!("Mode --dry-run : aucune modification effectuée.");
-        }
+    if dry_run {
+        let mut preview_cfg = ctx.config.clone();
+        preview_cfg.ssh.hosts.extend(added.clone());
+        preview_cfg.validate(ctx.flavor)?;
+        println!("Mode --dry-run : configuration fusionnée valide, aucune modification effectuée.");
+        return Ok(EXIT_OK);
+    }
+    if added.is_empty() {
         return Ok(EXIT_OK);
     }
     let prev_len = ctx.config.ssh.hosts.len();
@@ -344,7 +346,7 @@ fn request_ssh_op_approval(
         version: IPC_PROTOCOL_VERSION,
         id,
         nonce,
-        kind: ApprovalKind::SshExec,
+        kind: ApprovalKind::SshOp,
         target: target.to_owned(),
         action: action.to_owned(),
         risk,
@@ -400,7 +402,7 @@ fn dispatch_approval_request(req: &ApprovalRequest) -> Result<ApprovalResponse> 
                     nonce: req.nonce.clone(),
                     decision: ApprovalDecision::Deny,
                     human_reason: format!(
-                        "pop-up indisponible ou délai dépassé (fail-closed) : {}",
+                        "pop-up indisponible ou en erreur (fail-closed) : {}",
                         safe_err(&err)
                     ),
                 });
@@ -431,7 +433,13 @@ pub fn run_connect(ctx: &AppContext, args: &SshConnectArgs) -> Result<i32> {
         eprintln!("malo ssh connect BLOQUÉ : {}", safe_err(&err));
         return Ok(EXIT_ALERT);
     }
-    let host = resolve_host_exact_or_prefix(&ctx.config.ssh, &args.alias)?;
+    let host = match resolve_host_exact_or_prefix(&ctx.config.ssh, &args.alias) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("malo ssh connect BLOQUÉ : {}", safe_err(&err));
+            return Ok(EXIT_ALERT);
+        }
+    };
     if host.environment.is_prod() {
         eprintln!(
             "malo ssh BLOQUÉ : session interactive refusée par défaut sur l'hôte PROD '{}'.",
@@ -504,6 +512,30 @@ pub fn run_connect(ctx: &AppContext, args: &SshConnectArgs) -> Result<i32> {
     Ok(status.code().unwrap_or(EXIT_ALERT))
 }
 
+fn select_ping_hosts<'a>(ctx: &'a AppContext, args: &SshPingArgs) -> Result<Vec<&'a SshHost>> {
+    if let Some(ref sel) = args.host {
+        resolve_host_selectors(&ctx.config.ssh, sel)
+    } else if let Some(ref tag) = args.tag {
+        resolve_host_selectors(&ctx.config.ssh, &format!("#{tag}"))
+    } else {
+        let non_prod: Vec<&SshHost> = ctx
+            .config
+            .ssh
+            .hosts
+            .iter()
+            .filter(|h| !h.environment.is_prod())
+            .take(10)
+            .collect();
+        if non_prod.is_empty() {
+            return Err(MaloError::SshRejected(
+                "aucun hôte SSH non-prod configuré (précisez `--host` si allow_prod_readonly = true)."
+                    .to_owned(),
+            ));
+        }
+        Ok(non_prod)
+    }
+}
+
 #[allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -516,30 +548,38 @@ pub fn run_ping(ctx: &AppContext, args: &SshPingArgs) -> Result<i32> {
         eprintln!("malo ssh ping BLOQUÉ : {}", safe_err(&err));
         return Ok(EXIT_ALERT);
     }
-    let hosts: Vec<&SshHost> = if let Some(ref sel) = args.host {
-        resolve_host_selectors(&ctx.config.ssh, sel)?
-    } else if let Some(ref tag) = args.tag {
-        resolve_host_selectors(&ctx.config.ssh, &format!("#{tag}"))?
-    } else {
-        if ctx.config.ssh.hosts.is_empty() {
-            return Err(MaloError::SshRejected(
-                "aucun hôte SSH configuré".to_owned(),
-            ));
+    let hosts = match select_ping_hosts(ctx, args) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("malo ssh ping BLOQUÉ : {}", safe_err(&err));
+            return Ok(EXIT_ALERT);
         }
-        ctx.config.ssh.hosts.iter().take(10).collect()
     };
     let mut probes = Vec::with_capacity(hosts.len());
     for h in &hosts {
-        let probe_cmd = build_ping_argv(&ctx.config.ssh, h)?;
-        probes.push((h.alias.clone(), h.target.clone(), probe_cmd));
+        let probe_cmd = match build_ping_argv(&ctx.config.ssh, h) {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("malo ssh ping BLOQUÉ : {}", safe_err(&err));
+                return Ok(EXIT_ALERT);
+            }
+        };
+        probes.push((h.alias.clone(), h.environment, h.target.clone(), probe_cmd));
     }
-    let summary: Vec<String> = probes
+    let summary_full: Vec<String> = probes
         .iter()
-        .map(|(a, t, _)| format!("ping {a} ({t})"))
+        .map(|(a, env, t, _)| {
+            format!(
+                "ping {} [{}] ({})",
+                strip_unsafe_display_chars(a),
+                env.as_str(),
+                strip_unsafe_display_chars(t)
+            )
+        })
         .collect();
     if args.dry_run {
         println!("Test de connectivité prévu sur {} hôte(s) :", probes.len());
-        for line in &summary {
+        for line in &summary_full {
             println!("  - {line}");
         }
         println!("Mode --dry-run : aucun pop-up ouvert, aucun test réseau.");
@@ -549,18 +589,27 @@ pub fn run_ping(ctx: &AppContext, args: &SshPingArgs) -> Result<i32> {
         return Ok(handle_simple_mock(
             ctx,
             "ssh_ping_mock",
-            &summary.join(", "),
+            &summary_full.join(", "),
             "ssh ping",
             mock,
         ));
     }
+    // Keep popup `commands` strictly <= 5 entries (`HARD_MAX_SSH_COMMANDS`).
+    let popup_lines: Vec<String> = if summary_full.len() <= 5 {
+        summary_full
+    } else {
+        summary_full
+            .chunks(2)
+            .map(|pair| pair.join(" | "))
+            .collect()
+    };
     let resp = request_ssh_op_approval(
         ctx,
         "ping",
         &format!("{} hôte(s)", probes.len()),
         "test connectivité SSH",
         RiskLevel::Lecture,
-        summary,
+        popup_lines,
         &args.reason,
     )?;
     if resp.decision == ApprovalDecision::Deny {
@@ -590,11 +639,11 @@ pub fn run_ping(ctx: &AppContext, args: &SshPingArgs) -> Result<i32> {
 }
 
 #[allow(clippy::print_stdout, reason = "sortie CLI `malo ssh ping`")]
-fn run_ping_probes_parallel(probes: Vec<(String, String, Vec<String>)>) -> i32 {
+fn run_ping_probes_parallel(probes: Vec<(String, Environment, String, Vec<String>)>) -> i32 {
     let bin = openssh_bin_path("/usr/bin/ssh", r"C:\Windows\System32\OpenSSH\ssh.exe");
     let handles: Vec<_> = probes
         .into_iter()
-        .map(|(alias, target, probe_cmd)| {
+        .map(|(alias, env, target, probe_cmd)| {
             let bin_c = bin.clone();
             std::thread::spawn(move || {
                 let ok = Command::new(&bin_c)
@@ -603,17 +652,18 @@ fn run_ping_probes_parallel(probes: Vec<(String, String, Vec<String>)>) -> i32 {
                     .stderr(std::process::Stdio::null())
                     .status()
                     .is_ok_and(|s| s.success());
-                (alias, target, ok)
+                (alias, env, target, ok)
             })
         })
         .collect();
     let mut all_ok = true;
     for h in handles {
-        if let Ok((alias, target, ok)) = h.join() {
+        if let Ok((alias, env, target, ok)) = h.join() {
             println!(
-                "  [{}] {} ({})",
+                "  [{}] {} [{}] ({})",
                 if ok { "OK" } else { "ÉCHEC" },
                 strip_unsafe_display_chars(&alias),
+                env.as_str(),
                 strip_unsafe_display_chars(&target)
             );
             if !ok {
@@ -643,7 +693,7 @@ pub fn run_cp(ctx: &AppContext, args: &SshCpArgs) -> Result<i32> {
             return Ok(EXIT_ALERT);
         }
     };
-    let preview = format!("scp {}", op.argv.join(" "));
+    let preview = strip_unsafe_display_chars(&format!("scp {}", op.argv.join(" ")));
     if args.dry_run {
         println!(
             "Transfert SCP : {} [{}] ({})",
@@ -720,7 +770,13 @@ pub fn run_tunnel(ctx: &AppContext, args: &SshTunnelArgs) -> Result<i32> {
         eprintln!("malo ssh tunnel BLOQUÉ : {}", safe_err(&err));
         return Ok(EXIT_ALERT);
     }
-    let host = resolve_host_exact_or_prefix(&ctx.config.ssh, &args.alias)?;
+    let host = match resolve_host_exact_or_prefix(&ctx.config.ssh, &args.alias) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("malo ssh tunnel BLOQUÉ : {}", safe_err(&err));
+            return Ok(EXIT_ALERT);
+        }
+    };
     let op = match build_tunnel_operation(&ctx.config.ssh, host, &args.spec) {
         Ok(op) => op,
         Err(err) => {
@@ -805,7 +861,13 @@ pub fn run_copy_id(ctx: &AppContext, args: &SshCopyIdArgs) -> Result<i32> {
         eprintln!("malo ssh copy-id BLOQUÉ : {}", safe_err(&err));
         return Ok(EXIT_ALERT);
     }
-    let host = resolve_host_exact_or_prefix(&ctx.config.ssh, &args.alias)?;
+    let host = match resolve_host_exact_or_prefix(&ctx.config.ssh, &args.alias) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("malo ssh copy-id BLOQUÉ : {}", safe_err(&err));
+            return Ok(EXIT_ALERT);
+        }
+    };
     let copy_cmd = match build_copy_id_argv(&ctx.config.ssh, host) {
         Ok(a) => a,
         Err(err) => {

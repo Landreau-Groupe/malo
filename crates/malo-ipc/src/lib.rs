@@ -263,7 +263,7 @@ fn read_exact_deadline(
     Ok(())
 }
 
-/// Validates a Unix socket node (not a symlink, is a socket, owned by euid or root, no group/world write).
+/// Validates a Unix socket node (not a symlink, is a socket, owned by euid or root, strict `0600`).
 #[cfg(unix)]
 fn validate_socket_node(socket_path: &Path) -> Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -281,9 +281,9 @@ fn validate_socket_node(socket_path: &Path) -> Result<()> {
             meta.uid()
         )));
     }
-    if meta.mode() & 0o022 != 0 {
+    if meta.mode() & 0o7177 != 0 {
         return Err(MaloError::Policy(format!(
-            "permissions socket IPC trop larges (mode {:o})",
+            "permissions socket IPC trop larges (mode {:o}, 0600 strict requis)",
             meta.mode() & 0o777
         )));
     }
@@ -738,6 +738,15 @@ mod tests {
         });
         let _ = attacker.join();
         assert!(srv_res.is_err());
+
+        // Socket with mode 0644 (world/group readable) must be rejected (strict 0600 required).
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o644))?;
+            assert!(validate_socket_node(&sock).is_err());
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+            assert!(validate_socket_node(&sock).is_ok());
+        }
         Ok(())
     }
 

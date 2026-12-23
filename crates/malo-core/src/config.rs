@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{MaloError, Result};
 use crate::levels::SecurityLevel;
 use crate::paths::{OsPathFlavor, normalize_for_glob, validate_path_str};
-use crate::sanitize::{is_strict_printable_ascii, strip_unsafe_display_chars};
+use crate::sanitize::{
+    is_dangerous_unicode, is_strict_printable_ascii, strip_unsafe_display_chars,
+};
 use crate::ssh::{RiskLevel, classify_command_risk, validate_single_command};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -275,19 +277,37 @@ pub fn default_file_rules() -> Vec<FileRule> {
         .collect()
 }
 
-fn is_overly_broad_file_glob(glob: &str) -> bool {
-    let trimmed = glob.trim().trim_matches('/');
+pub(crate) fn is_overly_broad_file_glob(glob: &str) -> bool {
+    let normalized = glob.trim().replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
     if trimmed.is_empty() {
         return true;
     }
-    trimmed
+    if trimmed
         .split('/')
-        .all(|seg| matches!(seg, "*" | "**" | "." | ""))
+        .all(|seg| !seg.is_empty() && seg.bytes().all(|b| matches!(b, b'*' | b'.' | b'?')))
+    {
+        return true;
+    }
+    if let Ok(compiled) = globset::GlobBuilder::new(&normalized)
+        .case_insensitive(true)
+        .build()
+    {
+        let matcher = compiled.compile_matcher();
+        if matcher.is_match("/canary_a/canary_b.txt") && matcher.is_match("/other_dir/plain.dat") {
+            return true;
+        }
+    }
+    false
 }
 
-fn is_overly_broad_exclusion(excl: &str, flavor: OsPathFlavor) -> bool {
+/// Shared strict check rejecting overly broad user/runtime exclusions on all OS flavors.
+#[must_use]
+pub fn is_overly_broad_exclusion(excl: &str, flavor: OsPathFlavor) -> bool {
     let trimmed = excl.trim();
     if matches!(trimmed, "/" | "~" | "**" | "*" | "." | "..")
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
         || trimmed.contains(['*', '?', '[', ']'])
     {
         return true;
@@ -295,24 +315,76 @@ fn is_overly_broad_exclusion(excl: &str, flavor: OsPathFlavor) -> bool {
     let Ok(norm) = normalize_for_glob(trimmed, flavor) else {
         return true;
     };
+    is_overly_broad_normalized_prefix(&norm, flavor)
+}
+
+/// Checks an already-normalized path string (`normalize_for_glob` output) against broad system prefixes.
+#[must_use]
+pub fn is_overly_broad_normalized_prefix(norm: &str, flavor: OsPathFlavor) -> bool {
+    let lower = norm.to_ascii_lowercase();
     if matches!(
-        norm.as_str(),
-        "/" | "." | ".." | "~" | "/home" | "/users" | "/root" | "/etc" | "/var"
-    ) {
-        return true;
-    }
-    if norm.starts_with("../") {
-        return true;
-    }
-    // Windows drive root (`c:/`)
-    if flavor == OsPathFlavor::Windows
-        && norm.len() == 3
-        && norm.ends_with(":/")
-        && norm.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        lower.as_str(),
+        "/" | "."
+            | ".."
+            | "~"
+            | "/home"
+            | "/users"
+            | "/root"
+            | "/etc"
+            | "/var"
+            | "/usr"
+            | "/private"
+            | "/private/etc"
+            | "/private/var"
+            | "/private/tmp"
+            | "c:/users"
+    ) || lower.starts_with("../")
     {
         return true;
     }
-    false
+    // Windows drive root (`c:/`) — reject regardless of flavor if it matches drive-root syntax.
+    let is_drive_root = lower.len() == 3
+        && lower.ends_with(":/")
+        && lower
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic);
+    if is_drive_root && (flavor == OsPathFlavor::Windows || cfg!(windows)) {
+        return true;
+    }
+    is_drive_root
+}
+
+fn is_forbidden_protected_dir(path: &str, flavor: OsPathFlavor) -> bool {
+    let Ok(norm) = normalize_for_glob(path, flavor) else {
+        return true;
+    };
+    let lower = norm.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "/" | "/etc"
+            | "/usr"
+            | "/var"
+            | "/home"
+            | "/users"
+            | "/private"
+            | "/private/etc"
+            | "/private/var"
+            | "/proc"
+            | "/sys"
+            | "/dev"
+            | "/lib"
+            | "/lib64"
+            | "/bin"
+            | "/sbin"
+            | "c:/windows"
+            | "c:/users"
+    ) || (lower.len() == 3
+        && lower.ends_with(":/")
+        && lower
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic))
 }
 
 impl MaloConfig {
@@ -422,7 +494,20 @@ impl MaloConfig {
         }
 
         for dir in &self.guard.protected_dirs {
+            let trimmed = dir.path.trim();
+            if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+                return Err(MaloError::Config(format!(
+                    "protected_dirs ({}) ne doit pas utiliser '~' non expansé : fournissez un chemin absolu",
+                    strip_unsafe_display_chars(&dir.path)
+                )));
+            }
             validate_path_str(&dir.path, flavor)?;
+            if is_forbidden_protected_dir(&dir.path, flavor) {
+                return Err(MaloError::Config(format!(
+                    "protected_dirs ({}) cible une racine ou un dossier système trop large (risque de blocage global)",
+                    strip_unsafe_display_chars(&dir.path)
+                )));
+            }
             if dir.actions.is_empty() {
                 return Err(MaloError::Config(format!(
                     "protected_dirs ({}) doit définir au moins une action",
@@ -454,6 +539,13 @@ impl MaloConfig {
             }
         }
         for excl in &self.guard.exclusions {
+            let trimmed = excl.trim();
+            if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+                return Err(MaloError::Config(format!(
+                    "exclusion ({}) ne doit pas utiliser '~' non expansé : fournissez un chemin absolu",
+                    strip_unsafe_display_chars(excl)
+                )));
+            }
             validate_path_str(excl, flavor)?;
             if is_overly_broad_exclusion(excl, flavor) {
                 return Err(MaloError::Config(format!(
@@ -559,9 +651,9 @@ pub fn validate_ssh_alias(alias: &str) -> Result<()> {
     let valid = alias
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
-    if !valid || alias.starts_with('-') {
+    if !valid || alias.starts_with('-') || alias.contains("..") {
         return Err(MaloError::Config(format!(
-            "alias SSH invalide '{}' : caractères [A-Za-z0-9._-] uniquement, sans '-' initial",
+            "alias SSH invalide '{}' : caractères [A-Za-z0-9._-] uniquement, sans '-' initial ni '..'",
             strip_unsafe_display_chars(alias)
         )));
     }
@@ -593,8 +685,14 @@ pub fn validate_ssh_tag(tag: &str) -> Result<()> {
 /// Validates an SSH `ProxyJump` (`-J`) specification (1..=5 comma-separated aliases or targets).
 ///
 /// # Errors
-/// Returns an error if empty, too deep, or any hop fails alias/target validation.
+/// Returns an error if empty, too deep, containing control/newline/bidi characters, or invalid hops.
 pub fn validate_ssh_jump_host(jump: &str) -> Result<()> {
+    if jump.bytes().any(|b| b < 0x20 || b == 0x7F) || jump.chars().any(is_dangerous_unicode) {
+        return Err(MaloError::Config(
+            "caractères de contrôle, saut de ligne ou Unicode dangereux interdits dans -J"
+                .to_owned(),
+        ));
+    }
     let trimmed = jump.trim();
     if trimmed.is_empty() || trimmed.len() > 512 {
         return Err(MaloError::Config(
@@ -609,6 +707,11 @@ pub fn validate_ssh_jump_host(jump: &str) -> Result<()> {
     }
     for hop in hops {
         let h = hop.trim();
+        if h.is_empty() || h.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(MaloError::Config(
+                "saut SSH (-J) vide ou contenant un espace interdit".to_owned(),
+            ));
+        }
         if validate_ssh_alias(h).is_err() {
             validate_ssh_target(h)?;
         }
@@ -616,21 +719,30 @@ pub fn validate_ssh_jump_host(jump: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates an optional SSH identity file path (`-i`) against option injection and control chars.
+/// Validates an optional SSH identity file path (`-i`) against option/shell/newline injection.
 ///
 /// # Errors
-/// Returns an error if empty, oversized, starts with `-`, or contains NUL/control characters.
+/// Returns an error if empty, oversized, starts with `-`, or contains control/shell/bidi chars.
 pub fn validate_ssh_identity_file(path: &str) -> Result<()> {
+    if path.bytes().any(|b| b < 0x20 || b == 0x7F) || path.chars().any(is_dangerous_unicode) {
+        return Err(MaloError::Config(format!(
+            "caractères de contrôle, saut de ligne ou Unicode dangereux interdits dans IdentityFile (-i) : '{}'",
+            strip_unsafe_display_chars(path)
+        )));
+    }
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.len() > 512 {
         return Err(MaloError::Config(
             "chemin IdentityFile (-i) vide ou trop long".to_owned(),
         ));
     }
-    if trimmed.starts_with('-')
-        || trimmed.contains('\0')
-        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
-    {
+    let forbidden_shell = trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | '$' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '\0'
+        ) || (!cfg!(windows) && c == '\\')
+    });
+    if trimmed.starts_with('-') || forbidden_shell {
         return Err(MaloError::Config(format!(
             "chemin IdentityFile (-i) invalide : '{}'",
             strip_unsafe_display_chars(trimmed)
@@ -639,31 +751,100 @@ pub fn validate_ssh_identity_file(path: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn normalized_ssh_hostname(target: &str) -> String {
+    let (_, clean_host, _) = crate::ssh_ops::split_ssh_target(target);
+    clean_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 fn validate_ssh_jump_chains(hosts: &[SshHost]) -> Result<()> {
+    let prod_hostnames: std::collections::BTreeSet<String> = hosts
+        .iter()
+        .filter(|h| h.environment.is_prod())
+        .map(|h| normalized_ssh_hostname(&h.target))
+        .collect();
+
     for start in hosts {
-        let mut visited = std::collections::BTreeSet::new();
-        visited.insert(start.alias.as_str());
-        let mut cursor = start.jump_host.as_deref();
-        let mut depth = 0_usize;
-        while let Some(jump_spec) = cursor {
-            depth = depth.saturating_add(1);
-            if depth > 5 {
+        let Some(ref raw_jump) = start.jump_host else {
+            continue;
+        };
+        let mut active = std::collections::BTreeSet::new();
+        active.insert(start.alias.as_str());
+        let mut total_hops = 0_usize;
+        validate_jump_dfs(
+            hosts,
+            &prod_hostnames,
+            raw_jump,
+            start.environment.is_prod(),
+            &mut active,
+            1,
+            &mut total_hops,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_jump_dfs<'a>(
+    hosts: &'a [SshHost],
+    prod_hostnames: &std::collections::BTreeSet<String>,
+    jump_spec: &str,
+    allow_prod_hops: bool,
+    active: &mut std::collections::BTreeSet<&'a str>,
+    depth: usize,
+    total_hops: &mut usize,
+) -> Result<()> {
+    if depth > 5 {
+        return Err(MaloError::Config(
+            "chaîne de rebonds SSH (-J) trop profonde (max 5)".to_owned(),
+        ));
+    }
+    for raw_hop in jump_spec.split(',') {
+        let hop = raw_hop.trim();
+        if hop.is_empty() {
+            continue;
+        }
+        *total_hops = total_hops.saturating_add(1);
+        if *total_hops > 16 {
+            return Err(MaloError::Config(
+                "chaîne de rebonds SSH (-J) trop étendue (max 16 sauts résolus)".to_owned(),
+            ));
+        }
+        if let Some(found) = hosts.iter().find(|h| h.alias == hop) {
+            if !allow_prod_hops && found.environment.is_prod() {
                 return Err(MaloError::Config(format!(
-                    "chaîne de rebonds SSH trop profonde depuis '{}'",
-                    strip_unsafe_display_chars(&start.alias)
+                    "rebond ProxyJump (-J) vers l'hôte PROD '{}' interdit depuis un hôte non-PROD",
+                    strip_unsafe_display_chars(&found.alias)
                 )));
             }
-            let next_hop = jump_spec.split(',').next().map_or("", str::trim);
-            if !visited.insert(next_hop) {
+            if !active.insert(found.alias.as_str()) {
                 return Err(MaloError::Config(format!(
                     "boucle de rebonds SSH (-J) détectée autour de '{}'",
-                    strip_unsafe_display_chars(next_hop)
+                    strip_unsafe_display_chars(&found.alias)
                 )));
             }
-            cursor = hosts
-                .iter()
-                .find(|h| h.alias == next_hop)
-                .and_then(|h| h.jump_host.as_deref());
+            if let Some(ref next_spec) = found.jump_host {
+                validate_jump_dfs(
+                    hosts,
+                    prod_hostnames,
+                    next_spec,
+                    allow_prod_hops,
+                    active,
+                    depth.saturating_add(1),
+                    total_hops,
+                )?;
+            }
+            active.remove(found.alias.as_str());
+        } else {
+            validate_ssh_target(hop)?;
+            if !allow_prod_hops && prod_hostnames.contains(&normalized_ssh_hostname(hop)) {
+                return Err(MaloError::Config(format!(
+                    "rebond ProxyJump (-J) vers la cible PROD '{}' interdit depuis un hôte non-PROD",
+                    strip_unsafe_display_chars(hop)
+                )));
+            }
         }
     }
     Ok(())
@@ -751,6 +932,12 @@ pub fn validate_ssh_target(target: &str) -> Result<()> {
     }
 
     if let Some(port) = port_opt {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(MaloError::Config(format!(
+                "port SSH invalide dans '{}'",
+                strip_unsafe_display_chars(target)
+            )));
+        }
         let parsed: u16 = port.parse().map_err(|_| {
             MaloError::Config(format!(
                 "port SSH invalide dans '{}'",

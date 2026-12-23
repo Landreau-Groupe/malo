@@ -129,7 +129,10 @@ pub fn validate_secure_regular_file(file: &Path) -> Result<()> {
 
 /// Checks every existing ancestor component of `dir` for symlinks (allowing immutable root-owned
 /// macOS system symlinks `/var`, `/etc`, `/tmp` -> `/private/...`).
-fn ensure_no_symlink_ancestors(dir: &Path) -> Result<()> {
+///
+/// # Errors
+/// Returns `MaloError::SymlinkRejected` if any existing ancestor is a symlink.
+pub fn ensure_no_symlink_ancestors(dir: &Path) -> Result<()> {
     let mut cursor = std::path::PathBuf::new();
     for comp in dir.components() {
         cursor.push(comp.as_os_str());
@@ -147,6 +150,70 @@ fn ensure_no_symlink_ancestors(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Validates that `dir` has no symlink ancestors AND that its nearest existing ancestor is owned by
+/// the current user or root and not group/world-writable (exempting root-owned sticky dirs like `/tmp`).
+///
+/// # Errors
+/// Returns an error if `dir` is relative, traverses a symlink, or sits beneath a `0777` parent.
+pub fn validate_nearest_existing_ancestor(dir: &Path) -> Result<()> {
+    if !dir.is_absolute() {
+        return Err(MaloError::InvalidPath {
+            path: disp(dir),
+            reason: "chemin absolu attendu".to_owned(),
+        });
+    }
+    ensure_no_symlink_ancestors(dir)?;
+    let mut cur = dir.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(MaloError::SymlinkRejected(cur));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(MaloError::InvalidPath {
+                        path: disp(&cur),
+                        reason: "ancêtre non répertoire".to_owned(),
+                    });
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let euid = crate::current_euid();
+                    if meta.uid() != euid && meta.uid() != 0 {
+                        return Err(MaloError::Policy(format!(
+                            "propriétaire non autorisé sur l'ancêtre {} (uid={}, attendu {euid} ou 0)",
+                            disp(&cur),
+                            meta.uid()
+                        )));
+                    }
+                    let mode = meta.mode();
+                    let is_root_sticky = meta.uid() == 0 && (mode & 0o1000 != 0);
+                    if (mode & 0o022 != 0) && !is_root_sticky {
+                        return Err(MaloError::Policy(format!(
+                            "permissions trop larges sur l'ancêtre {} (mode {:o}, écriture groupe/autres interdite)",
+                            disp(&cur),
+                            mode & 0o777
+                        )));
+                    }
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !cur.pop() {
+                    return Err(MaloError::InvalidPath {
+                        path: disp(dir),
+                        reason: "aucun ancêtre existant trouvé".to_owned(),
+                    });
+                }
+            }
+            Err(err) => {
+                return Err(MaloError::io(format!("stat ancêtre {}", disp(&cur)), err));
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -890,11 +957,12 @@ pub fn append_audit_entry_with_limit(
 fn resolve_next_audit_state(
     file: &mut std::fs::File,
     file_len: u64,
-    _state_path: &Path,
+    state_path: &Path,
     anchor_path: &Path,
     start_seq: u64,
     start_prev_hash: &str,
 ) -> Result<(u64, String)> {
+    let state_exists = file_exists_strict(state_path)?;
     let anchor_opt = if file_exists_strict(anchor_path)? {
         let a = read_regular_bounded(anchor_path, 128)?;
         let trimmed = a.trim();
@@ -902,6 +970,11 @@ fn resolve_next_audit_state(
             return Err(MaloError::Audit("ancre audit.head invalide".to_owned()));
         }
         Some(trimmed.to_owned())
+    } else if file_len > 0 || state_exists {
+        return Err(MaloError::Audit(
+            "ancre audit.head manquante alors que audit.jsonl/audit.state existe (altération ou troncature suspectée)"
+                .to_owned(),
+        ));
     } else {
         None
     };
@@ -1005,13 +1078,22 @@ pub fn verify_audit_files(
         String::new()
     };
     let mut report = verify_jsonl_from(&content, start_seq, &start_prev_hash);
-    if report.ok && file_exists_strict(anchor_path)? {
-        let anchor = read_regular_bounded(anchor_path, 128)?;
-        let trimmed = anchor.trim();
-        if !ct_eq_hex(&report.head_hash, trimmed) {
+    if report.ok {
+        let state_exists = file_exists_strict(state_path)?;
+        if file_exists_strict(anchor_path)? {
+            let anchor = read_regular_bounded(anchor_path, 128)?;
+            let trimmed = anchor.trim();
+            if !ct_eq_hex(&report.head_hash, trimmed) {
+                report.ok = false;
+                report.reason = Some(
+                    "tête de chaîne divergente de audit.head (troncature ou altération)".to_owned(),
+                );
+            }
+        } else if !content.trim().is_empty() || state_exists {
             report.ok = false;
             report.reason = Some(
-                "tête de chaîne divergente de audit.head (troncature ou altération)".to_owned(),
+                "ancre audit.head manquante alors que le journal d'audit existe (altération ou troncature suspectée)"
+                    .to_owned(),
             );
         }
     }
@@ -1076,6 +1158,18 @@ mod tests {
         // Truncating audit.jsonl while audit.head exists must FAIL CLOSED on next append!
         std::fs::write(&audit_path, "")?;
         assert!(append_audit_entry(&audit_path, &anchor_path, &ev("tamper")).is_err());
+
+        // Deleting audit.head while audit.jsonl / audit.state exist must FAIL CLOSED on both verify and append!
+        let dir2 = tmp.path().join("audit_missing_head");
+        let a2 = dir2.join("audit.jsonl");
+        let s2 = dir2.join("audit.state");
+        let h2 = dir2.join("audit.head");
+        let _ = append_audit_entry(&a2, &h2, &ev("one"))?;
+        let _ = append_audit_entry(&a2, &h2, &ev("two"))?;
+        std::fs::remove_file(&h2)?;
+        let rep2 = verify_audit_files(&a2, &s2, &h2)?;
+        assert!(!rep2.ok);
+        assert!(append_audit_entry(&a2, &h2, &ev("three")).is_err());
         Ok(())
     }
 

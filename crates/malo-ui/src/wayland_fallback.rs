@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 use malo_core::error::{MaloError, Result};
 use malo_os::linux::WaylandClipboard;
-use raw_window_handle::HasDisplayHandle;
 use slint::platform::software_renderer::{RepaintBufferType, SoftwareRenderer};
 use slint::platform::{
     Clipboard, EventLoopProxy, Key, Platform, PlatformError, PointerEventButton, Renderer,
@@ -37,6 +36,28 @@ use winit::platform::wayland::{EventLoopBuilderExtWayland, WindowAttributesExtWa
 use winit::window::{
     Icon as WinitIcon, Theme as WinitTheme, Window as WinitWindow, WindowId, WindowLevel,
 };
+
+type ThemeObserver = Box<dyn Fn(bool)>;
+
+thread_local! {
+    static OS_THEME_OBSERVER: RefCell<Option<ThemeObserver>> = const { RefCell::new(None) };
+}
+
+/// Registers a callback invoked on the UI thread whenever Wayland/WSLg reports an initial OS
+/// theme or a live `ThemeChanged` event (enabling bidirectional dark/light sync in Slint).
+pub(crate) fn set_theme_change_handler(cb: impl Fn(bool) + 'static) {
+    OS_THEME_OBSERVER.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(cb));
+    });
+}
+
+fn notify_os_theme(is_dark: bool) {
+    OS_THEME_OBSERVER.with(|slot| {
+        if let Some(ref cb) = *slot.borrow() {
+            cb(is_dark);
+        }
+    });
+}
 
 /// Pre-decoded 32x32 RGBA Malo shield icon (~4 KB) for Wayland/WSLg window & taskbar identity.
 const MALO_WINDOW_ICON_RGBA: &[u8] = include_bytes!("../assets/malo-icon-32.rgba");
@@ -158,15 +179,9 @@ impl ManagedWindow {
             return true;
         }
         let (pw, ph) = self.preferred_size.get();
-        let theme = if self.dark_theme.get() {
-            WinitTheme::Dark
-        } else {
-            WinitTheme::Light
-        };
         let mut attrs = WinitWindow::default_attributes()
             .with_title(self.title.borrow().clone())
             .with_name("malo", "Malo")
-            .with_theme(Some(theme))
             .with_window_icon(load_malo_window_icon())
             .with_inner_size(WinitLogicalSize::new(f64::from(pw), f64::from(ph)))
             .with_transparent(false)
@@ -185,6 +200,18 @@ impl ManagedWindow {
             return false;
         };
         let win_rc = Rc::new(win);
+        if let Some(os_theme) = win_rc.theme() {
+            let is_dark = matches!(os_theme, WinitTheme::Dark);
+            self.dark_theme.set(is_dark);
+            notify_os_theme(is_dark);
+        } else {
+            let theme = if self.dark_theme.get() {
+                WinitTheme::Dark
+            } else {
+                WinitTheme::Light
+            };
+            win_rc.set_theme(Some(theme));
+        }
         win_rc.set_ime_allowed(true);
         let scale = f64_to_f32_clamped(win_rc.scale_factor());
         let phys = win_rc.inner_size();
@@ -193,11 +220,15 @@ impl ManagedWindow {
         });
         self.apply_physical_size(phys.width, phys.height);
 
-        if let Ok(ctx) = softbuffer::Context::new(Rc::clone(&win_rc))
-            && let Ok(surface) = softbuffer::Surface::new(&ctx, Rc::clone(&win_rc))
-        {
-            *self.surface.borrow_mut() = Some(surface);
-        }
+        let Ok(ctx) = softbuffer::Context::new(Rc::clone(&win_rc)) else {
+            self.visible.set(false);
+            return false;
+        };
+        let Ok(surface) = softbuffer::Surface::new(&ctx, Rc::clone(&win_rc)) else {
+            self.visible.set(false);
+            return false;
+        };
+        *self.surface.borrow_mut() = Some(surface);
         win_rc.focus_window();
         self.needs_redraw.set(true);
         win_rc.request_redraw();
@@ -237,12 +268,24 @@ impl ManagedWindow {
 
         let mut surf_opt = self.surface.borrow_mut();
         let Some(surface) = surf_opt.as_mut() else {
+            drop(surf_opt);
+            self.close_native();
+            self.visible.set(false);
+            self.window.dispatch_event(WindowEvent::CloseRequested);
             return;
         };
         if surface.resize(nz_w, nz_h).is_err() {
+            drop(surf_opt);
+            self.close_native();
+            self.visible.set(false);
+            self.window.dispatch_event(WindowEvent::CloseRequested);
             return;
         }
         let Ok(mut buf) = surface.buffer_mut() else {
+            drop(surf_opt);
+            self.close_native();
+            self.visible.set(false);
+            self.window.dispatch_event(WindowEvent::CloseRequested);
             return;
         };
         for (dst, src) in buf.iter_mut().zip(rgb.iter()) {
@@ -250,7 +293,12 @@ impl ManagedWindow {
                 0xFF00_0000 | (u32::from(src.r) << 16) | (u32::from(src.g) << 8) | u32::from(src.b);
         }
         win_rc.pre_present_notify();
-        let _ = buf.present();
+        if buf.present().is_err() {
+            drop(surf_opt);
+            self.close_native();
+            self.visible.set(false);
+            self.window.dispatch_event(WindowEvent::CloseRequested);
+        }
     }
 }
 
@@ -381,8 +429,8 @@ struct SharedState {
     windows: RefCell<Vec<Rc<ManagedWindow>>>,
     quit_requested: Arc<AtomicBool>,
     pending_callbacks: PendingCallbacks,
-    /// Native Wayland `wl_data_device` clipboard bound to the live `EventLoop` (dropped before `EventLoop`).
-    clipboard: RefCell<Option<WaylandClipboard>>,
+    /// Native Wayland `wl_data_device` clipboard bound to an `OwnedDisplayHandle`.
+    clipboard: RefCell<Option<WaylandClipboard<winit::event_loop::OwnedDisplayHandle>>>,
     /// Reused across sequential `win.run()` invocations via `run_app_on_demand` (never recreates `EventLoop`).
     event_loop: RefCell<Option<EventLoop<()>>>,
 }
@@ -441,9 +489,7 @@ impl Platform for WaylandFallbackPlatform {
             let ev_loop = builder
                 .build()
                 .map_err(|err| PlatformError::Other(format!("échec boucle Wayland : {err}")))?;
-            if let Ok(dh) = ev_loop.display_handle()
-                && let Some(cb) = WaylandClipboard::from_raw_display_handle(dh.as_raw())
-            {
+            if let Some(cb) = WaylandClipboard::new(ev_loop.owned_display_handle()) {
                 *self.state.clipboard.borrow_mut() = Some(cb);
             }
             *loop_slot = Some(ev_loop);
@@ -735,6 +781,12 @@ impl ApplicationHandler for WaylandApp {
             WinitWindowEvent::Focused(active) => {
                 mw.window
                     .dispatch_event(WindowEvent::WindowActiveChanged(active));
+                mw.request_winit_redraw();
+            }
+            WinitWindowEvent::ThemeChanged(theme) => {
+                let is_dark = matches!(theme, WinitTheme::Dark);
+                mw.dark_theme.set(is_dark);
+                notify_os_theme(is_dark);
                 mw.request_winit_redraw();
             }
             _ => {}

@@ -182,6 +182,26 @@ fn run_host_remove(ctx: &mut AppContext, alias: &str) -> Result<i32> {
             strip_unsafe_display_chars(alias)
         )));
     };
+    let dependents: Vec<String> = ctx
+        .config
+        .ssh
+        .hosts
+        .iter()
+        .filter(|h| {
+            h.alias != alias
+                && h.jump_host
+                    .as_deref()
+                    .is_some_and(|j| j.split(',').any(|hop| hop.trim() == alias))
+        })
+        .map(|h| h.alias.clone())
+        .collect();
+    if !dependents.is_empty() {
+        return Err(MaloError::Config(format!(
+            "impossible de retirer '{}' : référencé en ProxyJump (-J) par {}",
+            strip_unsafe_display_chars(alias),
+            dependents.join(", ")
+        )));
+    }
     let removed = ctx.config.ssh.hosts.remove(pos);
     let detail = format!("retrait hôte SSH '{}'", removed.alias);
     let enforce = ctx.config.security_level != malo_core::levels::SecurityLevel::Portable;
@@ -305,7 +325,8 @@ fn run_host_request(
         };
     }
 
-    if let Err(err) = ssh_extra::require_reason_if_noninteractive(reason, false, mock_decision) {
+    if let Err(err) = crate::context::require_reason_if_noninteractive(reason, false, mock_decision)
+    {
         eprintln!("malo ssh host request BLOQUÉ : {}", safe_err(&err));
         return Ok(EXIT_ALERT);
     }
@@ -481,9 +502,11 @@ fn ensure_host_registered_if_needed(
             return Ok(Some(EXIT_ALERT));
         }
     };
-    if let Err(err) =
-        ssh_extra::require_reason_if_noninteractive(&args.reason, args.dry_run, args.mock_decision)
-    {
+    if let Err(err) = crate::context::require_reason_if_noninteractive(
+        &args.reason,
+        args.dry_run,
+        args.mock_decision,
+    ) {
         eprintln!("malo ssh BLOQUÉ : {}", safe_err(&err));
         return Ok(Some(EXIT_ALERT));
     }
@@ -596,9 +619,11 @@ fn run_exec(ctx: &mut AppContext, args: &SshExecArgs) -> Result<i32> {
     if let Some(mock) = args.mock_decision {
         return Ok(handle_mock_decision(ctx, first, &first.ssh_argv, mock));
     }
-    if let Err(err) =
-        ssh_extra::require_reason_if_noninteractive(&args.reason, args.dry_run, args.mock_decision)
-    {
+    if let Err(err) = crate::context::require_reason_if_noninteractive(
+        &args.reason,
+        args.dry_run,
+        args.mock_decision,
+    ) {
         eprintln!("malo ssh BLOQUÉ : {}", safe_err(&err));
         return Ok(EXIT_ALERT);
     }
@@ -849,7 +874,7 @@ fn request_human_approval(
                     nonce: req.nonce,
                     decision: ApprovalDecision::Deny,
                     human_reason: format!(
-                        "pop-up indisponible ou délai dépassé (fail-closed) : {}",
+                        "pop-up indisponible ou en erreur (fail-closed) : {}",
                         safe_err(&err)
                     ),
                 });
@@ -972,7 +997,7 @@ fn dispatch_ssh_host_prompt(req: &SshHostPromptRequest) -> Result<SshHostPromptR
                     environment: req.suggested_env,
                     target: String::new(),
                     human_reason: format!(
-                        "pop-up hôte SSH indisponible ou délai dépassé (fail-closed) : {}",
+                        "pop-up hôte SSH indisponible ou en erreur (fail-closed) : {}",
                         safe_err(&err)
                     ),
                 });

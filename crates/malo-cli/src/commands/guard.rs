@@ -11,8 +11,8 @@ use crate::context::{AppContext, EXIT_ALERT, EXIT_OK, safe_disp};
 
 pub fn run_guard(ctx: &mut AppContext, args: &GuardArgs) -> Result<i32> {
     match &args.subcommand {
-        GuardSubcommand::Status => Ok(run_status(ctx)),
-        GuardSubcommand::List => Ok(run_list(ctx)),
+        GuardSubcommand::Status => run_status(ctx),
+        GuardSubcommand::List => run_list(ctx),
         GuardSubcommand::CheckConfig => run_check_config(ctx),
         GuardSubcommand::TestRule { path, action } => run_test_rule(ctx, path, *action),
         GuardSubcommand::AddDir {
@@ -33,7 +33,8 @@ pub fn run_guard(ctx: &mut AppContext, args: &GuardArgs) -> Result<i32> {
 }
 
 #[allow(clippy::print_stdout, reason = "sortie CLI de `malo guard list`")]
-fn run_list(ctx: &AppContext) -> i32 {
+fn run_list(ctx: &AppContext) -> Result<i32> {
+    crate::context::require_existing_config_override(ctx)?;
     if !ctx.config.guard.enabled {
         println!("ATTENTION : guard.enabled = false dans la configuration active.");
     }
@@ -70,11 +71,12 @@ fn run_list(ctx: &AppContext) -> i32 {
     for ex in &ctx.config.guard.exclusions {
         println!("  [exclusion] {}", strip_unsafe_display_chars(ex));
     }
-    EXIT_OK
+    Ok(EXIT_OK)
 }
 
 #[allow(clippy::print_stdout, reason = "sortie CLI de `malo guard status`")]
-fn run_status(ctx: &AppContext) -> i32 {
+fn run_status(ctx: &AppContext) -> Result<i32> {
+    crate::context::require_existing_config_override(ctx)?;
     let ks = malo_os::check_killswitch_level3();
     let ks_label = match &ks {
         KillswitchStatus::Inactive => "inactif".to_owned(),
@@ -114,7 +116,7 @@ fn run_status(ctx: &AppContext) -> i32 {
         if daemon_up { "actif" } else { "arrêté" }
     );
     println!("Kill-switch Niveau 3 : {ks_label}");
-    EXIT_OK
+    Ok(EXIT_OK)
 }
 
 #[allow(
@@ -122,12 +124,7 @@ fn run_status(ctx: &AppContext) -> i32 {
     reason = "sortie CLI de `malo guard check-config`"
 )]
 fn run_check_config(ctx: &AppContext) -> Result<i32> {
-    if ctx.config_override.is_some() && std::fs::symlink_metadata(&ctx.paths.config_file).is_err() {
-        return Err(MaloError::Config(format!(
-            "fichier de configuration introuvable : {}",
-            safe_disp(&ctx.paths.config_file)
-        )));
-    }
+    crate::context::require_existing_config_override(ctx)?;
     let _policy = GuardPolicy::compile(&ctx.config, &ctx.paths.config_dir, &[], ctx.flavor)?;
     println!(
         "Configuration valide : {} ({} dossier(s), {} glob(s)).",
@@ -140,6 +137,7 @@ fn run_check_config(ctx: &AppContext) -> Result<i32> {
 
 #[allow(clippy::print_stdout, reason = "sortie CLI de `malo guard test-rule`")]
 fn run_test_rule(ctx: &AppContext, path: &std::path::Path, action: AccessArg) -> Result<i32> {
+    crate::context::require_existing_config_override(ctx)?;
     let policy = GuardPolicy::compile(&ctx.config, &ctx.paths.config_dir, &[], ctx.flavor)?;
     let kind = match action {
         AccessArg::Read => AccessKind::Read,
@@ -350,6 +348,7 @@ fn run_remove_rule(ctx: &mut AppContext, value: &str, is_glob: bool) -> Result<i
 
 #[allow(clippy::print_stdout, reason = "sortie CLI de `malo guard dry-run`")]
 fn run_dry_run(ctx: &AppContext) -> Result<i32> {
+    crate::context::require_existing_config_override(ctx)?;
     let _policy = GuardPolicy::compile(&ctx.config, &ctx.paths.config_dir, &[], ctx.flavor)?;
     let fanotify = malo_os::probe_fanotify_support();
     if !ctx.config.guard.enabled {
@@ -392,6 +391,7 @@ fn run_dry_run(ctx: &AppContext) -> Result<i32> {
 }
 
 fn run_daemon(ctx: &mut AppContext, max_requests: Option<usize>) -> Result<i32> {
+    crate::context::require_existing_config_override(ctx)?;
     match ctx.config.security_level {
         SecurityLevel::Portable => Err(MaloError::LevelUnavailable(
             "le démon IPC n'est pas actif au Niveau 1 (Portable) ; passez au Niveau 2 via `malo level set 2`".to_owned(),
@@ -831,8 +831,9 @@ fn dispatch_fanotify_event(
         let _ = event.respond(false);
         return;
     };
-    // Fast-path in-memory policy evaluation prevents harmless traffic from saturating worker slots.
-    let (canonical_key, rule_label, strict) = match policy.evaluate(target_path, event.access) {
+    // Fast-path in-memory policy evaluation checking BOTH read & write (since `FAN_OPEN_PERM`
+    // does not expose caller open flags `O_RDONLY`/`O_WRONLY`/`O_RDWR`).
+    let (canonical_key, rule_label, strict) = match policy.evaluate_any_action(target_path) {
         PolicyDecision::Allow { .. } | PolicyDecision::Excluded { .. } => {
             let _ = event.respond(true);
             return;

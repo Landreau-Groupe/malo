@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use malo_core::audit::{AuditCategory, AuditDecision, AuditRisk};
-use malo_core::check::{MAX_SCAN_FILE_BYTES, StagedFile, run_check, run_check_staged_blobs};
+use malo_core::check::{MAX_SCAN_FILE_BYTES, StagedFile, run_check};
 use malo_core::error::{MaloError, Result};
 use malo_core::init::{HOOK_REL_PATH, InitProfile, TargetKind, apply_init_with, plan_init};
 use malo_os::fs_safe::write_repo_file_atomic_nofollow;
@@ -143,8 +143,10 @@ fn resolve_git_toplevel(repo_dir: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(s))
 }
 
-fn read_git_index_blob(git_root: &Path, rel_path: &str) -> Result<Option<Vec<u8>>> {
-    let spec = format!(":{rel_path}");
+fn read_git_blob_by_oid(git_root: &Path, oid: &str) -> Result<Option<Vec<u8>>> {
+    if oid.is_empty() || oid.bytes().all(|b| b == b'0') {
+        return Ok(None);
+    }
     let mut child = Command::new("git")
         .arg("-C")
         .arg(git_root)
@@ -153,13 +155,14 @@ fn read_git_index_blob(git_root: &Path, rel_path: &str) -> Result<Option<Vec<u8>
             "core.fsmonitor=false",
             "--no-optional-locks",
             "--no-pager",
-            "show",
-            &spec,
+            "cat-file",
+            "blob",
+            oid,
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|err| MaloError::io("exécution git show", err))?;
+        .map_err(|err| MaloError::io("exécution git cat-file blob", err))?;
     let mut buf = Vec::new();
     let cap = MAX_SCAN_FILE_BYTES.saturating_add(1);
     if let Some(stdout) = child.stdout.take() {
@@ -170,22 +173,83 @@ fn read_git_index_blob(git_root: &Path, rel_path: &str) -> Result<Option<Vec<u8>
     }
     let status = child
         .wait()
-        .map_err(|err| MaloError::io("attente git show", err))?;
+        .map_err(|err| MaloError::io("attente git cat-file blob", err))?;
+    // If we filled `cap` bytes, closing `stdout` early triggers SIGPIPE on `git cat-file`:
+    // return `Some(buf)` so `scan_file_bytes` emits `MALO-ENV-001/002` + `MALO-SCAN-002`!
+    if u64::try_from(buf.len()).unwrap_or(0) >= cap {
+        return Ok(Some(buf));
+    }
     if !status.success() {
-        return Ok(None);
+        return Err(MaloError::Config(format!(
+            "impossible de lire le blob stagé Git '{oid}' (fail-closed)"
+        )));
     }
     Ok(Some(buf))
 }
 
-fn list_staged_blobs(repo_dir: &Path) -> Result<(PathBuf, Vec<StagedFile>)> {
+fn read_index_governance_snapshot(
+    git_root: &Path,
+    deleted_paths: std::collections::BTreeSet<String>,
+) -> Result<malo_core::check::StagedIndexGovernance> {
+    use malo_core::check::{IndexGovEntry, StagedIndexGovernance};
+    use malo_core::init::{MANIFEST_REL_PATH, RULES_REL_PATH, TargetKind};
+
+    let mut args = vec![
+        "ls-files",
+        "--stage",
+        "-z",
+        "--",
+        MANIFEST_REL_PATH,
+        RULES_REL_PATH,
+    ];
+    for t in TargetKind::all() {
+        args.push(t.rel_path());
+    }
+    let raw = run_git_bounded(git_root, &args, MAX_GIT_STAGED_BYTES)?;
+    let mut entries = std::collections::BTreeMap::new();
+    for rec in raw.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let text = std::str::from_utf8(rec)
+            .map_err(|_| MaloError::Config("entrée index gouvernance non UTF-8".to_owned()))?;
+        let Some((meta, rel)) = text.split_once('\t') else {
+            continue;
+        };
+        let mut fields = meta.split_whitespace();
+        let mode = fields.next().unwrap_or("");
+        let oid = fields.next().unwrap_or("");
+        let stage = fields.next().unwrap_or("0");
+        if stage != "0" {
+            continue;
+        }
+        let is_symlink = mode == "120000";
+        let bytes = read_git_blob_by_oid(git_root, oid)?;
+        entries.insert(rel.to_owned(), IndexGovEntry { is_symlink, bytes });
+    }
+    Ok(StagedIndexGovernance {
+        entries,
+        deleted_paths,
+    })
+}
+
+fn list_staged_blobs(
+    repo_dir: &Path,
+) -> Result<(
+    PathBuf,
+    Vec<StagedFile>,
+    malo_core::check::StagedIndexGovernance,
+)> {
     let git_root = resolve_git_toplevel(repo_dir)?;
-    let raw_names = run_git_bounded(
+    // Single `git diff --cached --raw -z` scales strictly with staged changes (never repo size!)
+    // and provides exact `(new_mode, new_oid, status, path)` including deletions (`D`) & symlinks (`120000`).
+    let raw_diff = run_git_bounded(
         &git_root,
         &[
             "diff",
             "--cached",
-            "--name-only",
-            "--diff-filter=ACMR",
+            "--raw",
+            "--diff-filter=ACMRD",
             "--no-ext-diff",
             "--no-textconv",
             "-z",
@@ -193,39 +257,46 @@ fn list_staged_blobs(repo_dir: &Path) -> Result<(PathBuf, Vec<StagedFile>)> {
         MAX_GIT_STAGED_BYTES,
     )?;
 
-    // Inspect staged modes (`120000` == Git symlink) so staged symlinks are classified accurately.
-    let raw_stage = run_git_bounded(
-        &git_root,
-        &["ls-files", "--stage", "-z"],
-        MAX_GIT_STAGED_BYTES,
-    )
-    .unwrap_or_default();
-    let mut symlink_paths = std::collections::BTreeSet::new();
-    for entry in raw_stage.split(|&b| b == 0) {
-        if let Ok(text) = std::str::from_utf8(entry)
-            && let Some((meta, path)) = text.split_once('\t')
-            && meta.starts_with("120000 ")
-        {
-            symlink_paths.insert(path.to_owned());
-        }
-    }
-
     let mut out = Vec::new();
-    for chunk in raw_names.split(|&b| b == 0) {
-        if chunk.is_empty() {
+    let mut deleted = std::collections::BTreeSet::new();
+    let mut parts = raw_diff.split(|&b| b == 0).filter(|c| !c.is_empty());
+    while let Some(header_bytes) = parts.next() {
+        let header = std::str::from_utf8(header_bytes)
+            .map_err(|_| MaloError::Config("en-tête diff stagé Git non UTF-8 refusé".to_owned()))?;
+        let Some(rest) = header.strip_prefix(':') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let _old_mode = fields.next().unwrap_or("");
+        let new_mode = fields.next().unwrap_or("");
+        let _old_oid = fields.next().unwrap_or("");
+        let new_oid = fields.next().unwrap_or("");
+        let status = fields.next().unwrap_or("");
+        let Some(path_bytes) = parts.next() else {
+            break;
+        };
+        // For renames/copies (`R...`/`C...`), `-z` emits old path then new path.
+        let effective_path_bytes = if status.starts_with(['R', 'C']) {
+            parts.next().unwrap_or(path_bytes)
+        } else {
+            path_bytes
+        };
+        let rel = std::str::from_utf8(effective_path_bytes)
+            .map_err(|_| MaloError::Config("chemin stagé Git non UTF-8 refusé".to_owned()))?;
+        if status.starts_with('D') {
+            deleted.insert(rel.to_owned());
             continue;
         }
-        let rel = std::str::from_utf8(chunk)
-            .map_err(|_| MaloError::Config("chemin stagé Git non UTF-8 refusé".to_owned()))?;
-        let is_git_symlink = symlink_paths.contains(rel);
-        let index_bytes = read_git_index_blob(&git_root, rel)?;
+        let is_git_symlink = new_mode == "120000";
+        let index_bytes = read_git_blob_by_oid(&git_root, new_oid)?;
         out.push(StagedFile {
             rel_path: PathBuf::from(rel),
             index_bytes,
             is_git_symlink,
         });
     }
-    Ok((git_root, out))
+    let gov_snapshot = read_index_governance_snapshot(&git_root, deleted)?;
+    Ok((git_root, out, gov_snapshot))
 }
 
 #[allow(
@@ -235,8 +306,12 @@ fn list_staged_blobs(repo_dir: &Path) -> Result<(PathBuf, Vec<StagedFile>)> {
 )]
 pub fn run_check_cmd(ctx: &AppContext, args: &CheckArgs) -> Result<i32> {
     let report = if args.staged {
-        let (git_root, staged_files) = list_staged_blobs(&args.dir)?;
-        run_check_staged_blobs(&git_root, &staged_files)?
+        let (git_root, staged_files, gov_snapshot) = list_staged_blobs(&args.dir)?;
+        malo_core::check::run_check_staged_blobs_with_governance(
+            &git_root,
+            &staged_files,
+            Some(&gov_snapshot),
+        )?
     } else {
         run_check(&args.dir, None)?
     };

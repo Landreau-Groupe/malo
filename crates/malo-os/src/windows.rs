@@ -4,17 +4,19 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use malo_core::error::{MaloError, Result};
 use malo_core::hex::sha256_hex;
 use malo_core::sanitize::{is_strict_printable_ascii, strip_unsafe_display_chars};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SUCCESS,
-    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
@@ -22,22 +24,24 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT,
-    FlushFileBuffers, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK, LockFileEx,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
-    UnlockFileEx, WriteFile,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FlushFileBuffers, GetFileInformationByHandle, LOCKFILE_EXCLUSIVE_LOCK,
+    LockFileEx, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT, UnlockFileEx, WriteFile,
 };
 use windows_sys::Win32::System::Console::{
     CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
 };
-use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+    GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 
 use crate::{KillswitchStatus, ProcessInfo};
@@ -465,12 +469,143 @@ impl Drop for ConsoleEchoGuard {
     }
 }
 
-/// Strictly validates `%ProgramData%\Malo\disable` using `FILE_FLAG_OPEN_REPARSE_POINT`,
-/// `GetFileInformationByHandle` (no reparse point, regular file, `nNumberOfLinks == 1`),
-/// and `GetSecurityInfo` owner SID == `S-1-5-18` (SYSTEM) or `S-1-5-32-544` (Administrators).
+/// Reads a single byte directly from Windows `STD_INPUT_HANDLE` via `ReadFile`, bypassing
+/// Rust's global 8 KiB `std::io::stdin()` `BufReader` so secret bytes never linger unzeroized.
+///
+/// # Errors
+/// Returns an error if standard input cannot be retrieved or `ReadFile` fails.
+pub fn read_stdin_byte_unbuffered(out: &mut u8) -> Result<usize> {
+    // SAFETY: `GetStdHandle(STD_INPUT_HANDLE)` returns the borrowed standard input handle (must not close).
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(MaloError::io(
+            "GetStdHandle(STD_INPUT_HANDLE)",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    let mut read_bytes = 0_u32;
+    // SAFETY: `handle` is valid and `out` is a writable 1-byte pointer.
+    let ok = unsafe {
+        ReadFile(
+            handle,
+            std::ptr::from_mut(out),
+            1,
+            &raw mut read_bytes,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == i32::try_from(ERROR_BROKEN_PIPE).ok() {
+            return Ok(0);
+        }
+        return Err(MaloError::io("lecture secret stdin Windows", err));
+    }
+    Ok(usize::try_from(read_bytes).unwrap_or(0))
+}
+
+fn owner_sid_of_handle(
+    handle: HANDLE,
+    obj_type: windows_sys::Win32::Security::Authorization::SE_OBJECT_TYPE,
+) -> Result<String> {
+    let mut owner_sid: PSID = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `handle` is a live kernel/file handle; `owner_sid` and `sd` are valid out-pointers.
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            obj_type,
+            OWNER_SECURITY_INFORMATION,
+            &raw mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    let _sd_guard = LocalAllocGuard::new(sd);
+    if rc != ERROR_SUCCESS {
+        return Err(MaloError::Policy(format!(
+            "GetSecurityInfo échoué (code {rc})"
+        )));
+    }
+    sid_ptr_to_string(owner_sid)
+}
+
+fn validate_killswitch_parent_dir(parent: &Path) -> std::result::Result<bool, String> {
+    let wide = to_wide_null(&parent.to_string_lossy());
+    // SAFETY: `wide` is NUL-terminated UTF-16; returned handle is immediately wrapped in `OwnedWinHandle`.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    let Some(dir_handle) = OwnedWinHandle::from_raw(raw) else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(format!(
+            "impossible d'ouvrir le dossier parent du kill-switch : {err}"
+        ));
+    };
+    // SAFETY: zeroed `BY_HANDLE_FILE_INFORMATION` is initialized by `GetFileInformationByHandle`.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_handle` is a live handle and `info` is valid writable memory.
+    if unsafe { GetFileInformationByHandle(dir_handle.as_raw(), &raw mut info) } == 0 {
+        return Err(format!(
+            "GetFileInformationByHandle parent kill-switch échoué : {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(
+            "dossier parent kill-switch est un point d'analyse NTFS (jonction/symlink) refusé"
+                .to_owned(),
+        );
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err("dossier parent kill-switch n'est pas un répertoire".to_owned());
+    }
+    let sid =
+        owner_sid_of_handle(dir_handle.as_raw(), SE_FILE_OBJECT).map_err(|err| err.to_string())?;
+    if sid != LOCAL_SYSTEM_SID && sid != BUILTIN_ADMINS_SID {
+        return Err(format!(
+            "propriétaire du dossier parent kill-switch non privilégié ({sid})"
+        ));
+    }
+    Ok(true)
+}
+
+/// Strictly validates BOTH `%ProgramData%\Malo` (no NTFS junction/reparse point, SYSTEM/Admins
+/// owner) AND `%ProgramData%\Malo\disable` (`FILE_FLAG_OPEN_REPARSE_POINT`, regular file,
+/// `nNumberOfLinks == 1`, SYSTEM/Admins owner).
 #[must_use]
 pub fn check_killswitch_level3() -> KillswitchStatus {
     let path = Path::new(LEVEL3_KILLSWITCH_PATH);
+    let Some(parent) = path.parent() else {
+        return KillswitchStatus::TamperedOrInvalid {
+            path: LEVEL3_KILLSWITCH_PATH.to_owned(),
+            reason: "chemin kill-switch sans parent".to_owned(),
+        };
+    };
+    match validate_killswitch_parent_dir(parent) {
+        Ok(false) => return KillswitchStatus::Inactive,
+        Ok(true) => {}
+        Err(reason) => {
+            return KillswitchStatus::TamperedOrInvalid {
+                path: LEVEL3_KILLSWITCH_PATH.to_owned(),
+                reason,
+            };
+        }
+    }
+
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     apply_open_reparse_flag(&mut opts);
@@ -493,30 +628,8 @@ pub fn check_killswitch_level3() -> KillswitchStatus {
         };
     }
 
-    let mut owner_sid: PSID = std::ptr::null_mut();
-    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let handle = file.as_raw_handle().cast::<c_void>();
-    // SAFETY: `handle` is a live open file handle; `owner_sid` and `sd` are valid out-pointers.
-    let rc = unsafe {
-        GetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            &raw mut owner_sid,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &raw mut sd,
-        )
-    };
-    let _sd_guard = LocalAllocGuard::new(sd);
-    if rc != ERROR_SUCCESS {
-        return KillswitchStatus::TamperedOrInvalid {
-            path: LEVEL3_KILLSWITCH_PATH.to_owned(),
-            reason: format!("GetSecurityInfo échoué (code {rc})"),
-        };
-    }
-    match sid_ptr_to_string(owner_sid) {
+    match owner_sid_of_handle(handle, SE_FILE_OBJECT) {
         Ok(sid) if sid == LOCAL_SYSTEM_SID || sid == BUILTIN_ADMINS_SID => {
             KillswitchStatus::Active {
                 path: LEVEL3_KILLSWITCH_PATH.to_owned(),
@@ -534,63 +647,142 @@ pub fn check_killswitch_level3() -> KillswitchStatus {
 }
 
 /// Authenticated local Windows Named Pipe server (`PIPE_REJECT_REMOTE_CLIENTS`,
-/// `FILE_FLAG_FIRST_PIPE_INSTANCE`, protected SDDL DACL restricted to SYSTEM + current user SID,
-/// zero TCP ports).
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED`, protected SDDL DACL restricted to
+/// SYSTEM + current user SID, bounded I/O deadlines, zero TCP ports).
 pub struct WindowsNamedPipeServer {
     handle: OwnedWinHandle,
     pipe_name: String,
 }
 
-/// Connected client stream over a Windows Named Pipe (server side).
+/// Connected client stream over a Windows Named Pipe (server side, deadline-enforced).
 pub struct WindowsNamedPipeConn {
     handle: HANDLE,
+    deadline: Instant,
 }
 
-/// Connected client stream over a Windows Named Pipe (client side, `SECURITY_IDENTIFICATION`).
+/// Connected client stream over a Windows Named Pipe (client side, server-authenticated, deadline-enforced).
 pub struct WindowsNamedPipeClient {
     handle: OwnedWinHandle,
+    deadline: Instant,
 }
 
-fn read_pipe_handle(handle: HANDLE, buf: &mut [u8]) -> std::io::Result<usize> {
-    let to_read = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-    let mut read_bytes = 0_u32;
-    // SAFETY: `handle` is live and `buf` provides `to_read` writable bytes.
-    let ok = unsafe {
-        ReadFile(
-            handle,
-            buf.as_mut_ptr(),
-            to_read,
-            &raw mut read_bytes,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
+fn remaining_timeout_ms(deadline: Instant) -> std::io::Result<u32> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "délai d'attente Named Pipe dépassé",
+        ));
+    }
+    let rem = deadline.saturating_duration_since(now).as_millis();
+    Ok(u32::try_from(rem)
+        .unwrap_or(NAMED_PIPE_DEFAULT_TIMEOUT_MS)
+        .max(1))
+}
+
+fn create_manual_reset_event() -> std::io::Result<OwnedWinHandle> {
+    // SAFETY: creates an unnamed manual-reset Win32 event wrapped immediately in `OwnedWinHandle`.
+    let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    OwnedWinHandle::from_raw(raw).ok_or_else(std::io::Error::last_os_error)
+}
+
+fn complete_overlapped_io(
+    handle: HANDLE,
+    ov: &mut OVERLAPPED,
+    event: &OwnedWinHandle,
+    timeout_ms: u32,
+) -> std::io::Result<usize> {
+    // SAFETY: `event` is a valid manual-reset Win32 event handle.
+    let wait_rc = unsafe { WaitForSingleObject(event.as_raw(), timeout_ms) };
+    if wait_rc != WAIT_OBJECT_0 {
+        // Cancel pending I/O and wait synchronously for kernel cancellation before `ov`/buffer drop!
+        // SAFETY: `handle` and `ov` are live for the duration of this call.
+        unsafe {
+            let _ = CancelIoEx(handle, std::ptr::from_ref(ov));
+        }
+        let mut canceled_bytes = 0_u32;
+        // SAFETY: `handle` and `ov` stay live until `GetOverlappedResult(..., bWait = 1)` returns.
+        unsafe {
+            let _ = GetOverlappedResult(handle, std::ptr::from_ref(ov), &raw mut canceled_bytes, 1);
+        }
+        if wait_rc == WAIT_TIMEOUT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "délai d'attente Named Pipe dépassé",
+            ));
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut transferred = 0_u32;
+    // SAFETY: `event` is signaled so the overlapped operation is complete.
+    if unsafe { GetOverlappedResult(handle, std::ptr::from_ref(ov), &raw mut transferred, 0) } == 0
+    {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == i32::try_from(ERROR_BROKEN_PIPE).ok() {
             return Ok(0);
         }
         return Err(err);
     }
-    Ok(usize::try_from(read_bytes).unwrap_or(0))
+    Ok(usize::try_from(transferred).unwrap_or(0))
 }
 
-fn write_pipe_handle(handle: HANDLE, buf: &[u8]) -> std::io::Result<usize> {
+fn read_pipe_handle(handle: HANDLE, buf: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
+    let timeout_ms = remaining_timeout_ms(deadline)?;
+    let event = create_manual_reset_event()?;
+    // SAFETY: zeroed `OVERLAPPED` is valid; `hEvent` is owned by `event` for the full call.
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = event.as_raw();
+    let to_read = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    let mut read_bytes = 0_u32;
+    // SAFETY: `handle` is live overlapped pipe, `buf` and `ov` stay pinned until completion/cancel.
+    let ok = unsafe {
+        ReadFile(
+            handle,
+            buf.as_mut_ptr(),
+            to_read,
+            &raw mut read_bytes,
+            &raw mut ov,
+        )
+    };
+    if ok != 0 {
+        return Ok(usize::try_from(read_bytes).unwrap_or(0));
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == i32::try_from(ERROR_BROKEN_PIPE).ok() {
+        return Ok(0);
+    }
+    if err.raw_os_error() == i32::try_from(ERROR_IO_PENDING).ok() {
+        return complete_overlapped_io(handle, &mut ov, &event, timeout_ms);
+    }
+    Err(err)
+}
+
+fn write_pipe_handle(handle: HANDLE, buf: &[u8], deadline: Instant) -> std::io::Result<usize> {
+    let timeout_ms = remaining_timeout_ms(deadline)?;
+    let event = create_manual_reset_event()?;
+    // SAFETY: zeroed `OVERLAPPED` is valid; `hEvent` is owned by `event` for the full call.
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = event.as_raw();
     let to_write = u32::try_from(buf.len()).unwrap_or(u32::MAX);
     let mut written = 0_u32;
-    // SAFETY: `handle` is live and `buf` provides `to_write` readable bytes.
+    // SAFETY: `handle` is live overlapped pipe, `buf` and `ov` stay pinned until completion/cancel.
     let ok = unsafe {
         WriteFile(
             handle,
             buf.as_ptr(),
             to_write,
             &raw mut written,
-            std::ptr::null_mut(),
+            &raw mut ov,
         )
     };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
+    if ok != 0 {
+        return Ok(usize::try_from(written).unwrap_or(0));
     }
-    Ok(usize::try_from(written).unwrap_or(0))
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == i32::try_from(ERROR_IO_PENDING).ok() {
+        return complete_overlapped_io(handle, &mut ov, &event, timeout_ms);
+    }
+    Err(err)
 }
 
 fn flush_pipe_handle(handle: HANDLE) -> std::io::Result<()> {
@@ -603,13 +795,13 @@ fn flush_pipe_handle(handle: HANDLE) -> std::io::Result<()> {
 
 impl Read for WindowsNamedPipeConn {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        read_pipe_handle(self.handle, buf)
+        read_pipe_handle(self.handle, buf, self.deadline)
     }
 }
 
 impl Write for WindowsNamedPipeConn {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        write_pipe_handle(self.handle, buf)
+        write_pipe_handle(self.handle, buf, self.deadline)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -619,13 +811,13 @@ impl Write for WindowsNamedPipeConn {
 
 impl Read for WindowsNamedPipeClient {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        read_pipe_handle(self.handle.as_raw(), buf)
+        read_pipe_handle(self.handle.as_raw(), buf, self.deadline)
     }
 }
 
 impl Write for WindowsNamedPipeClient {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        write_pipe_handle(self.handle.as_raw(), buf)
+        write_pipe_handle(self.handle.as_raw(), buf, self.deadline)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -637,11 +829,8 @@ struct DisconnectGuard(HANDLE);
 
 impl Drop for DisconnectGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.0` is a live connected server pipe handle.
-        unsafe {
-            let _ = FlushFileBuffers(self.0);
-        }
-        // SAFETY: disconnects the client session so the single instance can accept the next client.
+        // SAFETY: disconnects the client session so the single instance can accept the next client
+        // without blocking indefinitely on a stalled client (`FlushFileBuffers` omitted on teardown).
         unsafe {
             let _ = DisconnectNamedPipe(self.0);
         }
@@ -650,7 +839,7 @@ impl Drop for DisconnectGuard {
 
 impl WindowsNamedPipeServer {
     /// Creates an exclusive local Named Pipe with protected SDDL DACL (`SYSTEM` + current user SID)
-    /// and `PIPE_REJECT_REMOTE_CLIENTS | FILE_FLAG_FIRST_PIPE_INSTANCE`.
+    /// and `PIPE_REJECT_REMOTE_CLIENTS | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED`.
     ///
     /// # Errors
     /// Returns an error if the pipe name, SID, security descriptor, or `CreateNamedPipeW` fails.
@@ -689,7 +878,7 @@ impl WindowsNamedPipeServer {
         let raw = unsafe {
             CreateNamedPipeW(
                 pipe_wide.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 NAMED_PIPE_BUF_BYTES,
@@ -715,7 +904,8 @@ impl WindowsNamedPipeServer {
         &self.pipe_name
     }
 
-    /// Waits for one local client connection, verifies its PID, runs `handler`, and disconnects cleanly.
+    /// Waits for one local client connection, verifies its PID, runs `handler` with a 5 s global
+    /// I/O deadline, and disconnects cleanly.
     ///
     /// # Errors
     /// Returns an error if accepting or validating the client fails, or if `handler` returns an error.
@@ -723,12 +913,38 @@ impl WindowsNamedPipeServer {
     where
         F: FnOnce(&mut WindowsNamedPipeConn, u32) -> Result<()>,
     {
-        // SAFETY: `self.handle` is a valid blocking server Named Pipe handle.
-        let connected = unsafe { ConnectNamedPipe(self.handle.as_raw(), std::ptr::null_mut()) };
+        let event = create_manual_reset_event()
+            .map_err(|err| MaloError::io("CreateEventW ConnectNamedPipe", err))?;
+        // SAFETY: zeroed `OVERLAPPED` is valid; `hEvent` lives across `ConnectNamedPipe`.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event.as_raw();
+        // SAFETY: `self.handle` is a valid overlapped server Named Pipe handle.
+        let connected = unsafe { ConnectNamedPipe(self.handle.as_raw(), &raw mut ov) };
         if connected == 0 {
             // SAFETY: `GetLastError` retrieves the error code from the just-failed `ConnectNamedPipe`.
             let err_code = unsafe { GetLastError() };
-            if err_code != ERROR_PIPE_CONNECTED {
+            if err_code == ERROR_IO_PENDING {
+                // Wait indefinitely for the next client connection on the server loop.
+                // SAFETY: `event` is live; `0xFFFF_FFFF` == Win32 `INFINITE`.
+                let wait_rc = unsafe { WaitForSingleObject(event.as_raw(), 0xFFFF_FFFF) };
+                if wait_rc != WAIT_OBJECT_0 {
+                    return Err(MaloError::io(
+                        "WaitForSingleObject ConnectNamedPipe",
+                        std::io::Error::last_os_error(),
+                    ));
+                }
+                let mut dummy = 0_u32;
+                // SAFETY: `event` is signaled so `ConnectNamedPipe` completed.
+                if unsafe {
+                    GetOverlappedResult(self.handle.as_raw(), &raw mut ov, &raw mut dummy, 0)
+                } == 0
+                {
+                    return Err(MaloError::io(
+                        "GetOverlappedResult ConnectNamedPipe",
+                        std::io::Error::last_os_error(),
+                    ));
+                }
+            } else if err_code != ERROR_PIPE_CONNECTED {
                 return Err(MaloError::io(
                     "ConnectNamedPipe",
                     std::io::Error::from_raw_os_error(i32::try_from(err_code).unwrap_or(-1)),
@@ -745,19 +961,93 @@ impl WindowsNamedPipeServer {
                 "impossible d'authentifier le PID client Named Pipe".to_owned(),
             ));
         }
+        let deadline =
+            Instant::now() + Duration::from_millis(u64::from(NAMED_PIPE_DEFAULT_TIMEOUT_MS));
         let mut conn = WindowsNamedPipeConn {
             handle: self.handle.as_raw(),
+            deadline,
         };
         handler(&mut conn, client_pid)
     }
 }
 
-/// Connects to a local Malo Named Pipe using `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`
-/// (preventing server impersonation of the client), retrying briefly via `WaitNamedPipeW` on
-/// transient `ERROR_PIPE_BUSY` between sequential requests.
+fn verify_named_pipe_server_identity(handle: HANDLE) -> Result<()> {
+    let expected_user_sid = current_user_sid_string()?;
+    let pipe_owner_sid = owner_sid_of_handle(handle, SE_KERNEL_OBJECT)?;
+    if pipe_owner_sid != expected_user_sid && pipe_owner_sid != LOCAL_SYSTEM_SID {
+        return Err(MaloError::Policy(format!(
+            "serveur Named Pipe non fiable (propriétaire {pipe_owner_sid}, attendu {expected_user_sid} ou {LOCAL_SYSTEM_SID})"
+        )));
+    }
+    let mut server_pid = 0_u32;
+    // SAFETY: `handle` is a live connected client Named Pipe handle.
+    if unsafe { GetNamedPipeServerProcessId(handle, &raw mut server_pid) } == 0 || server_pid == 0 {
+        return Err(MaloError::Policy(
+            "impossible d'authentifier le PID serveur Named Pipe".to_owned(),
+        ));
+    }
+    // Defense-in-depth: if the server process can be queried, verify its token user SID as well.
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` is read-only.
+    let proc_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid) };
+    if let Some(proc_handle) = OwnedWinHandle::from_raw(proc_raw) {
+        let mut token_raw: HANDLE = std::ptr::null_mut();
+        // SAFETY: `proc_handle` is valid; `token_raw` is immediately wrapped in `OwnedWinHandle`.
+        if unsafe { OpenProcessToken(proc_handle.as_raw(), TOKEN_QUERY, &raw mut token_raw) } != 0
+            && let Some(token_handle) = OwnedWinHandle::from_raw(token_raw)
+            && let Ok(proc_sid) = token_user_sid_string(token_handle.as_raw())
+            && proc_sid != expected_user_sid
+            && proc_sid != LOCAL_SYSTEM_SID
+        {
+            return Err(MaloError::Policy(format!(
+                "processus serveur Named Pipe non fiable (SID {proc_sid})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn token_user_sid_string(token: HANDLE) -> Result<String> {
+    let mut needed = 0_u32;
+    // SAFETY: probes required buffer size for `TokenUser`.
+    let _ =
+        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &raw mut needed) };
+    if needed == 0 {
+        return Err(MaloError::Policy(
+            "GetTokenInformation(TokenUser) vide".to_owned(),
+        ));
+    }
+    let mut buf = vec![0_u8; usize::try_from(needed).unwrap_or(0)];
+    // SAFETY: `buf` is sized to `needed` bytes for `TOKEN_USER`.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast::<c_void>(),
+            needed,
+            &raw mut needed,
+        )
+    } == 0
+    {
+        return Err(MaloError::io(
+            "GetTokenInformation(TokenUser)",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    #[allow(
+        clippy::cast_ptr_alignment,
+        reason = "TOKEN_USER est lu via read_unaligned depuis le buffer Win32"
+    )]
+    // SAFETY: `buf` holds at least `size_of::<TOKEN_USER>()` bytes populated by `GetTokenInformation`.
+    let user: TOKEN_USER = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>()) };
+    sid_ptr_to_string(user.User.Sid)
+}
+
+/// Connects to a local Malo Named Pipe using `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION |
+/// FILE_FLAG_OVERLAPPED` (preventing server impersonation, authenticating server owner SID against
+/// pipe squatting, and enforcing a 5 s I/O deadline).
 ///
 /// # Errors
-/// Returns an error if the pipe name is invalid or the daemon is unreachable.
+/// Returns an error if the pipe name is invalid, server authentication fails, or the daemon is unreachable.
 pub fn connect_named_pipe_client(pipe_name: &str) -> Result<WindowsNamedPipeClient> {
     if !pipe_name.starts_with(r"\\.\pipe\malo-") {
         return Err(MaloError::Ipc("nom de Named Pipe Malo invalide".to_owned()));
@@ -772,19 +1062,22 @@ pub fn connect_named_pipe_client(pipe_name: &str) -> Result<WindowsNamedPipeClie
                 0,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | FILE_FLAG_OVERLAPPED,
                 std::ptr::null_mut(),
             )
         };
         if let Some(handle) = OwnedWinHandle::from_raw(raw) {
-            return Ok(WindowsNamedPipeClient { handle });
+            verify_named_pipe_server_identity(handle.as_raw())?;
+            let deadline =
+                Instant::now() + Duration::from_millis(u64::from(NAMED_PIPE_DEFAULT_TIMEOUT_MS));
+            return Ok(WindowsNamedPipeClient { handle, deadline });
         }
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == i32::try_from(ERROR_PIPE_BUSY).ok() && attempt < 24 {
             // SAFETY: `pipe_wide` is NUL-terminated UTF-16; waits up to 200 ms for pipe availability.
             let waited = unsafe { WaitNamedPipeW(pipe_wide.as_ptr(), 200) };
             if waited == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(20));
             }
             continue;
         }
