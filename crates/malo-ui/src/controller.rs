@@ -364,12 +364,18 @@ impl UiState {
                     (false, true) => "mdp coffre",
                     (false, false) => "",
                 };
+                let (u_opt, host_part, p_opt) = malo_core::ssh_ops::split_ssh_target(&h.target);
                 HostRow {
                     index: i32::try_from(idx).unwrap_or(0),
                     alias: strip_unsafe_display_chars(&h.alias).into(),
                     environment: h.environment.as_str().into(),
                     target: target_display.into(),
                     auth_label: auth_label.into(),
+                    user: u_opt.unwrap_or("").into(),
+                    addr: host_part.into(),
+                    port: p_opt.unwrap_or("").into(),
+                    identity_file: h.identity_file.as_deref().unwrap_or("").into(),
+                    has_password: h.password_secret.is_some(),
                 }
             })
             .collect();
@@ -1086,25 +1092,199 @@ fn add_ssh_host_with_optional_secret(
     }
 }
 
+struct UpdateSshHostInput<'a> {
+    index: i32,
+    env: Environment,
+    user: &'a str,
+    host: &'a str,
+    port: &'a str,
+    identity: &'a str,
+    new_password: &'a Zeroizing<String>,
+    clear_password: bool,
+}
+
+fn parse_env_label(env_s: &str) -> Option<Environment> {
+    match env_s.trim().to_ascii_lowercase().as_str() {
+        "dev" => Some(Environment::Dev),
+        "staging" => Some(Environment::Staging),
+        "prod" => Some(Environment::Prod),
+        _ => None,
+    }
+}
+
+fn clear_host_form_ui(w: &MaloMainWindow) {
+    w.set_editing_host_index(-1);
+    w.set_editing_host_has_password(false);
+    w.set_editing_host_clear_password(false);
+    w.set_new_host_alias("".into());
+    w.set_new_host_env_index(0);
+    w.set_new_host_user("".into());
+    w.set_new_host_addr("".into());
+    w.set_new_host_port("".into());
+    w.set_new_host_identity("".into());
+}
+
+fn update_ssh_host_with_optional_secret(
+    s: &mut UiState,
+    input: &UpdateSshHostInput<'_>,
+) -> Result<String> {
+    let idx = usize::try_from(input.index)
+        .map_err(|_| MaloError::Config("index hôte SSH invalide".to_owned()))?;
+    let Some(prev) = s.config.ssh.hosts.get(idx).cloned() else {
+        return Err(MaloError::Config("hôte SSH introuvable".to_owned()));
+    };
+    let target =
+        malo_core::config::build_ssh_target_from_parts(input.user, input.host, input.port)?;
+    let id_clean = input.identity.trim();
+    let identity_file = if id_clean.is_empty() {
+        None
+    } else {
+        malo_core::config::validate_ssh_identity_file(id_clean)?;
+        Some(id_clean.to_owned())
+    };
+    let new_secret_name = if input.clear_password {
+        None
+    } else if !input.new_password.is_empty() {
+        if let Some(ref err_msg) = s.vault_load_error {
+            return Err(MaloError::Vault(format!(
+                "coffre en lecture seule (fichier existant invalide : {err_msg})"
+            )));
+        }
+        malo_core::vault::validate_secret_value(input.new_password)?;
+        match prev.password_secret.clone() {
+            Some(existing) => Some(existing),
+            None => Some(malo_core::config::default_ssh_password_secret_name(
+                &prev.alias,
+            )?),
+        }
+    } else {
+        prev.password_secret.clone()
+    };
+
+    let mut updated = prev.clone();
+    updated.environment = input.env;
+    updated.target = target;
+    updated.identity_file = identity_file;
+    updated.password_secret.clone_from(&new_secret_name);
+
+    let prev_hosts = s.config.ssh.hosts.clone();
+    if let Some(slot) = s.config.ssh.hosts.get_mut(idx) {
+        *slot = updated.clone();
+    }
+    if let Err(err) = s.config.validate(s.flavor) {
+        s.config.ssh.hosts = prev_hosts;
+        return Err(err);
+    }
+    if !input.clear_password
+        && !input.new_password.is_empty()
+        && let Some(ref sec_name) = new_secret_name
+    {
+        let key = load_or_create_vault_key(&s.paths.vault_key_file)?;
+        let nonce = malo_os::generate_random_bytes::<12>()?;
+        let desc = format!("Mot de passe SSH ({})", prev.alias);
+        let updated_vault = mutate_vault_locked(&s.paths.vault_file, |v| {
+            let _ = v.upsert_secret(
+                &key,
+                &nonce,
+                sec_name,
+                SecretKind::Password,
+                None,
+                &desc,
+                input.new_password,
+            )?;
+            Ok((v.clone(), true))
+        })?;
+        s.vault = updated_vault;
+    }
+    let detail = format!(
+        "modification hôte SSH '{}' [{}]{}",
+        prev.alias,
+        input.env.as_str(),
+        if input.clear_password {
+            " (retrait mdp coffre)"
+        } else if !input.new_password.is_empty() {
+            " (mdp coffre mis à jour)"
+        } else {
+            ""
+        }
+    );
+    let prev_level = s.config.security_level;
+    match s.save_config(AuditCategory::Ssh, "ssh_host_edit", &detail, prev_level) {
+        Ok(None) => Ok(format!("Hôte SSH '{}' mis à jour.", prev.alias)),
+        Ok(Some(warn)) => Ok(format!(
+            "Hôte SSH '{}' mis à jour — ALERTE {warn}",
+            prev.alias
+        )),
+        Err(err) => {
+            s.config.ssh.hosts = prev_hosts;
+            Err(err)
+        }
+    }
+}
+
+fn wire_ssh_update_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_update_ssh_host(
+        move |index, env_s, user_s, host_s, port_s, identity_s, password_s, clear_pwd| {
+            let pwd = Zeroizing::new(password_s.to_string());
+            let Some(env) = parse_env_label(&env_s) else {
+                if let Some(w) = weak.upgrade() {
+                    w.set_new_host_password("".into());
+                    w.set_status_banner(
+                        "Environnement invalide : attendu dev, staging ou prod.".into(),
+                    );
+                }
+                return;
+            };
+            let input = UpdateSshHostInput {
+                index,
+                env,
+                user: &user_s,
+                host: &host_s,
+                port: &port_s,
+                identity: &identity_s,
+                new_password: &pwd,
+                clear_password: clear_pwd,
+            };
+            let (msg, ok, snap) = {
+                let mut s = st.borrow_mut();
+                match update_ssh_host_with_optional_secret(&mut s, &input) {
+                    Ok(m) => (m, true, s.build_snapshot()),
+                    Err(err) => (
+                        format!("Refus : {}", safe_err(&err)),
+                        false,
+                        s.build_snapshot(),
+                    ),
+                }
+            };
+            if let Some(w) = weak.upgrade() {
+                w.set_new_host_password("".into());
+                w.set_status_banner(msg.into());
+                if ok {
+                    clear_host_form_ui(&w);
+                }
+                apply_snapshot(&w, snap);
+            }
+        },
+    );
+}
+
 fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    wire_ssh_update_callback(ui, state);
     let weak = ui.as_weak();
     let st = Rc::clone(state);
     ui.on_add_ssh_host(
         move |alias, env_s, user_s, host_s, port_s, identity_s, password_s| {
             let pwd = Zeroizing::new(password_s.to_string());
-            let env = match env_s.trim().to_ascii_lowercase().as_str() {
-                "dev" => Environment::Dev,
-                "staging" => Environment::Staging,
-                "prod" => Environment::Prod,
-                _ => {
-                    if let Some(w) = weak.upgrade() {
-                        w.set_new_host_password("".into());
-                        w.set_status_banner(
-                            "Environnement invalide : attendu dev, staging ou prod.".into(),
-                        );
-                    }
-                    return;
+            let Some(env) = parse_env_label(&env_s) else {
+                if let Some(w) = weak.upgrade() {
+                    w.set_new_host_password("".into());
+                    w.set_status_banner(
+                        "Environnement invalide : attendu dev, staging ou prod.".into(),
+                    );
                 }
+                return;
             };
             let input = NewSshHostInput {
                 alias: &alias,
@@ -1130,11 +1310,7 @@ fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                 w.set_new_host_password("".into());
                 w.set_status_banner(msg.into());
                 if clear_inputs {
-                    w.set_new_host_alias("".into());
-                    w.set_new_host_user("".into());
-                    w.set_new_host_addr("".into());
-                    w.set_new_host_port("".into());
-                    w.set_new_host_identity("".into());
+                    clear_host_form_ui(&w);
                 }
                 apply_snapshot(&w, snap);
             }
@@ -1167,6 +1343,10 @@ fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             (msg, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
+            if w.get_editing_host_index() >= 0 {
+                w.set_new_host_password("".into());
+                clear_host_form_ui(&w);
+            }
             w.set_status_banner(result.0.into());
             apply_snapshot(&w, result.1);
         }

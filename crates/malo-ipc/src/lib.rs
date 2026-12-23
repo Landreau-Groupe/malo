@@ -246,6 +246,7 @@ fn read_exact_deadline(
     mut buf: &mut [u8],
     deadline: std::time::Instant,
 ) -> Result<()> {
+    let mut first_read = true;
     while !buf.is_empty() {
         let now = std::time::Instant::now();
         if now >= deadline {
@@ -253,10 +254,20 @@ fn read_exact_deadline(
                 "deadline de lecture IPC dépassée".to_owned(),
             ));
         }
-        let remaining = deadline.saturating_duration_since(now);
-        stream
-            .set_read_timeout(Some(remaining))
-            .map_err(|err| MaloError::io("set_read_timeout IPC", err))?;
+        let remaining = deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        // The initial `SO_RCVTIMEO` is armed immediately after `connect()` / `accept()` (before
+        // peer teardown). Re-arm only on subsequent reads of a multi-chunk frame; on macOS XNU,
+        // `setsockopt(SO_RCVTIMEO)` returns `EINVAL` if the peer already closed after writing a
+        // complete response into the receive buffer.
+        if !first_read
+            && let Err(err) = stream.set_read_timeout(Some(remaining))
+            && !(cfg!(target_os = "macos") && err.kind() == std::io::ErrorKind::InvalidInput)
+        {
+            return Err(MaloError::io("set_read_timeout IPC", err));
+        }
+        first_read = false;
         match stream.read(buf) {
             Ok(0) => {
                 return Err(MaloError::Ipc(
@@ -349,6 +360,9 @@ impl LocalIpcServer {
 
         let timeout = Duration::from_secs(CONTROL_TIMEOUT_SECS);
         stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|err| MaloError::io("set_read_timeout IPC", err))?;
+        stream
             .set_write_timeout(Some(timeout))
             .map_err(|err| MaloError::io("set_write_timeout IPC", err))?;
 
@@ -407,6 +421,11 @@ pub fn send_control_request(socket_path: &Path, request: &IpcMessage) -> Result<
     let mut stream = std::os::unix::net::UnixStream::connect(socket_path)
         .map_err(|err| MaloError::io("connexion socket IPC", err))?;
     let timeout = Duration::from_secs(CONTROL_TIMEOUT_SECS);
+    // Arm both timeouts BEFORE sending the request so macOS XNU never sees `EINVAL` on a peer
+    // that replies and closes immediately.
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|err| MaloError::io("set_read_timeout client IPC", err))?;
     stream
         .set_write_timeout(Some(timeout))
         .map_err(|err| MaloError::io("set_write_timeout client IPC", err))?;

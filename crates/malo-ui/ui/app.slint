@@ -30,6 +30,11 @@ export struct HostRow {
     environment: string,
     target: string,
     auth-label: string,
+    user: string,
+    addr: string,
+    port: string,
+    identity-file: string,
+    has-password: bool,
 }
 
 export struct SecretRow {
@@ -105,6 +110,9 @@ export component MaloMainWindow inherits Window {
     in-out property <string> new-host-port: "";
     in-out property <string> new-host-identity: "";
     in-out property <string> new-host-password: "";
+    in-out property <int> editing-host-index: -1;
+    in-out property <bool> editing-host-has-password: false;
+    in-out property <bool> editing-host-clear-password: false;
     in-out property <string> sim-host-alias: "";
     in-out property <string> sim-command: "";
     in property <string> sim-result: "";
@@ -144,6 +152,8 @@ export component MaloMainWindow inherits Window {
     callback test-guard-rule(string, bool);
     // (alias, env, user, host, port, identity_file, ssh_password)
     callback add-ssh-host(string, string, string, string, string, string, string);
+    // (index, env, user, host, port, identity_file, new_ssh_password, clear_password)
+    callback update-ssh-host(int, string, string, string, string, string, string, bool);
     callback remove-ssh-host(int);
     callback simulate-ssh(string, string);
     callback trigger-ssh-host-prompt-demo();
@@ -809,12 +819,51 @@ export component MaloMainWindow inherits Window {
                     VerticalLayout {
                         padding: 14px;
                         spacing: 9px;
-                        Text { text: "DÉCLARER UN HÔTE SSH"; color: Theme.text-muted; font-size: 11px; font-weight: 600; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: root.editing-host-index >= 0
+                                    ? "MODIFIER L'HÔTE SSH : " + root.new-host-alias
+                                    : "DÉCLARER UN HÔTE SSH";
+                                color: root.editing-host-index >= 0 ? Theme.accent-fg : Theme.text-muted;
+                                font-size: 11px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            if root.editing-host-index >= 0 && root.editing-host-has-password: SecondaryButton {
+                                text: root.editing-host-clear-password ? "Conserver mdp coffre" : "Retirer mdp coffre";
+                                compact: true;
+                                clicked => {
+                                    root.editing-host-clear-password = !root.editing-host-clear-password;
+                                    if (root.editing-host-clear-password) {
+                                        root.new-host-password = "";
+                                    }
+                                }
+                            }
+                            if root.editing-host-index >= 0: SecondaryButton {
+                                text: "Annuler";
+                                compact: true;
+                                clicked => {
+                                    root.editing-host-index = -1;
+                                    root.editing-host-has-password = false;
+                                    root.editing-host-clear-password = false;
+                                    root.new-host-alias = "";
+                                    root.new-host-env-index = 0;
+                                    root.new-host-user = "";
+                                    root.new-host-addr = "";
+                                    root.new-host-port = "";
+                                    root.new-host-identity = "";
+                                    root.new-host-password = "";
+                                }
+                            }
+                        }
                         HorizontalLayout {
                             spacing: 8px;
                             TwInput {
                                 text <=> root.new-host-alias;
                                 placeholder: "Alias (ex. dev-api)";
+                                enabled: root.editing-host-index < 0;
                                 horizontal-stretch: 2;
                             }
                             TwSegmented3 { opt0: "dev"; opt1: "staging"; opt2: "prod"; current-index <=> root.new-host-env-index; }
@@ -831,7 +880,7 @@ export component MaloMainWindow inherits Window {
                             TwInput {
                                 text <=> root.new-host-port;
                                 placeholder: "Port (22)";
-                                width: 82px;
+                                width: 88px;
                             }
                         }
                         HorizontalLayout {
@@ -844,10 +893,59 @@ export component MaloMainWindow inherits Window {
                             TwInput {
                                 text <=> root.new-host-password;
                                 input-type: password;
-                                placeholder: "Mot de passe SSH (optionnel, chiffré dans le coffre)";
+                                enabled: !(root.editing-host-index >= 0 && root.editing-host-clear-password);
+                                placeholder: root.editing-host-index >= 0
+                                    ? (root.editing-host-clear-password
+                                        ? "Le mot de passe coffre sera retiré"
+                                        : (root.editing-host-has-password
+                                            ? "Nouveau mdp (laisser vide = conserver)"
+                                            : "Ajouter un mdp coffre (optionnel)"))
+                                    : "Mot de passe SSH (optionnel, chiffré dans le coffre)";
                                 horizontal-stretch: 2;
                                 accepted => {
                                     if (root.new-host-alias != "" && root.new-host-addr != "") {
+                                        if (root.editing-host-index >= 0) {
+                                            root.update-ssh-host(
+                                                root.editing-host-index,
+                                                root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
+                                                root.new-host-user,
+                                                root.new-host-addr,
+                                                root.new-host-port,
+                                                root.new-host-identity,
+                                                root.new-host-password,
+                                                root.editing-host-clear-password
+                                            );
+                                        } else {
+                                            root.add-ssh-host(
+                                                root.new-host-alias,
+                                                root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
+                                                root.new-host-user,
+                                                root.new-host-addr,
+                                                root.new-host-port,
+                                                root.new-host-identity,
+                                                root.new-host-password
+                                            );
+                                        }
+                                        root.new-host-password = "";
+                                    }
+                                }
+                            }
+                            PrimaryButton {
+                                text: root.editing-host-index >= 0 ? "Enregistrer" : "Ajouter";
+                                enabled: root.new-host-alias != "" && root.new-host-addr != "";
+                                clicked => {
+                                    if (root.editing-host-index >= 0) {
+                                        root.update-ssh-host(
+                                            root.editing-host-index,
+                                            root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
+                                            root.new-host-user,
+                                            root.new-host-addr,
+                                            root.new-host-port,
+                                            root.new-host-identity,
+                                            root.new-host-password,
+                                            root.editing-host-clear-password
+                                        );
+                                    } else {
                                         root.add-ssh-host(
                                             root.new-host-alias,
                                             root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
@@ -857,23 +955,7 @@ export component MaloMainWindow inherits Window {
                                             root.new-host-identity,
                                             root.new-host-password
                                         );
-                                        root.new-host-password = "";
                                     }
-                                }
-                            }
-                            PrimaryButton {
-                                text: "Ajouter";
-                                enabled: root.new-host-alias != "" && root.new-host-addr != "";
-                                clicked => {
-                                    root.add-ssh-host(
-                                        root.new-host-alias,
-                                        root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
-                                        root.new-host-user,
-                                        root.new-host-addr,
-                                        root.new-host-port,
-                                        root.new-host-identity,
-                                        root.new-host-password
-                                    );
                                     root.new-host-password = "";
                                 }
                             }
@@ -948,7 +1030,26 @@ export component MaloMainWindow inherits Window {
                                         }
                                         VerticalLayout {
                                             alignment: center;
-                                            SecondaryButton { text: "Retirer"; compact: true; clicked => { root.remove-ssh-host(host.index); } }
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                SecondaryButton {
+                                                    text: "Modifier";
+                                                    compact: true;
+                                                    clicked => {
+                                                        root.editing-host-index = host.index;
+                                                        root.new-host-alias = host.alias;
+                                                        root.new-host-env-index = host.environment == "prod" ? 2 : host.environment == "staging" ? 1 : 0;
+                                                        root.new-host-user = host.user;
+                                                        root.new-host-addr = host.addr;
+                                                        root.new-host-port = host.port;
+                                                        root.new-host-identity = host.identity-file;
+                                                        root.editing-host-has-password = host.has-password;
+                                                        root.editing-host-clear-password = false;
+                                                        root.new-host-password = "";
+                                                    }
+                                                }
+                                                SecondaryButton { text: "Retirer"; compact: true; clicked => { root.remove-ssh-host(host.index); } }
+                                            }
                                         }
                                     }
                                 }
