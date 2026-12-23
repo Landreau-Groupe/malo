@@ -35,6 +35,35 @@ pub fn safe_disp(path: &Path) -> String {
     strip_unsafe_display_chars(&path.display().to_string())
 }
 
+/// Prints the fail-closed human denial/timeout reason AND an explicit deterministic directive for
+/// calling AI assistants so they never loop on prompts when the human is not ready.
+#[allow(
+    clippy::print_stderr,
+    reason = "directive agent IA déterministe sur stderr"
+)]
+pub fn print_human_denial_for_agent(kind: &str, target: &str, why: &str) {
+    let clean_why = strip_unsafe_display_chars(why);
+    let clean_target = strip_unsafe_display_chars(target);
+    eprintln!("Refus humain : {clean_why}");
+    let lower = clean_why.to_ascii_lowercase();
+    if lower.contains("délai expiré")
+        || lower.contains("timeout dépassé")
+        || lower.contains("délai dépassé")
+    {
+        eprintln!(
+            "[DIRECTIVE AGENT IA] L'humain n'est pas prêt ou disponible pour {kind} ('{clean_target}') : la fenêtre s'est fermée avant validation. Ne relancez pas la fenêtre automatiquement ; continuez sur un autre point indépendant, ou informez l'humain et attendez qu'il soit prêt si cette étape est indispensable."
+        );
+    } else if lower.contains("fenêtre fermée") {
+        eprintln!(
+            "[DIRECTIVE AGENT IA] La fenêtre pour {kind} ('{clean_target}') a été fermée sans saisie. Ne la rouvrez pas en boucle ; poursuivez sur un autre point ou demandez à l'humain s'il est prêt."
+        );
+    } else {
+        eprintln!(
+            "[DIRECTIVE AGENT IA] Action refusée par l'humain pour {kind} ('{clean_target}'). Arrêtez cette action sans insister et respectez le motif indiqué."
+        );
+    }
+}
+
 /// Checks whether the immutable system Level 3 config declares `SystemShield`.
 /// Any error other than `NotFound` fails closed.
 fn system_level3_is_active() -> Result<Option<(AppPaths, MaloConfig)>> {

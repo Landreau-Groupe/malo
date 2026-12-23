@@ -1338,7 +1338,7 @@ fn hostile_audit_ssh_and_staged_blob_regressions() -> TestResult {
         );
     }
 
-    // 2. `malo check --staged` MUST scan the staged Git index blob (even if worktree was cleaned!)
+    // 5. `malo check --staged` MUST scan the staged Git index blob (even if worktree was cleaned!)
     let repo = tmp.path().join("staged-repo");
     std::fs::create_dir_all(&repo)?;
     assert!(
@@ -1366,6 +1366,30 @@ fn hostile_audit_ssh_and_staged_blob_regressions() -> TestResult {
         Some(1),
         "{}",
         stdout_str(&staged_chk)
+    );
+
+    // 6. Missing display / timeout on `vault request` emits explicit `[DIRECTIVE AGENT IA]` on stderr
+    let no_gui_req = Command::new(malo_bin())
+        .arg("--config")
+        .arg(&cfg)
+        .args([
+            "vault",
+            "request",
+            "--name",
+            "missing-tok",
+            "--reason",
+            "test directive",
+        ])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("SESSIONNAME")
+        .env_remove("__CF_USER_TEXT_ENCODING")
+        .output()?;
+    assert_eq!(no_gui_req.status.code(), Some(3));
+    assert!(
+        stderr_str(&no_gui_req).contains("[DIRECTIVE AGENT IA]"),
+        "{}",
+        stderr_str(&no_gui_req)
     );
     Ok(())
 }

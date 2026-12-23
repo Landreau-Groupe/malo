@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU32;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,14 +16,14 @@ use std::time::{Duration, Instant};
 use malo_core::error::{MaloError, Result};
 use malo_os::linux::WaylandClipboard;
 use raw_window_handle::HasDisplayHandle;
-use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::software_renderer::{RepaintBufferType, SoftwareRenderer};
 use slint::platform::{
     Clipboard, EventLoopProxy, Key, Platform, PlatformError, PointerEventButton, Renderer,
     WindowAdapter, WindowEvent, WindowProperties,
 };
 use slint::{
-    EventLoopError, LogicalPosition, PhysicalPosition, PhysicalSize, Rgb8Pixel, SharedString,
-    WindowSize,
+    EventLoopError, LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Rgb8Pixel,
+    SharedString, WindowSize,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize as WinitLogicalSize, PhysicalSize as WinitPhysicalSize};
@@ -61,7 +61,10 @@ pub fn ensure_linux_gui_platform() -> Result<()> {
 }
 
 struct ManagedWindow {
-    slint_win: Rc<MinimalSoftwareWindow>,
+    window: slint::Window,
+    renderer: SoftwareRenderer,
+    size: Cell<PhysicalSize>,
+    position: Cell<Option<PhysicalPosition>>,
     visible: Cell<bool>,
     needs_redraw: Cell<bool>,
     always_on_top: Cell<bool>,
@@ -77,31 +80,54 @@ struct ManagedWindow {
 }
 
 impl ManagedWindow {
-    fn new() -> Self {
-        let slint_win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        Self {
-            slint_win,
-            visible: Cell::new(false),
-            needs_redraw: Cell::new(true),
-            always_on_top: Cell::new(false),
-            title: RefCell::new("Malo".to_owned()),
-            preferred_size: Cell::new((1140, 740)),
-            min_size: Cell::new(None),
-            max_size: Cell::new(None),
-            winit_win: RefCell::new(None),
-            surface: RefCell::new(None),
-            cursor_pos: Cell::new(LogicalPosition::new(0.0, 0.0)),
-            rgb_scratch: RefCell::new(Vec::new()),
-            last_dims: Cell::new((0, 0)),
-        }
+    fn new_rc() -> Rc<Self> {
+        Rc::new_cyclic(|weak| {
+            let adapter_weak: Weak<dyn WindowAdapter> = weak.clone();
+            Self {
+                window: slint::Window::new(adapter_weak),
+                renderer: SoftwareRenderer::new_with_repaint_buffer_type(
+                    RepaintBufferType::NewBuffer,
+                ),
+                size: Cell::new(PhysicalSize::new(1140, 740)),
+                position: Cell::new(None),
+                visible: Cell::new(false),
+                needs_redraw: Cell::new(true),
+                always_on_top: Cell::new(false),
+                title: RefCell::new("Malo".to_owned()),
+                preferred_size: Cell::new((1140, 740)),
+                min_size: Cell::new(None),
+                max_size: Cell::new(None),
+                winit_win: RefCell::new(None),
+                surface: RefCell::new(None),
+                cursor_pos: Cell::new(LogicalPosition::new(0.0, 0.0)),
+                rgb_scratch: RefCell::new(Vec::new()),
+                last_dims: Cell::new((0, 0)),
+            }
+        })
     }
 
     fn request_winit_redraw(&self) {
         self.needs_redraw.set(true);
-        self.slint_win.request_redraw();
         if let Some(ref w) = *self.winit_win.borrow() {
             w.request_redraw();
         }
+    }
+
+    fn apply_physical_size(&self, w: u32, h: u32) {
+        let sw = w.max(1);
+        let sh = h.max(1);
+        let phys = PhysicalSize::new(sw, sh);
+        self.size.set(phys);
+        self.last_dims.set((sw, sh));
+        let scale = self.window.scale_factor().max(0.25);
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "dimensions fenêtres <= 16384 px"
+        )]
+        let logical = LogicalSize::new((sw as f32) / scale, (sh as f32) / scale);
+        self.window
+            .dispatch_event(WindowEvent::Resized { size: logical });
+        self.needs_redraw.set(true);
     }
 
     fn window_id(&self) -> Option<WindowId> {
@@ -123,7 +149,9 @@ impl ManagedWindow {
         let (pw, ph) = self.preferred_size.get();
         let mut attrs = WinitWindow::default_attributes()
             .with_title(self.title.borrow().clone())
-            .with_inner_size(WinitLogicalSize::new(f64::from(pw), f64::from(ph)));
+            .with_inner_size(WinitLogicalSize::new(f64::from(pw), f64::from(ph)))
+            .with_transparent(false)
+            .with_visible(true);
         if let Some((mw, mh)) = self.min_size.get() {
             attrs = attrs.with_min_inner_size(WinitLogicalSize::new(f64::from(mw), f64::from(mh)));
         }
@@ -141,21 +169,18 @@ impl ManagedWindow {
         win_rc.set_ime_allowed(true);
         let scale = f64_to_f32_clamped(win_rc.scale_factor());
         let phys = win_rc.inner_size();
-        self.slint_win
-            .window()
-            .dispatch_event(WindowEvent::ScaleFactorChanged {
-                scale_factor: scale,
-            });
-        let safe_w = phys.width.max(1);
-        let safe_h = phys.height.max(1);
-        self.slint_win.set_size(PhysicalSize::new(safe_w, safe_h));
-        self.last_dims.set((safe_w, safe_h));
+        self.window.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        self.apply_physical_size(phys.width, phys.height);
 
         if let Ok(ctx) = softbuffer::Context::new(Rc::clone(&win_rc))
             && let Ok(surface) = softbuffer::Surface::new(&ctx, Rc::clone(&win_rc))
         {
             *self.surface.borrow_mut() = Some(surface);
         }
+        win_rc.focus_window();
+        self.needs_redraw.set(true);
         win_rc.request_redraw();
         *self.winit_win.borrow_mut() = Some(win_rc);
         true
@@ -177,24 +202,19 @@ impl ManagedWindow {
         };
 
         if self.last_dims.get() != (phys.width, phys.height) {
-            self.last_dims.set((phys.width, phys.height));
-            self.slint_win
-                .set_size(PhysicalSize::new(phys.width, phys.height));
-            self.slint_win.request_redraw();
+            self.apply_physical_size(phys.width, phys.height);
         }
 
         let mut rgb = self.rgb_scratch.borrow_mut();
         if rgb.len() != total_px {
             rgb.resize(total_px, Rgb8Pixel::new(0, 0, 0));
-            self.slint_win.request_redraw();
+            self.needs_redraw.set(true);
         }
-        let rendered = self.slint_win.draw_if_needed(|renderer| {
-            let _ = renderer.render(&mut rgb, w);
-        });
-        if !rendered && !self.needs_redraw.get() {
+        if !self.needs_redraw.get() {
             return;
         }
         self.needs_redraw.set(false);
+        let _ = self.renderer.render(&mut rgb, w);
 
         let mut surf_opt = self.surface.borrow_mut();
         let Some(surface) = surf_opt.as_mut() else {
@@ -207,49 +227,52 @@ impl ManagedWindow {
             return;
         };
         for (dst, src) in buf.iter_mut().zip(rgb.iter()) {
-            *dst = (u32::from(src.r) << 16) | (u32::from(src.g) << 8) | u32::from(src.b);
+            *dst =
+                0xFF00_0000 | (u32::from(src.r) << 16) | (u32::from(src.g) << 8) | u32::from(src.b);
         }
+        win_rc.pre_present_notify();
         let _ = buf.present();
     }
 }
 
-struct AdapterProxy(Rc<ManagedWindow>);
-
-impl WindowAdapter for AdapterProxy {
+impl WindowAdapter for ManagedWindow {
     fn window(&self) -> &slint::Window {
-        self.0.slint_win.window()
+        &self.window
     }
 
     fn size(&self) -> PhysicalSize {
-        self.0.slint_win.size()
+        self.size.get()
     }
 
     fn set_size(&self, size: WindowSize) {
-        self.0.slint_win.set_size(size);
+        let scale = self.window.scale_factor().max(0.25);
+        let phys = size.to_physical(scale);
+        self.apply_physical_size(phys.width, phys.height);
     }
 
     fn renderer(&self) -> &dyn Renderer {
-        self.0.slint_win.renderer()
+        &self.renderer
     }
 
     fn request_redraw(&self) {
-        self.0.request_winit_redraw();
+        self.request_winit_redraw();
     }
 
     fn position(&self) -> Option<PhysicalPosition> {
-        self.0.slint_win.position()
+        self.position.get()
     }
 
     fn set_position(&self, position: slint::WindowPosition) {
-        self.0.slint_win.set_position(position);
+        let scale = self.window.scale_factor().max(0.25);
+        self.position.set(Some(position.to_physical(scale)));
     }
 
     fn set_visible(&self, visible: bool) -> std::result::Result<(), PlatformError> {
-        self.0.visible.set(visible);
+        self.visible.set(visible);
         if visible {
-            self.0.request_winit_redraw();
+            self.request_winit_redraw();
         } else {
-            self.0.close_native();
+            self.close_native();
         }
         Ok(())
     }
@@ -257,9 +280,9 @@ impl WindowAdapter for AdapterProxy {
     fn update_window_properties(&self, properties: WindowProperties<'_>) {
         let title = properties.title().to_string();
         if !title.is_empty() {
-            let on_top = title.starts_with("Malo — ") && !title.contains("Garde locale");
-            self.0.always_on_top.set(on_top);
-            if let Some(ref w) = *self.0.winit_win.borrow() {
+            let on_top = title.starts_with("Malo — ") && !title.contains("Suite SI");
+            self.always_on_top.set(on_top);
+            if let Some(ref w) = *self.winit_win.borrow() {
                 w.set_title(&title);
                 w.set_window_level(if on_top {
                     WindowLevel::AlwaysOnTop
@@ -267,27 +290,27 @@ impl WindowAdapter for AdapterProxy {
                     WindowLevel::Normal
                 });
             }
-            *self.0.title.borrow_mut() = title;
+            *self.title.borrow_mut() = title;
         }
         let constraints = properties.layout_constraints();
         let pref_w = f32_to_u32_clamped(constraints.preferred.width, 560);
         let pref_h = f32_to_u32_clamped(constraints.preferred.height, 480);
         if pref_w >= 200 && pref_h >= 150 {
-            self.0.preferred_size.set((pref_w, pref_h));
+            self.preferred_size.set((pref_w, pref_h));
         }
         if let Some(min_sz) = constraints.min {
             let mw = f32_to_u32_clamped(min_sz.width, 320);
             let mh = f32_to_u32_clamped(min_sz.height, 240);
-            self.0.min_size.set(Some((mw, mh)));
-            if let Some(ref w) = *self.0.winit_win.borrow() {
+            self.min_size.set(Some((mw, mh)));
+            if let Some(ref w) = *self.winit_win.borrow() {
                 w.set_min_inner_size(Some(WinitLogicalSize::new(f64::from(mw), f64::from(mh))));
             }
         }
         if let Some(max_sz) = constraints.max {
             let xw = f32_to_u32_clamped(max_sz.width, 4096);
             let xh = f32_to_u32_clamped(max_sz.height, 4096);
-            self.0.max_size.set(Some((xw, xh)));
-            if let Some(ref w) = *self.0.winit_win.borrow() {
+            self.max_size.set(Some((xw, xh)));
+            if let Some(ref w) = *self.winit_win.borrow() {
                 w.set_max_inner_size(Some(WinitLogicalSize::new(f64::from(xw), f64::from(xh))));
             }
         }
@@ -359,9 +382,9 @@ impl WaylandFallbackPlatform {
 
 impl Platform for WaylandFallbackPlatform {
     fn create_window_adapter(&self) -> std::result::Result<Rc<dyn WindowAdapter>, PlatformError> {
-        let mw = Rc::new(ManagedWindow::new());
+        let mw = ManagedWindow::new_rc();
         self.state.windows.borrow_mut().push(Rc::clone(&mw));
-        Ok(Rc::new(AdapterProxy(mw)))
+        Ok(mw)
     }
 
     fn duration_since_start(&self) -> Duration {
@@ -503,7 +526,7 @@ impl WaylandApp {
                 button: slint_btn,
             },
         };
-        mw.slint_win.window().dispatch_event(ev);
+        mw.window.dispatch_event(ev);
         mw.request_winit_redraw();
     }
 
@@ -516,7 +539,7 @@ impl WaylandApp {
             ElementState::Pressed => WindowEvent::KeyPressed { text },
             ElementState::Released => WindowEvent::KeyReleased { text },
         };
-        mw.slint_win.window().dispatch_event(ev);
+        mw.window.dispatch_event(ev);
         mw.request_winit_redraw();
     }
 
@@ -528,13 +551,11 @@ impl WaylandApp {
                 (f64_to_f32_clamped(pos.x), f64_to_f32_clamped(pos.y))
             }
         };
-        mw.slint_win
-            .window()
-            .dispatch_event(WindowEvent::PointerScrolled {
-                position,
-                delta_x: dx,
-                delta_y: dy,
-            });
+        mw.window.dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: dx,
+            delta_y: dy,
+        });
         mw.request_winit_redraw();
     }
 
@@ -552,11 +573,9 @@ impl WaylandApp {
             (prev.super_key(), next.super_key(), Key::Meta),
         ] {
             if was_on && !now_on {
-                mw.slint_win
-                    .window()
-                    .dispatch_event(WindowEvent::KeyReleased {
-                        text: SharedString::from(key),
-                    });
+                mw.window.dispatch_event(WindowEvent::KeyReleased {
+                    text: SharedString::from(key),
+                });
             }
         }
     }
@@ -587,7 +606,7 @@ impl ApplicationHandler for WaylandApp {
         let mut has_anim = false;
         for mw in &wins {
             if mw.visible.get() {
-                if mw.slint_win.has_active_animations() {
+                if mw.window.has_active_animations() {
                     has_anim = true;
                     mw.request_winit_redraw();
                 } else if mw.needs_redraw.get()
@@ -619,24 +638,17 @@ impl ApplicationHandler for WaylandApp {
         };
         match event {
             WinitWindowEvent::CloseRequested => {
-                mw.slint_win
-                    .window()
-                    .dispatch_event(WindowEvent::CloseRequested);
+                mw.window.dispatch_event(WindowEvent::CloseRequested);
                 self.sync_windows(event_loop);
             }
             WinitWindowEvent::Resized(phys) => {
-                let sw = phys.width.max(1);
-                let sh = phys.height.max(1);
-                mw.last_dims.set((sw, sh));
-                mw.slint_win.set_size(PhysicalSize::new(sw, sh));
+                mw.apply_physical_size(phys.width, phys.height);
                 mw.request_winit_redraw();
             }
             WinitWindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                mw.slint_win
-                    .window()
-                    .dispatch_event(WindowEvent::ScaleFactorChanged {
-                        scale_factor: f64_to_f32_clamped(scale_factor),
-                    });
+                mw.window.dispatch_event(WindowEvent::ScaleFactorChanged {
+                    scale_factor: f64_to_f32_clamped(scale_factor),
+                });
                 mw.request_winit_redraw();
             }
             WinitWindowEvent::RedrawRequested => {
@@ -654,15 +666,12 @@ impl ApplicationHandler for WaylandApp {
                     f64_to_f32_clamped(position.y / scale),
                 );
                 mw.cursor_pos.set(lp);
-                mw.slint_win
-                    .window()
+                mw.window
                     .dispatch_event(WindowEvent::PointerMoved { position: lp });
                 mw.request_winit_redraw();
             }
             WinitWindowEvent::CursorLeft { .. } => {
-                mw.slint_win
-                    .window()
-                    .dispatch_event(WindowEvent::PointerExited);
+                mw.window.dispatch_event(WindowEvent::PointerExited);
                 mw.request_winit_redraw();
             }
             WinitWindowEvent::MouseInput { state, button, .. } => {
@@ -683,17 +692,14 @@ impl ApplicationHandler for WaylandApp {
             }
             WinitWindowEvent::Ime(Ime::Commit(text)) => {
                 let s = SharedString::from(text.as_str());
-                mw.slint_win
-                    .window()
+                mw.window
                     .dispatch_event(WindowEvent::KeyPressed { text: s.clone() });
-                mw.slint_win
-                    .window()
+                mw.window
                     .dispatch_event(WindowEvent::KeyReleased { text: s });
                 mw.request_winit_redraw();
             }
             WinitWindowEvent::Focused(active) => {
-                mw.slint_win
-                    .window()
+                mw.window
                     .dispatch_event(WindowEvent::WindowActiveChanged(active));
                 mw.request_winit_redraw();
             }

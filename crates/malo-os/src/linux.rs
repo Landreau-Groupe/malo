@@ -109,19 +109,24 @@ pub fn detect_linux_gui_backend() -> Result<LinuxGuiBackend> {
         ));
     }
     // `i-slint-backend-winit` forces X11/XWayland on WSL (`/proc/sys/fs/binfmt_misc/WSLInterop`
-    // or `/run/WSL`) even when `WAYLAND_DISPLAY` is set, and `xkbcommon-dl` panics if
-    // `libxkbcommon-x11.so.0` cannot be loaded.
-    let slint_would_force_x11 = !has_wayland
-        || detect_wsl2()
+    // or `/run/WSL`) even when `WAYLAND_DISPLAY` is set. On WSLg, XWayland + `winit` creates a
+    // 32-bit ARGB visual (`Depth: 32`) incompatible with `softbuffer` (leaving an invisible ghost
+    // window with only a taskbar icon) and panics if `libxkbcommon-x11.so.0` is missing.
+    // Prefer native Wayland (`Xrgb8888`, opaque) unconditionally on WSL2 whenever available.
+    let is_wsl = detect_wsl2()
         || std::fs::metadata("/proc/sys/fs/binfmt_misc/WSLInterop").is_ok()
         || std::fs::metadata("/run/WSL").is_ok();
+    let has_wayland_lib =
+        can_dlopen_soname(c"libwayland-client.so.0") || can_dlopen_soname(c"libwayland-client.so");
+    if is_wsl && has_wayland && has_wayland_lib {
+        return Ok(LinuxGuiBackend::WaylandFallback);
+    }
+
+    let slint_would_force_x11 = !has_wayland || is_wsl;
     let has_xkb_x11 =
         can_dlopen_soname(c"libxkbcommon-x11.so.0") || can_dlopen_soname(c"libxkbcommon-x11.so");
     if slint_would_force_x11 && !has_xkb_x11 {
-        if has_wayland
-            && (can_dlopen_soname(c"libwayland-client.so.0")
-                || can_dlopen_soname(c"libwayland-client.so"))
-        {
+        if has_wayland && has_wayland_lib {
             return Ok(LinuxGuiBackend::WaylandFallback);
         }
         return Err(MaloError::LevelUnavailable(

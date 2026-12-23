@@ -15,7 +15,9 @@ use malo_core::ssh::{
 };
 
 use crate::cli::{EnvArg, MockDecision, SshArgs, SshExecArgs, SshHostAction, SshSubcommand};
-use crate::context::{AppContext, EXIT_ALERT, EXIT_HUMAN_DENIED, EXIT_OK, safe_err};
+use crate::context::{
+    AppContext, EXIT_ALERT, EXIT_HUMAN_DENIED, EXIT_OK, print_human_denial_for_agent, safe_err,
+};
 
 pub fn run_ssh(ctx: &mut AppContext, args: &SshArgs) -> Result<i32> {
     match &args.subcommand {
@@ -210,7 +212,7 @@ fn run_host_request(
         ) {
             eprintln!("ALERTE audit : {}", safe_err(&err));
         }
-        eprintln!("Refus humain : {why}");
+        print_human_denial_for_agent("enregistrer l'hôte SSH", alias, &why);
         return Ok(EXIT_HUMAN_DENIED);
     }
 
@@ -418,7 +420,7 @@ fn ensure_host_registered_if_needed(
         ) {
             eprintln!("ALERTE audit : {}", safe_err(&err));
         }
-        eprintln!("Refus humain : {why}");
+        print_human_denial_for_agent("enregistrer l'hôte SSH", &args.host, &why);
         return Ok(Some(EXIT_HUMAN_DENIED));
     }
     persist_prompted_ssh_host(ctx, &resp, "ssh_host_prompt_save")?;
@@ -492,7 +494,11 @@ fn run_exec(ctx: &mut AppContext, args: &SshExecArgs) -> Result<i32> {
         ) {
             eprintln!("ALERTE audit : {}", safe_err(&err));
         }
-        eprintln!("Refus humain : {human_reason}");
+        print_human_denial_for_agent(
+            "approuver l'exécution SSH",
+            &prepared.host_alias,
+            &human_reason,
+        );
         return Ok(EXIT_HUMAN_DENIED);
     }
 
@@ -701,7 +707,11 @@ fn request_human_ssh_host_registration(
         caller_ppid: self_info.ppid,
         caller_cmd_untrusted: "malo ssh".to_owned(),
         reason_unverified: sanitize_log_field(reason, MAX_CALLER_REASON_BYTES),
-        timeout_seconds: ctx.config.guard.timeout_seconds.max(60),
+        timeout_seconds: ctx
+            .config
+            .guard
+            .timeout_seconds
+            .max(malo_core::config::MAX_TIMEOUT_SECONDS),
     };
 
     #[cfg(target_os = "linux")]

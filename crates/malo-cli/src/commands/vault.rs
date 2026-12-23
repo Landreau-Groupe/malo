@@ -23,7 +23,9 @@ use malo_os::vault_fs::{
 use zeroize::Zeroizing;
 
 use crate::cli::{MockDecision, SecretKindArg, VaultArgs, VaultExecArgs, VaultSubcommand};
-use crate::context::{AppContext, EXIT_ALERT, EXIT_HUMAN_DENIED, EXIT_OK, safe_err};
+use crate::context::{
+    AppContext, EXIT_ALERT, EXIT_HUMAN_DENIED, EXIT_OK, print_human_denial_for_agent, safe_err,
+};
 
 /// Maximum bytes captured per child stream (`stdout` / `stderr`) for secret scrubbing (16 MiB).
 const MAX_CHILD_STREAM_BYTES: u64 = 16 * 1024 * 1024;
@@ -365,7 +367,7 @@ fn run_request(
             AuditRisk::Medium,
             &why,
         );
-        eprintln!("Refus humain : {why}");
+        print_human_denial_for_agent("fournir le secret", name, &why);
         return Ok(EXIT_HUMAN_DENIED);
     }
 
@@ -846,7 +848,7 @@ fn prompt_all_missing_secrets(
                     AuditRisk::Medium,
                     &why,
                 );
-                eprintln!("Refus humain : {why}");
+                print_human_denial_for_agent("fournir le secret", &plan.name, &why);
                 return Ok(None);
             }
             SecretPromptDecision::UseOnce => {
@@ -916,7 +918,7 @@ fn confirm_stored_secrets_if_needed(
             AuditRisk::High,
             &why,
         );
-        eprintln!("Refus humain : {why}");
+        print_human_denial_for_agent("approuver l'injection aveugle", &target, &why);
         return Ok(false);
     }
     Ok(true)
@@ -1370,7 +1372,11 @@ fn prompt_missing_secret(
         caller_ppid: self_info.ppid,
         caller_cmd_untrusted: "malo vault".to_owned(),
         reason_unverified: reason.to_owned(),
-        timeout_seconds: ctx.config.guard.timeout_seconds,
+        timeout_seconds: ctx
+            .config
+            .guard
+            .timeout_seconds
+            .max(malo_core::config::MAX_TIMEOUT_SECONDS),
     };
 
     #[cfg(target_os = "linux")]
