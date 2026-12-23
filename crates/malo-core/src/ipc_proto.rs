@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    HARD_MAX_SSH_COMMANDS, HARD_MAX_SSH_TOTAL_CHARS, MAX_ALLOW_TTL_SECONDS, MAX_TIMEOUT_SECONDS,
-    MIN_TIMEOUT_SECONDS,
+    Environment, HARD_MAX_SSH_COMMANDS, HARD_MAX_SSH_TOTAL_CHARS, MAX_ALLOW_TTL_SECONDS,
+    MAX_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS, validate_ssh_alias, validate_ssh_target,
 };
 use crate::error::{MaloError, Result};
 use crate::hex::{ct_eq_hex, is_valid_nonce_hex, is_valid_sha256_hex};
@@ -153,6 +153,59 @@ impl SecretPromptResponse {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshHostPromptDecision {
+    Deny,
+    SaveHost,
+}
+
+/// Request sent exclusively over anonymous inherited stdin/stdout pipes to prompt the human
+/// to register an unknown SSH host alias before execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshHostPromptRequest {
+    pub version: u32,
+    pub id: String,
+    pub nonce: String,
+    pub alias: String,
+    pub suggested_env: Environment,
+    pub suggested_target: String,
+    pub command_preview: String,
+    pub caller_pid: u32,
+    pub caller_ppid: u32,
+    pub caller_cmd_untrusted: String,
+    pub reason_unverified: String,
+    pub timeout_seconds: u64,
+}
+
+/// Response returned exclusively over anonymous inherited stdout pipe for SSH host registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshHostPromptResponse {
+    pub version: u32,
+    pub id: String,
+    pub nonce: String,
+    pub decision: SshHostPromptDecision,
+    pub alias: String,
+    pub environment: Environment,
+    pub target: String,
+    pub human_reason: String,
+}
+
+impl SshHostPromptResponse {
+    #[must_use]
+    pub fn matches_request(&self, req: &SshHostPromptRequest) -> bool {
+        !req.id.is_empty()
+            && is_valid_nonce_hex(&req.nonce)
+            && is_valid_nonce_hex(&self.nonce)
+            && req.version == IPC_PROTOCOL_VERSION
+            && self.version == IPC_PROTOCOL_VERSION
+            && self.id == req.id
+            && ct_eq_hex(&self.nonce, &req.nonce)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IpcMessage {
@@ -191,6 +244,10 @@ pub enum IpcMessage {
     SecretPromptRequest(Box<SecretPromptRequest>),
     /// Strictly forbidden on any filesystem-exposed IPC socket (carries pasted secret).
     SecretPromptResponse(Box<SecretPromptResponse>),
+    /// Transmitted ONLY over an anonymous inherited pipe for unknown SSH host registration!
+    SshHostPromptRequest(Box<SshHostPromptRequest>),
+    /// Strictly forbidden on any filesystem-exposed IPC socket.
+    SshHostPromptResponse(Box<SshHostPromptResponse>),
 }
 
 impl IpcMessage {
@@ -203,6 +260,8 @@ impl IpcMessage {
                 | Self::ApprovalRequest(_)
                 | Self::SecretPromptRequest(_)
                 | Self::SecretPromptResponse(_)
+                | Self::SshHostPromptRequest(_)
+                | Self::SshHostPromptResponse(_)
         )
     }
 
@@ -219,6 +278,8 @@ impl IpcMessage {
             Self::ApprovalResponse(resp) => resp.version,
             Self::SecretPromptRequest(req) => req.version,
             Self::SecretPromptResponse(resp) => resp.version,
+            Self::SshHostPromptRequest(req) => req.version,
+            Self::SshHostPromptResponse(resp) => resp.version,
         }
     }
 }
@@ -417,6 +478,30 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
             }
             Ok(())
         }
+        IpcMessage::SshHostPromptRequest(req) => validate_ssh_host_prompt_request(req),
+        IpcMessage::SshHostPromptResponse(resp) => {
+            if resp.id.is_empty() || resp.id.len() > 128 {
+                return Err(MaloError::Ipc(
+                    "id SshHostPromptResponse invalide".to_owned(),
+                ));
+            }
+            if !is_valid_nonce_hex(&resp.nonce) {
+                return Err(MaloError::Ipc(
+                    "nonce invalide dans SshHostPromptResponse".to_owned(),
+                ));
+            }
+            if resp.decision == SshHostPromptDecision::Deny {
+                if !resp.target.is_empty() {
+                    return Err(MaloError::Ipc(
+                        "target non vide interdit sur décision Deny".to_owned(),
+                    ));
+                }
+            } else {
+                validate_ssh_alias(&resp.alias).map_err(|err| MaloError::Ipc(err.to_string()))?;
+                validate_ssh_target(&resp.target).map_err(|err| MaloError::Ipc(err.to_string()))?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -540,6 +625,50 @@ pub fn validate_secret_prompt_request(req: &SecretPromptRequest) -> Result<()> {
     {
         return Err(MaloError::Ipc(
             "aperçu commande invalide ou contenant des caractères cachés dans SecretPromptRequest"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates every authoritative field of `SshHostPromptRequest` against injection/bounds.
+///
+/// # Errors
+/// Returns `MaloError::Ipc` if any field fails validation.
+pub fn validate_ssh_host_prompt_request(req: &SshHostPromptRequest) -> Result<()> {
+    if req.version != IPC_PROTOCOL_VERSION {
+        return Err(MaloError::Ipc(
+            "version SshHostPromptRequest invalide".to_owned(),
+        ));
+    }
+    if req.id.is_empty() || req.id.len() > 128 {
+        return Err(MaloError::Ipc(
+            "id SshHostPromptRequest invalide".to_owned(),
+        ));
+    }
+    if !is_valid_nonce_hex(&req.nonce) {
+        return Err(MaloError::Ipc(
+            "nonce invalide dans SshHostPromptRequest".to_owned(),
+        ));
+    }
+    validate_ssh_alias(&req.alias).map_err(|err| MaloError::Ipc(err.to_string()))?;
+    if !req.suggested_target.is_empty() {
+        validate_ssh_target(&req.suggested_target)
+            .map_err(|err| MaloError::Ipc(err.to_string()))?;
+    }
+    if !(MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(&req.timeout_seconds) {
+        return Err(MaloError::Ipc(
+            "timeout_seconds hors bornes dans SshHostPromptRequest".to_owned(),
+        ));
+    }
+    if req.command_preview.len() > HARD_MAX_SSH_TOTAL_CHARS
+        || req
+            .command_preview
+            .chars()
+            .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
+    {
+        return Err(MaloError::Ipc(
+            "aperçu commande invalide ou contenant des caractères cachés dans SshHostPromptRequest"
                 .to_owned(),
         ));
     }
@@ -673,6 +802,55 @@ mod tests {
         let mut oversized = req;
         oversized.command_preview = "a".repeat(crate::vault::MAX_EXEC_TOTAL_CMD_BYTES + 1);
         assert!(validate_secret_prompt_request(&oversized).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn validates_ssh_host_prompt_messages_and_forbids_on_fs_socket() -> TestResult {
+        let req = SshHostPromptRequest {
+            version: IPC_PROTOCOL_VERSION,
+            id: "ssh-host-1".to_owned(),
+            nonce: VALID_NONCE.to_owned(),
+            alias: "dev-api".to_owned(),
+            suggested_env: Environment::Dev,
+            suggested_target: "deploy@dev.example.invalid:2222".to_owned(),
+            command_preview: "uptime && df -h".to_owned(),
+            caller_pid: 99,
+            caller_ppid: 1,
+            caller_cmd_untrusted: "malo ssh exec".to_owned(),
+            reason_unverified: "Enregistrer hôte dev".to_owned(),
+            timeout_seconds: 60,
+        };
+        assert!(
+            IpcMessage::SshHostPromptRequest(Box::new(req.clone())).is_forbidden_on_fs_socket()
+        );
+        let frame = encode_frame(&IpcMessage::SshHostPromptRequest(Box::new(req.clone())))?;
+        let decoded = decode_payload(frame.get(4..).unwrap_or(&[]))?;
+        assert!(matches!(decoded, IpcMessage::SshHostPromptRequest(_)));
+
+        let resp = SshHostPromptResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: "ssh-host-1".to_owned(),
+            nonce: VALID_NONCE.to_owned(),
+            decision: SshHostPromptDecision::SaveHost,
+            alias: "dev-api".to_owned(),
+            environment: Environment::Dev,
+            target: "deploy@dev.example.invalid:2222".to_owned(),
+            human_reason: String::new(),
+        };
+        assert!(resp.matches_request(&req));
+        assert!(
+            IpcMessage::SshHostPromptResponse(Box::new(resp.clone())).is_forbidden_on_fs_socket()
+        );
+
+        let mut bad_deny = resp;
+        bad_deny.decision = SshHostPromptDecision::Deny;
+        let bad_bytes = serde_json::to_vec(&IpcMessage::SshHostPromptResponse(Box::new(bad_deny)))?;
+        assert!(decode_payload(&bad_bytes).is_err());
+
+        let mut bad_target = req;
+        bad_target.suggested_target = "-oProxyCommand=id".to_owned();
+        assert!(validate_ssh_host_prompt_request(&bad_target).is_err());
         Ok(())
     }
 }

@@ -224,6 +224,20 @@ fn wire_callbacks<F>(
     let grace_dur = Duration::from_millis(ANTI_REFLEX_DELAY_MS);
     let can_once = req.allow_use_once;
 
+    // Live validation callback on edited secret
+    let weak_v = win.as_weak();
+    win.on_validate_live(move |val| {
+        if let Some(w) = weak_v.upgrade() {
+            if val.is_empty() {
+                w.set_error_text("".into());
+            } else if let Err(err) = validate_secret_value(val.as_str()) {
+                w.set_error_text(strip_unsafe_display_chars(&err.to_string()).into());
+            } else {
+                w.set_error_text("".into());
+            }
+        }
+    });
+
     // Deny
     let weak_d = win.as_weak();
     let done_d = Rc::clone(completed);

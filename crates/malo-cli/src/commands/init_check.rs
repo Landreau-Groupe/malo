@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use malo_core::audit::{AuditCategory, AuditDecision, AuditRisk};
-use malo_core::check::run_check;
+use malo_core::check::{MAX_SCAN_FILE_BYTES, StagedFile, run_check, run_check_staged_blobs};
 use malo_core::error::{MaloError, Result};
 use malo_core::init::{HOOK_REL_PATH, InitProfile, TargetKind, apply_init_with, plan_init};
-use malo_os::fs_safe::write_atomic_nofollow;
+use malo_os::fs_safe::write_repo_file_atomic_nofollow;
 
 use crate::cli::{CheckArgs, CheckFormat, InitArgs, ProfileArg};
 use crate::context::{AppContext, EXIT_OK, safe_disp, safe_err};
@@ -28,7 +28,7 @@ fn parse_targets(raw: &str) -> Result<Vec<TargetKind>> {
             "copilot" => TargetKind::Copilot,
             other => {
                 return Err(MaloError::Config(format!(
-                    "cible --targets invalide '{other}' (attendu : all ou agents,claude,gemini,cursor,copilot)"
+                    "cible --targets invalide '{other}' (attendu : all ou liste séparée par virgules parmi agents,claude,gemini,cursor,copilot)"
                 )));
             }
         };
@@ -74,7 +74,8 @@ pub fn run_init(ctx: &AppContext, args: &InitArgs) -> Result<i32> {
         return Ok(EXIT_OK);
     }
 
-    apply_init_with(&plan, write_atomic_nofollow)?;
+    // Preserve standard repo readability (`0644`/`0755`) for shared governance files & Git hooks.
+    apply_init_with(&plan, write_repo_file_atomic_nofollow)?;
     if let Err(err) = ctx.append_audit(
         AuditCategory::Init,
         "init_sync",
@@ -90,17 +91,97 @@ pub fn run_init(ctx: &AppContext, args: &InitArgs) -> Result<i32> {
     Ok(EXIT_OK)
 }
 
-fn list_staged_files(repo_dir: &Path) -> Result<Vec<PathBuf>> {
-    let canon_repo = std::fs::canonicalize(repo_dir)
-        .map_err(|err| MaloError::io("canonicalisation dépôt Git", err))?;
+fn run_git_bounded(repo_dir: &Path, args: &[&str], max_bytes: u64) -> Result<Vec<u8>> {
     let mut child = Command::new("git")
         .arg("-C")
-        .arg(&canon_repo)
+        .arg(repo_dir)
         .args([
             "-c",
             "core.fsmonitor=false",
             "--no-optional-locks",
             "--no-pager",
+        ])
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| MaloError::io("exécution git", err))?;
+
+    let mut raw_stdout = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut raw_stdout)
+            .map_err(|err| MaloError::io("lecture sortie git", err))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|err| MaloError::io("attente git", err))?;
+    if u64::try_from(raw_stdout.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(MaloError::Config(format!(
+            "sortie git trop volumineuse (> {max_bytes} octets)"
+        )));
+    }
+    if !status.success() {
+        return Err(MaloError::Config(
+            "commande git échouée (dépôt Git non initialisé ou invalide)".to_owned(),
+        ));
+    }
+    Ok(raw_stdout)
+}
+
+fn resolve_git_toplevel(repo_dir: &Path) -> Result<PathBuf> {
+    let canon = std::fs::canonicalize(repo_dir)
+        .map_err(|err| MaloError::io("canonicalisation dépôt Git", err))?;
+    let raw = run_git_bounded(&canon, &["rev-parse", "--show-toplevel"], 8_192)?;
+    let s = std::str::from_utf8(&raw)
+        .map_err(|_| MaloError::Config("chemin racine Git non UTF-8".to_owned()))?
+        .trim();
+    if s.is_empty() {
+        return Err(MaloError::Config("racine Git introuvable".to_owned()));
+    }
+    Ok(PathBuf::from(s))
+}
+
+fn read_git_index_blob(git_root: &Path, rel_path: &str) -> Result<Option<Vec<u8>>> {
+    let spec = format!(":{rel_path}");
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(git_root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "--no-optional-locks",
+            "--no-pager",
+            "show",
+            &spec,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| MaloError::io("exécution git show", err))?;
+    let mut buf = Vec::new();
+    let cap = MAX_SCAN_FILE_BYTES.saturating_add(1);
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take(cap)
+            .read_to_end(&mut buf)
+            .map_err(|err| MaloError::io("lecture blob index git", err))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|err| MaloError::io("attente git show", err))?;
+    if !status.success() {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+fn list_staged_blobs(repo_dir: &Path) -> Result<(PathBuf, Vec<StagedFile>)> {
+    let git_root = resolve_git_toplevel(repo_dir)?;
+    let raw_names = run_git_bounded(
+        &git_root,
+        &[
             "diff",
             "--cached",
             "--name-only",
@@ -108,42 +189,43 @@ fn list_staged_files(repo_dir: &Path) -> Result<Vec<PathBuf>> {
             "--no-ext-diff",
             "--no-textconv",
             "-z",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| MaloError::io("exécution git diff --cached", err))?;
+        ],
+        MAX_GIT_STAGED_BYTES,
+    )?;
 
-    let mut raw_stdout = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        stdout
-            .take(MAX_GIT_STAGED_BYTES.saturating_add(1))
-            .read_to_end(&mut raw_stdout)
-            .map_err(|err| MaloError::io("lecture sortie git diff --cached", err))?;
+    // Inspect staged modes (`120000` == Git symlink) so staged symlinks are classified accurately.
+    let raw_stage = run_git_bounded(
+        &git_root,
+        &["ls-files", "--stage", "-z"],
+        MAX_GIT_STAGED_BYTES,
+    )
+    .unwrap_or_default();
+    let mut symlink_paths = std::collections::BTreeSet::new();
+    for entry in raw_stage.split(|&b| b == 0) {
+        if let Ok(text) = std::str::from_utf8(entry)
+            && let Some((meta, path)) = text.split_once('\t')
+            && meta.starts_with("120000 ")
+        {
+            symlink_paths.insert(path.to_owned());
+        }
     }
-    let status = child
-        .wait()
-        .map_err(|err| MaloError::io("attente git diff --cached", err))?;
-    if u64::try_from(raw_stdout.len()).unwrap_or(u64::MAX) > MAX_GIT_STAGED_BYTES {
-        return Err(MaloError::Config(
-            "sortie git diff --cached trop volumineuse (> 2 Mio)".to_owned(),
-        ));
-    }
-    if !status.success() {
-        return Err(MaloError::Config(
-            "git diff --cached a échoué (dépôt Git non initialisé ou invalide)".to_owned(),
-        ));
-    }
-    let mut files = Vec::new();
-    for chunk in raw_stdout.split(|&b| b == 0) {
+
+    let mut out = Vec::new();
+    for chunk in raw_names.split(|&b| b == 0) {
         if chunk.is_empty() {
             continue;
         }
-        let s = std::str::from_utf8(chunk)
+        let rel = std::str::from_utf8(chunk)
             .map_err(|_| MaloError::Config("chemin stagé Git non UTF-8 refusé".to_owned()))?;
-        files.push(PathBuf::from(s));
+        let is_git_symlink = symlink_paths.contains(rel);
+        let index_bytes = read_git_index_blob(&git_root, rel)?;
+        out.push(StagedFile {
+            rel_path: PathBuf::from(rel),
+            index_bytes,
+            is_git_symlink,
+        });
     }
-    Ok(files)
+    Ok((git_root, out))
 }
 
 #[allow(
@@ -152,12 +234,12 @@ fn list_staged_files(repo_dir: &Path) -> Result<Vec<PathBuf>> {
     reason = "sortie CLI déterministe de `malo check`"
 )]
 pub fn run_check_cmd(ctx: &AppContext, args: &CheckArgs) -> Result<i32> {
-    let staged = if args.staged {
-        Some(list_staged_files(&args.dir)?)
+    let report = if args.staged {
+        let (git_root, staged_files) = list_staged_blobs(&args.dir)?;
+        run_check_staged_blobs(&git_root, &staged_files)?
     } else {
-        None
+        run_check(&args.dir, None)?
     };
-    let report = run_check(&args.dir, staged.as_deref())?;
     let rendered = match args.format {
         CheckFormat::Text => report.format_text(),
         CheckFormat::Json => report.format_json()?,

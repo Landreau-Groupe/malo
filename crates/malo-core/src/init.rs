@@ -401,19 +401,23 @@ pub fn render_pre_commit_hook(existing: &str) -> Result<String> {
     if !norm.contains(HOOK_MARKER_BEGIN) && !norm.contains(HOOK_MARKER_END) {
         for line in norm.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with('#') {
+            if trimmed.starts_with('#') || trimmed.is_empty() {
                 continue;
             }
-            if trimmed == "exit 0"
-                || trimmed.starts_with("exit 0;")
-                || trimmed.starts_with("exit 0 ")
-                || trimmed.starts_with("exit 0\t")
+            let has_early_exit = trimmed == "exit"
+                || trimmed.starts_with("exit ")
+                || trimmed.starts_with("exit\t")
+                || trimmed.starts_with("exit;")
+                || trimmed.contains("&& exit")
+                || trimmed.contains("|| exit")
+                || trimmed.contains("; exit")
                 || trimmed.starts_with("exec ")
-            {
-                return Err(MaloError::MarkerCorrupted {
-                    path: HOOK_REL_PATH.to_owned(),
-                    reason: "le hook existant contient un 'exit 0' ou 'exec' antérieur rendant le bloc malo inatteignable".to_owned(),
-                });
+                || trimmed.contains("&& exec ")
+                || trimmed.contains("; exec ");
+            if has_early_exit {
+                return Err(MaloError::Config(format!(
+                    "impossible d'ajouter le bloc malo en fin de {HOOK_REL_PATH} : le hook existant contient un 'exit' ou 'exec' antérieur rendant le contrôle inatteignable ; intégrez `malo check --staged` manuellement avant la sortie"
+                )));
             }
         }
     }
@@ -478,6 +482,30 @@ pub fn build_manifest_content(entries: &[(String, String)]) -> Result<String> {
     Ok(out)
 }
 
+fn ensure_parent_dirs_not_blocked(repo_root: &Path, targets: &[TargetKind]) -> Result<()> {
+    let mut dirs = vec![".malo"];
+    if targets.contains(&TargetKind::Cursor) {
+        dirs.push(".cursor");
+        dirs.push(".cursor/rules");
+    }
+    if targets.contains(&TargetKind::Copilot) {
+        dirs.push(".github");
+    }
+    for req_dir in dirs {
+        let dir_path = repo_root.join(req_dir);
+        if let Ok(meta) = std::fs::symlink_metadata(&dir_path)
+            && !meta.file_type().is_dir()
+        {
+            return Err(MaloError::InvalidPath {
+                path: req_dir.to_owned(),
+                reason: "un fichier ou lien bloque la création du dossier de gouvernance"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Builds a complete, side-effect-free initialization plan (used by `--dry-run`, CLI and GUI).
 ///
 /// # Errors
@@ -496,6 +524,7 @@ pub fn plan_init(
                     .to_owned(),
         });
     }
+    ensure_parent_dirs_not_blocked(repo_root, targets)?;
 
     let stacks = detect_stacks(repo_root);
     let canonical = render_canonical_rules(profile, &stacks);
@@ -556,7 +585,8 @@ pub fn plan_init(
         };
         let hook_content = render_pre_commit_hook(&existing)?;
         let action = if exists { "update" } else { "create" };
-        manifest_inputs.push((HOOK_REL_PATH.to_owned(), hook_content.clone()));
+        // Do NOT seal `.git/hooks/pre-commit` inside `.malo/manifest.sha256` because `.git/hooks/`
+        // is never tracked by Git and would break `malo check` on every fresh clone / CI runner.
         writes.push(PlannedWrite {
             rel_path: HOOK_REL_PATH.to_owned(),
             content: hook_content,
@@ -769,9 +799,11 @@ mod tests {
         assert!(plan.stacks.iter().any(|s| s.name == "Rust / Cargo"));
         assert!(plan.stacks.iter().any(|s| s.name == "Python"));
         assert!(plan.stacks.iter().any(|s| s.name == "Docker Compose"));
-        assert_eq!(plan.manifest_entries, 7);
+        assert_eq!(plan.manifest_entries, 6);
+        assert!(plan.writes.iter().any(|w| w.rel_path == HOOK_REL_PATH));
         apply_init(&plan)?;
         assert!(tmp.path().join(MANIFEST_REL_PATH).is_file());
+        assert!(tmp.path().join(HOOK_REL_PATH).is_file());
         Ok(())
     }
 }

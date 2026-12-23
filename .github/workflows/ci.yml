@@ -3,8 +3,10 @@ name: CI Multi-OS — malo
 on:
   push:
     branches: ["main"]
+    tags: ["v*"]
   pull_request:
     branches: ["main"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -71,21 +73,18 @@ jobs:
           if-no-files-found: error
 
   build-test-package:
-    name: Build, Test & Portable Package (${{ matrix.os }})
+    name: Build, Test & Package (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            archive_ext: tar.gz
             bin_name: malo
             artifact_name: malo-linux-x86_64
           - os: macos-latest
-            archive_ext: tar.gz
             bin_name: malo
             artifact_name: malo-macos-arm64
           - os: windows-latest
-            archive_ext: zip
             bin_name: malo.exe
             artifact_name: malo-windows-x86_64
     runs-on: ${{ matrix.os }}
@@ -107,8 +106,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libfontconfig1-dev
 
-      - name: Run Clippy (${{ matrix.os }})
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run strict Clippy (${{ matrix.os }})
+        run: >
+          cargo clippy --locked --workspace --all-targets --
+          -D warnings
+          -D clippy::unwrap_used
+          -D clippy::expect_used
+          -D clippy::pedantic
 
       - name: Run workspace tests
         run: cargo test --locked --workspace
@@ -124,6 +128,7 @@ jobs:
           test ! -e "target/release/malo-gui.exe"
           "./target/release/${{ matrix.bin_name }}" --version
           "./target/release/${{ matrix.bin_name }}" init --dry-run
+          "./target/release/${{ matrix.bin_name }}" doctor || true
 
       - name: Inspect Linux binary size and dynamic libraries
         if: runner.os == 'Linux'
@@ -131,42 +136,119 @@ jobs:
           stat -c '%s bytes' target/release/malo
           ldd target/release/malo
 
-      - name: Package portable archive (Unix)
-        if: runner.os != 'Windows'
+      - name: Package portable archive (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           mkdir -p "dist/${{ matrix.artifact_name }}"
-          cp "target/release/${{ matrix.bin_name }}" "dist/${{ matrix.artifact_name }}/"
+          cp "target/release/malo" "dist/${{ matrix.artifact_name }}/"
           cp "LICENSE" "NOTICE" "docs/SPEC.md" "docs/INSTALL_LEVEL3.md" "dist/${{ matrix.artifact_name }}/"
           : > "dist/${{ matrix.artifact_name }}/.malo-portable"
           tar -czf "dist/${{ matrix.artifact_name }}.tar.gz" -C dist "${{ matrix.artifact_name }}"
           (
             cd dist
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256"
-            else
-              shasum -a 256 "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256"
-            fi
+            sha256sum "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256"
           )
 
-      - name: Package portable archive (Windows)
+      - name: Package macOS portable tar.gz + Malo.app + .dmg
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p "dist/${{ matrix.artifact_name }}"
+          cp "target/release/malo" "dist/${{ matrix.artifact_name }}/"
+          cp "LICENSE" "NOTICE" "docs/SPEC.md" "docs/INSTALL_LEVEL3.md" "dist/${{ matrix.artifact_name }}/"
+          : > "dist/${{ matrix.artifact_name }}/.malo-portable"
+          tar -czf "dist/${{ matrix.artifact_name }}.tar.gz" -C dist "${{ matrix.artifact_name }}"
+
+          # Native macOS .app bundle hosting the single `malo` binary
+          mkdir -p "dist/dmg-root/Malo.app/Contents/MacOS"
+          cp "target/release/malo" "dist/dmg-root/Malo.app/Contents/MacOS/malo"
+          chmod 755 "dist/dmg-root/Malo.app/Contents/MacOS/malo"
+          cat > "dist/dmg-root/Malo.app/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>fr</string>
+            <key>CFBundleExecutable</key>
+            <string>malo</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.landreau.malo</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>Malo</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0</string>
+            <key>CFBundleVersion</key>
+            <string>0.1.0</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          ln -s /Applications "dist/dmg-root/Applications"
+          cp "LICENSE" "NOTICE" "docs/SPEC.md" "docs/INSTALL_LEVEL3.md" "dist/dmg-root/"
+          hdiutil create -volname "Malo" -srcfolder "dist/dmg-root" -ov -format UDZO "dist/${{ matrix.artifact_name }}.dmg"
+
+          (
+            cd dist
+            shasum -a 256 "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256"
+            shasum -a 256 "${{ matrix.artifact_name }}.dmg" > "${{ matrix.artifact_name }}.dmg.sha256"
+          )
+
+      - name: Package Windows portable .zip + standalone .exe
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $dir = "dist/${{ matrix.artifact_name }}"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item "target/release/${{ matrix.bin_name }}" "$dir/"
+          Copy-Item "target/release/malo.exe" "$dir/"
           Copy-Item "LICENSE", "NOTICE", "docs/SPEC.md", "docs/INSTALL_LEVEL3.md" "$dir/"
           New-Item -ItemType File -Force -Path "$dir/.malo-portable" | Out-Null
           tar.exe -a -cf "$dir.zip" -C dist "${{ matrix.artifact_name }}"
-          $hash = (Get-FileHash -Algorithm SHA256 "$dir.zip").Hash.ToLower()
-          [System.IO.File]::WriteAllText("$dir.zip.sha256", "$hash  ${{ matrix.artifact_name }}.zip`n")
+          Copy-Item "target/release/malo.exe" "dist/${{ matrix.artifact_name }}.exe"
 
-      - name: Upload portable artifact
+          $zipHash = (Get-FileHash -Algorithm SHA256 "$dir.zip").Hash.ToLower()
+          [System.IO.File]::WriteAllText("$dir.zip.sha256", "$zipHash  ${{ matrix.artifact_name }}.zip`n")
+          $exeHash = (Get-FileHash -Algorithm SHA256 "dist/${{ matrix.artifact_name }}.exe").Hash.ToLower()
+          [System.IO.File]::WriteAllText("dist/${{ matrix.artifact_name }}.exe.sha256", "$exeHash  ${{ matrix.artifact_name }}.exe`n")
+
+      - name: Upload Linux portable artifact
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
           path: |
-            dist/${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
-            dist/${{ matrix.artifact_name }}.${{ matrix.archive_ext }}.sha256
+            dist/${{ matrix.artifact_name }}.tar.gz
+            dist/${{ matrix.artifact_name }}.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Upload macOS portable tar.gz and .dmg
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            dist/${{ matrix.artifact_name }}.tar.gz
+            dist/${{ matrix.artifact_name }}.tar.gz.sha256
+            dist/${{ matrix.artifact_name }}.dmg
+            dist/${{ matrix.artifact_name }}.dmg.sha256
+          if-no-files-found: error
+
+      - name: Upload Windows portable .zip and standalone .exe
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            dist/${{ matrix.artifact_name }}.zip
+            dist/${{ matrix.artifact_name }}.zip.sha256
+            dist/${{ matrix.artifact_name }}.exe
+            dist/${{ matrix.artifact_name }}.exe.sha256
           if-no-files-found: error

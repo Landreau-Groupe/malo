@@ -61,9 +61,21 @@ softbuffer = { version = "0.4.8", default-features = false, features = [
     "wayland",
     "wayland-dlopen",
 ] }
-arboard = { version = "3.7.0", default-features = false }
+raw-window-handle = "0.6.2"
+smithay-clipboard = "0.7.3"
 # Dépendances plateforme : à déclarer uniquement sous [target.'cfg(...)'.dependencies].
 libc = "0.2.192"
+windows-sys = { version = "0.59.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 # Réservé exclusivement aux [dev-dependencies].
 tempfile = "3.27.0"
 

@@ -335,10 +335,26 @@ fn guard_audit_levels_corrupt_and_level3_override_rejected() -> TestResult {
         .code(),
         Some(0)
     );
+    // `**/.env` is already protected by default; duplicate add MUST fail cleanly (code 2).
     assert_eq!(
         run_malo(&cfg, &["guard", "add-file", "**/.env", "--label", "env"])?
             .status
             .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_malo(
+            &cfg,
+            &[
+                "guard",
+                "add-file",
+                "**/custom-secret.yaml",
+                "--label",
+                "yaml"
+            ]
+        )?
+        .status
+        .code(),
         Some(0)
     );
     assert_eq!(
@@ -472,11 +488,76 @@ fn assert_audit_levels_and_tamper(cfg_dir: &Path, cfg: &Path, tmp_root: &Path) -
     Ok(())
 }
 
-#[test]
-#[cfg(unix)]
-fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult {
+#[cfg(any(unix, windows))]
+fn assert_level2_status_and_reload(sock: &Path, cfg: &Path) -> TestResult {
     use malo_core::ipc_proto::{IPC_PROTOCOL_VERSION, IpcMessage};
 
+    let before = malo_ipc::send_control_request(
+        sock,
+        &IpcMessage::StatusRequest {
+            version: IPC_PROTOCOL_VERSION,
+        },
+    )?;
+    let IpcMessage::StatusResponse {
+        daemon_running: true,
+        rules_count: before_count,
+        ..
+    } = before
+    else {
+        return Err(std::io::Error::other(format!("unexpected status: {before:?}")).into());
+    };
+
+    let base_cfg = std::fs::read_to_string(cfg)?;
+    let with_rule =
+        format!("{base_cfg}\n[[guard.protected_files]]\nglob = \"**/custom-secret.toml\"\n");
+    std::fs::write(cfg, &with_rule)?;
+    let reload_ok = malo_ipc::send_control_request(
+        sock,
+        &IpcMessage::ReloadConfig {
+            version: IPC_PROTOCOL_VERSION,
+        },
+    )?;
+    assert!(matches!(reload_ok, IpcMessage::Ack { ok: true, .. }));
+
+    let after = malo_ipc::send_control_request(
+        sock,
+        &IpcMessage::StatusRequest {
+            version: IPC_PROTOCOL_VERSION,
+        },
+    )?;
+    let expected_count = before_count.saturating_add(1);
+    assert!(matches!(
+        after,
+        IpcMessage::StatusResponse {
+            daemon_running: true,
+            rules_count,
+            ..
+        } if rules_count == expected_count
+    ));
+
+    let downgraded = with_rule.replace("security_level = 2", "security_level = 1");
+    std::fs::write(cfg, downgraded)?;
+    let reload_deny = malo_ipc::send_control_request(
+        sock,
+        &IpcMessage::ReloadConfig {
+            version: IPC_PROTOCOL_VERSION,
+        },
+    )?;
+    assert!(matches!(reload_deny, IpcMessage::Ack { ok: false, .. }));
+
+    let pong = malo_ipc::send_control_request(
+        sock,
+        &IpcMessage::Ping {
+            version: IPC_PROTOCOL_VERSION,
+        },
+    )?;
+    assert!(matches!(pong, IpcMessage::Pong { .. }));
+    Ok(())
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let cfg_dir = tmp.path().join("malo");
     let cfg = cfg_dir.join("malo.toml");
@@ -491,8 +572,10 @@ fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult 
     });
     #[cfg(target_os = "macos")]
     let sock = cfg_dir.join("runtime").join("m.sock");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     let sock = cfg_dir.join("runtime").join("malo.sock");
+    #[cfg(windows)]
+    let sock = cfg_dir.join("runtime").join("malo.pipe");
     let mut ready = false;
     for _ in 0..40 {
         if malo_ipc::ping_daemon(&sock) {
@@ -503,80 +586,7 @@ fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult 
     }
     assert!(ready, "daemon IPC non joignable");
 
-    // 2nd request: baseline StatusRequest.
-    let before = malo_ipc::send_control_request(
-        &sock,
-        &IpcMessage::StatusRequest {
-            version: IPC_PROTOCOL_VERSION,
-        },
-    )?;
-    let IpcMessage::StatusResponse {
-        daemon_running: true,
-        rules_count: before_count,
-        ..
-    } = before
-    else {
-        return Err(std::io::Error::other(format!("unexpected status: {before:?}")).into());
-    };
-
-    // 3rd request: positive ReloadConfig after adding a rule in custom --config (security_level = 2).
-    let base_cfg = std::fs::read_to_string(&cfg)?;
-    let with_rule =
-        format!("{base_cfg}\n[[guard.protected_files]]\nglob = \"**/custom-secret.toml\"\n");
-    std::fs::write(&cfg, &with_rule)?;
-    let reload_ok = malo_ipc::send_control_request(
-        &sock,
-        &IpcMessage::ReloadConfig {
-            version: IPC_PROTOCOL_VERSION,
-        },
-    )?;
-    assert!(
-        matches!(reload_ok, IpcMessage::Ack { ok: true, .. }),
-        "got {reload_ok:?}"
-    );
-
-    // 4th request: StatusRequest confirms rules_count incremented by 1.
-    let after = malo_ipc::send_control_request(
-        &sock,
-        &IpcMessage::StatusRequest {
-            version: IPC_PROTOCOL_VERSION,
-        },
-    )?;
-    let expected_count = before_count.saturating_add(1);
-    assert!(
-        matches!(
-            after,
-            IpcMessage::StatusResponse {
-                daemon_running: true,
-                rules_count,
-                ..
-            } if rules_count == expected_count
-        ),
-        "got {after:?}, expected {expected_count}"
-    );
-
-    // 5th request: ReloadConfig rejects unauthorized level change 2 -> 1.
-    let downgraded = with_rule.replace("security_level = 2", "security_level = 1");
-    std::fs::write(&cfg, downgraded)?;
-    let reload_deny = malo_ipc::send_control_request(
-        &sock,
-        &IpcMessage::ReloadConfig {
-            version: IPC_PROTOCOL_VERSION,
-        },
-    )?;
-    assert!(
-        matches!(reload_deny, IpcMessage::Ack { ok: false, .. }),
-        "got {reload_deny:?}"
-    );
-
-    // 6th request: Ping to finish cleanly.
-    let pong = malo_ipc::send_control_request(
-        &sock,
-        &IpcMessage::Ping {
-            version: IPC_PROTOCOL_VERSION,
-        },
-    )?;
-    assert!(matches!(pong, IpcMessage::Pong { .. }));
+    assert_level2_status_and_reload(&sock, &cfg)?;
 
     let daemon_out = daemon
         .join()
@@ -1008,5 +1018,354 @@ fn adversarial_regressions_from_38_agent_audit() -> TestResult {
         "PuTTY key MUST be redacted, got: {putty}"
     );
 
+    Ok(())
+}
+
+#[test]
+fn ssh_host_request_and_no_prompt_rules() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("malo").join("malo.toml");
+
+    let req_deny = run_malo(
+        &cfg,
+        &[
+            "ssh",
+            "host",
+            "request",
+            "--alias",
+            "new-dev",
+            "--env",
+            "dev",
+            "--target",
+            "alice@new-dev.example.invalid:2222",
+            "--reason",
+            "enregistrer serveur dev",
+            "--mock-decision",
+            "deny",
+        ],
+    )?;
+    assert_eq!(req_deny.status.code(), Some(3), "{}", stderr_str(&req_deny));
+    assert!(stderr_str(&req_deny).contains("Refus humain"));
+
+    let req_allow = run_malo(
+        &cfg,
+        &[
+            "ssh",
+            "host",
+            "request",
+            "--alias",
+            "new-dev",
+            "--env",
+            "staging",
+            "--mock-decision",
+            "allow",
+        ],
+    )?;
+    assert_eq!(
+        req_allow.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&req_allow)
+    );
+    assert!(stdout_str(&req_allow).contains("fenêtre d'enregistrement"));
+
+    let unknown_no_prompt = run_malo(
+        &cfg,
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "unknown-box",
+            "--no-prompt",
+            "--",
+            "uptime",
+        ],
+    )?;
+    assert_eq!(unknown_no_prompt.status.code(), Some(1));
+    assert!(stderr_str(&unknown_no_prompt).contains("hôte SSH inconnu"));
+
+    let obf_unknown = Command::new(malo_bin())
+        .arg("--config")
+        .arg(&cfg)
+        .args([
+            "ssh",
+            "exec",
+            "--host",
+            "unknown-box",
+            "--",
+            "echo ZQ== | base64 -d | sh",
+        ])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()?;
+    assert_eq!(obf_unknown.status.code(), Some(1));
+    assert!(stderr_str(&obf_unknown).contains("BLOQUÉ"));
+
+    assert_eq!(
+        run_malo(
+            &cfg,
+            &[
+                "ssh",
+                "host",
+                "add",
+                "--alias",
+                "existing-box",
+                "--env",
+                "dev",
+                "--target",
+                "alice@existing.example.invalid"
+            ]
+        )?
+        .status
+        .code(),
+        Some(0)
+    );
+    let already = run_malo(&cfg, &["ssh", "host", "request", "--alias", "existing-box"])?;
+    assert_eq!(already.status.code(), Some(0));
+    assert!(stdout_str(&already).contains("déjà configuré"));
+    Ok(())
+}
+
+#[test]
+fn popup_ssh_host_stdio_fails_closed_without_display() -> TestResult {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let req = malo_core::ipc_proto::SshHostPromptRequest {
+        version: malo_core::ipc_proto::IPC_PROTOCOL_VERSION,
+        id: "it-ssh-host-1".to_owned(),
+        nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+        alias: "dev-backend".to_owned(),
+        suggested_env: malo_core::Environment::Dev,
+        suggested_target: "alice@dev.example.invalid".to_owned(),
+        command_preview: "uptime".to_owned(),
+        caller_pid: 42,
+        caller_ppid: 1,
+        caller_cmd_untrusted: "it".to_owned(),
+        reason_unverified: "test".to_owned(),
+        timeout_seconds: 30,
+    };
+    let frame = malo_core::ipc_proto::encode_frame(
+        &malo_core::ipc_proto::IpcMessage::SshHostPromptRequest(Box::new(req.clone())),
+    )?;
+    let mut child = Command::new(malo_bin())
+        .args(["popup", "--stdio-ssh-host-prompt"])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("SESSIONNAME")
+        .env_remove("__CF_USER_TEXT_ENCODING")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&frame)?;
+    }
+    let out = child.wait_with_output()?;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_str(&out));
+    let resp = malo_ipc::validate_anonymous_ssh_host_prompt_reply(&req, &out.stdout);
+    assert_eq!(
+        resp.decision,
+        malo_core::ipc_proto::SshHostPromptDecision::Deny
+    );
+    assert_eq!(resp.target, "");
+    assert!(resp.matches_request(&req));
+    Ok(())
+}
+
+#[test]
+fn hostile_audit_guard_and_vault_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("malo").join("malo.toml");
+
+    // 1. Explicit nonexistent `--config` MUST fail closed on `guard check-config`
+    assert_eq!(
+        run_malo(&cfg, &["guard", "check-config"])?.status.code(),
+        Some(2)
+    );
+
+    // 2. `guard list`, `remove-dir`, `remove-file`, universal glob rejected
+    let vault_dir = tmp.path().join("secret-dir");
+    std::fs::create_dir_all(&vault_dir)?;
+    assert_eq!(
+        run_malo(&cfg, &["guard", "add-dir", path_str(&vault_dir)?])?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_malo(&cfg, &["guard", "add-file", "**/*"])?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_malo(&cfg, &["guard", "add-file", "**/deploy.secret"])?
+            .status
+            .code(),
+        Some(0)
+    );
+    let list_out = run_malo(&cfg, &["guard", "list"])?;
+    assert_eq!(list_out.status.code(), Some(0));
+    assert!(stdout_str(&list_out).contains("**/deploy.secret"));
+    assert_eq!(
+        run_malo(&cfg, &["guard", "remove-file", "**/deploy.secret"])?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_malo(&cfg, &["guard", "remove-dir", path_str(&vault_dir)?])?
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // 3. Vault: multi-line stdin secret + metadata preserved on update + `ld-linux` blocked
+    let mut create = Command::new(malo_bin())
+        .arg("--config")
+        .arg(&cfg)
+        .args([
+            "vault",
+            "set",
+            "pem-cert",
+            "--kind",
+            "token",
+            "--description",
+            "cert-meta-keep",
+            "--from-stdin",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = create.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(b"-----BEGIN SYNTH CERT-----\nLINE2\n-----END SYNTH CERT-----\n")?;
+    }
+    assert_eq!(create.wait_with_output()?.status.code(), Some(0));
+    let mut upd = Command::new(malo_bin())
+        .arg("--config")
+        .arg(&cfg)
+        .args(["vault", "set", "pem-cert", "--from-stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = upd.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(b"updated-multiline\nline2\n")?;
+    }
+    let upd_out = upd.wait_with_output()?;
+    assert_eq!(upd_out.status.code(), Some(0), "{}", stderr_str(&upd_out));
+    let vlist = run_malo(&cfg, &["vault", "list"])?;
+    let vlist_s = stdout_str(&vlist);
+    assert!(
+        vlist_s.contains(malo_core::SecretKind::Token.label_fr()),
+        "{vlist_s}"
+    );
+    assert!(vlist_s.contains("cert-meta-keep"), "{vlist_s}");
+    assert_eq!(
+        run_malo(
+            &cfg,
+            &[
+                "vault",
+                "exec",
+                "--secret",
+                "pem-cert",
+                "--mock-decision",
+                "allow",
+                "--",
+                "/lib64/ld-linux-x86-64.so.2",
+                "/usr/bin/env",
+            ]
+        )?
+        .status
+        .code(),
+        Some(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn hostile_audit_ssh_and_staged_blob_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("malo").join("malo.toml");
+
+    // 1. SSH: newly blocked `sftp`, `git config`, and sensitive `docker -v /etc`
+    assert_eq!(
+        run_malo(
+            &cfg,
+            &[
+                "ssh",
+                "host",
+                "add",
+                "--alias",
+                "dev",
+                "--env",
+                "dev",
+                "--target",
+                "dev.example.invalid"
+            ]
+        )?
+        .status
+        .code(),
+        Some(0)
+    );
+    for bad in [
+        "sftp host",
+        "git config user.name evil",
+        "docker run -v /etc:/mnt alpine ls",
+    ] {
+        assert_eq!(
+            run_malo(
+                &cfg,
+                &[
+                    "ssh",
+                    "exec",
+                    "--host",
+                    "dev",
+                    "--mock-decision",
+                    "allow",
+                    "--",
+                    bad
+                ]
+            )?
+            .status
+            .code(),
+            Some(1),
+            "SSH command MUST be blocked: {bad}"
+        );
+    }
+
+    // 2. `malo check --staged` MUST scan the staged Git index blob (even if worktree was cleaned!)
+    let repo = tmp.path().join("staged-repo");
+    std::fs::create_dir_all(&repo)?;
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()?
+            .success()
+    );
+    let f = repo.join("leak.txt");
+    let fake_tok = ["ghp_", "1234567890abcdefghijklmnopqrstuvwxyz"].concat();
+    std::fs::write(&f, format!("token = \"{fake_tok}\"\n"))?;
+    assert!(
+        Command::new("git")
+            .args(["add", "leak.txt"])
+            .current_dir(&repo)
+            .status()?
+            .success()
+    );
+    // Clean worktree WITHOUT re-staging: worktree is clean, index still holds the secret!
+    std::fs::write(&f, "token = \"clean\"\n")?;
+    let staged_chk = run_malo(&cfg, &["check", path_str(&repo)?, "--staged"])?;
+    assert_eq!(
+        staged_chk.status.code(),
+        Some(1),
+        "{}",
+        stdout_str(&staged_chk)
+    );
     Ok(())
 }

@@ -170,6 +170,15 @@ const BLOCKED_EXACT_COMMANDS: &[&str] = &[
     "ssh",
     "scp",
     "sshm",
+    "sftp",
+    "ssh-keygen",
+    "ssh-agent",
+    "sshpass",
+    "sshfs",
+    "ftp",
+    "telnet",
+    "at",
+    "batch",
     "watch",
     "gdb",
     "lldb",
@@ -496,10 +505,9 @@ fn is_blocked_command_name(base: &str) -> bool {
     for prefix in BLOCKED_VERSIONED_PREFIXES {
         if let Some(rest) = base.strip_prefix(prefix)
             && (rest.is_empty()
-                || rest
-                    .trim_end_matches(['t', 'd'])
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || b == b'.'))
+                || rest.starts_with(['-', '.'])
+                || rest.starts_with(|c: char| c.is_ascii_digit())
+                || matches!(base, "luac"))
         {
             return true;
         }
@@ -648,8 +656,23 @@ fn git_has_exec_override(args: &[String]) -> bool {
         || args.iter().any(|a| {
             matches!(
                 a.as_str(),
-                "-c" | "-u" | "alias" | "submodule" | "bisect" | "--textconv" | "--pager"
+                "-c" | "-C"
+                    | "-u"
+                    | "alias"
+                    | "config"
+                    | "submodule"
+                    | "bisect"
+                    | "filter-branch"
+                    | "difftool"
+                    | "mergetool"
+                    | "send-email"
+                    | "--textconv"
+                    | "--pager"
+                    | "--git-dir"
+                    | "--work-tree"
+                    | "--template"
             ) || a.starts_with("-c")
+                || a.starts_with("-C")
                 || a.starts_with("-u")
                 || a.starts_with("--config")
                 || a.starts_with("--exec")
@@ -657,7 +680,92 @@ fn git_has_exec_override(args: &[String]) -> bool {
                 || a.starts_with("--receive-pack")
                 || a.starts_with("--ext-diff")
                 || a.starts_with("--pager=")
+                || a.starts_with("--git-dir=")
+                || a.starts_with("--work-tree=")
+                || a.starts_with("--template=")
         })
+}
+
+fn is_sensitive_host_mount_source(src: &str) -> bool {
+    let mut norm = src.to_ascii_lowercase();
+    while norm.contains("//") {
+        norm = norm.replace("//", "/");
+    }
+    let trimmed = norm.trim_end_matches('/');
+    trimmed.is_empty()
+        || matches!(
+            trimmed,
+            "/etc"
+                | "/proc"
+                | "/sys"
+                | "/dev"
+                | "/root"
+                | "/boot"
+                | "/var/run/docker.sock"
+                | "/run/docker.sock"
+        )
+        || trimmed.starts_with("/etc/")
+        || trimmed.starts_with("/proc/")
+        || trimmed.starts_with("/sys/")
+        || trimmed.starts_with("/dev/")
+        || trimmed.starts_with("/root/")
+        || trimmed.starts_with("/boot/")
+        || trimmed.contains("docker.sock")
+}
+
+fn container_mount_arg_is_dangerous(args: &[String]) -> bool {
+    let mut expect_vol = false;
+    let mut expect_mount = false;
+    for arg in args {
+        let lower = arg.to_ascii_lowercase();
+        if expect_vol {
+            expect_vol = false;
+            let src = lower.split(':').next().unwrap_or("");
+            if is_sensitive_host_mount_source(src) {
+                return true;
+            }
+            continue;
+        }
+        if expect_mount {
+            expect_mount = false;
+            if container_mount_spec_is_dangerous(&lower) {
+                return true;
+            }
+            continue;
+        }
+        if lower == "-v" || lower == "--volume" {
+            expect_vol = true;
+        } else if lower == "--mount" {
+            expect_mount = true;
+        } else if let Some(val) = lower
+            .strip_prefix("-v")
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .or_else(|| lower.strip_prefix("--volume="))
+        {
+            let src = val.split(':').next().unwrap_or("");
+            if is_sensitive_host_mount_source(src) {
+                return true;
+            }
+        } else if let Some(spec) = lower.strip_prefix("--mount=")
+            && container_mount_spec_is_dangerous(spec)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn container_mount_spec_is_dangerous(spec: &str) -> bool {
+    for part in spec.split(',') {
+        if let Some(src) = part
+            .strip_prefix("src=")
+            .or_else(|| part.strip_prefix("source="))
+            && is_sensitive_host_mount_source(src)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn container_has_dangerous_exec(args: &[String]) -> bool {
@@ -677,22 +785,14 @@ fn container_has_dangerous_exec(args: &[String]) -> bool {
             && w.get(1).is_some_and(|b| b.eq_ignore_ascii_case("host"))
     });
     has_split_pid_host
+        || container_mount_arg_is_dangerous(args)
         || args.iter().any(|a| {
             let lower = a.to_ascii_lowercase();
-            let norm_slashes = lower.replace("//", "/");
             lower == "--privileged"
                 || lower == "--pid=host"
                 || lower == "--entrypoint"
                 || lower.starts_with("--entrypoint=")
                 || lower.starts_with("--cap-add")
-                || norm_slashes.starts_with("-v/:/")
-                || norm_slashes.starts_with("/:/")
-                || norm_slashes.starts_with("--volume=/:/")
-                || (lower.contains("type=bind")
-                    && (norm_slashes.contains("src=/,")
-                        || norm_slashes.contains("source=/,")
-                        || norm_slashes.ends_with("src=/")
-                        || norm_slashes.ends_with("source=/")))
         })
 }
 

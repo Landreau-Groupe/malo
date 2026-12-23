@@ -92,9 +92,9 @@ pub fn run_vault(ctx: &AppContext, args: &VaultArgs) -> Result<i32> {
         } => run_set(
             ctx,
             name,
-            to_secret_kind(*kind),
+            kind.map(to_secret_kind),
             env_var.as_deref(),
-            description,
+            description.as_deref(),
             *from_stdin,
         ),
         VaultSubcommand::List => run_list(ctx),
@@ -125,9 +125,9 @@ pub fn run_vault(ctx: &AppContext, args: &VaultArgs) -> Result<i32> {
 fn run_set(
     ctx: &AppContext,
     name: &str,
-    kind: SecretKind,
+    kind: Option<SecretKind>,
     env_var: Option<&str>,
-    description: &str,
+    description: Option<&str>,
     from_stdin: bool,
 ) -> Result<i32> {
     validate_secret_name(name)?;
@@ -142,7 +142,15 @@ fn run_set(
         );
         let _ = std::io::stderr().flush();
     }
-    let secret_value = read_secret_from_stdin(from_stdin)?;
+    let secret_value = match read_secret_from_stdin(from_stdin) {
+        Ok(val) => val,
+        Err(err) => {
+            if !from_stdin {
+                eprintln!();
+            }
+            return Err(err);
+        }
+    };
     if !from_stdin {
         eprintln!();
     }
@@ -150,13 +158,23 @@ fn run_set(
     let key = load_or_create_vault_key(&ctx.paths.vault_key_file)?;
     let nonce = malo_os::generate_random_bytes::<12>()?;
     let meta = mutate_vault_locked(&ctx.paths.vault_file, |vault| {
+        // Preserve existing metadata when updating a secret unless explicitly overridden on CLI.
+        let existing = vault
+            .find(name)
+            .map(malo_core::vault::EncryptedSecretEntry::metadata);
+        let eff_kind =
+            kind.unwrap_or_else(|| existing.as_ref().map_or(SecretKind::ApiKey, |e| e.kind));
+        let existing_env = existing.as_ref().map(|e| e.env_var_default.clone());
+        let eff_env = env_var.or(existing_env.as_deref());
+        let existing_desc = existing.as_ref().map(|e| e.description.clone());
+        let eff_desc = description.or(existing_desc.as_deref()).unwrap_or("");
         let meta = vault.upsert_secret(
             &key,
             &nonce,
             name,
-            kind,
-            env_var,
-            description,
+            eff_kind,
+            eff_env,
+            eff_desc,
             &secret_value,
         )?;
         Ok((meta, true))
@@ -252,6 +270,51 @@ fn run_remove(ctx: &AppContext, name: &str) -> Result<i32> {
 #[allow(
     clippy::print_stdout,
     clippy::print_stderr,
+    reason = "sortie CLI simulation `malo vault request`"
+)]
+fn handle_request_mock(
+    ctx: &AppContext,
+    name: &str,
+    resolved_env: &str,
+    mock: MockDecision,
+) -> i32 {
+    match mock {
+        MockDecision::Deny => {
+            append_audit_warn(
+                ctx,
+                "vault_request_mock",
+                AuditDecision::Deny,
+                name,
+                "mock",
+                AuditRisk::Medium,
+                "demande de secret refusée (--mock-decision deny)",
+            );
+            eprintln!("Refus humain simulé (--mock-decision deny) : secret non fourni.");
+            EXIT_HUMAN_DENIED
+        }
+        MockDecision::Allow => {
+            append_audit_warn(
+                ctx,
+                "vault_request_mock",
+                AuditDecision::Allow,
+                name,
+                "mock",
+                AuditRisk::Low,
+                "demande de secret simulée (--mock-decision allow)",
+            );
+            println!(
+                "Simulation (--mock-decision allow) : la fenêtre de saisie s'ouvrirait pour '{}' (${}).",
+                strip_unsafe_display_chars(name),
+                resolved_env
+            );
+            EXIT_OK
+        }
+    }
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
     reason = "sortie CLI de `malo vault request`"
 )]
 fn run_request(
@@ -283,29 +346,7 @@ fn run_request(
     }
 
     if let Some(mock) = mock_decision {
-        return match mock {
-            MockDecision::Deny => {
-                append_audit_warn(
-                    ctx,
-                    "vault_request_mock",
-                    AuditDecision::Deny,
-                    name,
-                    "mock",
-                    AuditRisk::Medium,
-                    "demande de secret refusée (--mock-decision deny)",
-                );
-                eprintln!("Refus humain simulé (--mock-decision deny) : secret non fourni.");
-                Ok(EXIT_HUMAN_DENIED)
-            }
-            MockDecision::Allow => {
-                println!(
-                    "Simulation (--mock-decision allow) : la fenêtre de saisie s'ouvrirait pour '{}' (${}).",
-                    strip_unsafe_display_chars(name),
-                    resolved_env
-                );
-                Ok(EXIT_OK)
-            }
-        };
+        return Ok(handle_request_mock(ctx, name, &resolved_env, mock));
     }
 
     let resp = prompt_missing_secret(ctx, name, kind, &resolved_env, "", reason, true, false)?;
@@ -638,6 +679,17 @@ fn run_exec(ctx: &AppContext, args: &VaultExecArgs) -> Result<i32> {
         )));
     }
 
+    if args.no_prompt && plans.iter().any(|p| p.stored_fingerprint.is_none()) {
+        let missing = plans
+            .iter()
+            .find(|p| p.stored_fingerprint.is_none())
+            .map_or("inconnu", |p| p.name.as_str());
+        return Err(MaloError::Vault(format!(
+            "secret absent du coffre : '{}' (utilisez `malo vault set` ou retirez --no-prompt)",
+            strip_unsafe_display_chars(missing)
+        )));
+    }
+
     if args.dry_run {
         print_exec_dry_run(&plans, risk, &cmd_preview);
         return Ok(EXIT_OK);
@@ -652,16 +704,6 @@ fn run_exec(ctx: &AppContext, args: &VaultExecArgs) -> Result<i32> {
             strip_unsafe_display_chars(first_bin)
         )));
     };
-    if args.no_prompt && plans.iter().any(|p| p.stored_fingerprint.is_none()) {
-        let missing = plans
-            .iter()
-            .find(|p| p.stored_fingerprint.is_none())
-            .map_or("inconnu", |p| p.name.as_str());
-        return Err(MaloError::Vault(format!(
-            "secret absent du coffre : '{}' (utilisez `malo vault set` ou retirez --no-prompt)",
-            strip_unsafe_display_chars(missing)
-        )));
-    }
 
     // Phase 2: Human approvals FIRST — zero stored secrets decrypted before consent!
     let Some(prompted) = prompt_all_missing_secrets(ctx, &plans, &cmd_preview, &args.reason)?

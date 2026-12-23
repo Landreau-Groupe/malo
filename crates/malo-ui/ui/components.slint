@@ -6,6 +6,7 @@ export component TwCard inherits Rectangle {
     background: Theme.surface;
     border-width: 1px;
     border-color: Theme.border-subtle;
+    clip: true;
 }
 
 export component TwBadge inherits Rectangle {
@@ -19,6 +20,7 @@ export component TwBadge inherits Rectangle {
     background: root.bg;
     border-width: 1px;
     border-color: root.stroke;
+    clip: true;
 
     HorizontalLayout {
         padding-left: 8px;
@@ -30,6 +32,7 @@ export component TwBadge inherits Rectangle {
             font-size: 11px;
             font-weight: 600;
             vertical-alignment: center;
+            overflow: elide;
         }
     }
 }
@@ -50,9 +53,11 @@ export component TwInput inherits Rectangle {
     border-width: ti.has-focus ? 2px : 1px;
     border-color: ti.has-focus ? Theme.ring : (hover.has-hover ? Theme.border-strong : Theme.border-input);
     clip: true;
+    forward-focus: ti;
 
     hover := TouchArea {
-        mouse-cursor: MouseCursor.text;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.text : default;
         clicked => { ti.focus(); }
     }
 
@@ -95,6 +100,7 @@ export component PrimaryButton inherits Rectangle {
 
     height: root.compact ? 32px : 36px;
     border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.45;
     background: !root.enabled ? Theme.surface-muted
         : (ta.pressed || ta.has-hover) ? Theme.primary-hover
         : Theme.primary-bg;
@@ -144,6 +150,7 @@ export component SecondaryButton inherits Rectangle {
 
     height: root.compact ? 30px : 36px;
     border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.45;
     background: !root.enabled ? Theme.surface-muted
         : ta.pressed ? Theme.surface-hover
         : ta.has-hover ? Theme.surface-muted
@@ -194,12 +201,13 @@ export component DangerButton inherits Rectangle {
 
     height: 36px;
     border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.45;
     background: !root.enabled ? Theme.surface-muted
         : fs.has-focus ? #991B1B
         : (ta.pressed || ta.has-hover) ? Theme.danger-hover
         : Theme.danger-solid;
     border-width: fs.has-focus ? 2px : (root.emphasized ? 1px : 0px);
-    border-color: fs.has-focus ? Theme.ring : Theme.text;
+    border-color: fs.has-focus ? Theme.danger-focus-ring : Theme.danger-hover;
     accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
@@ -241,12 +249,14 @@ component SegmentCell inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
     callback clicked();
+    callback move-prev();
+    callback move-next();
 
     height: 30px;
     border-radius: 5px;
-    background: root.active ? Theme.surface : (ta.has-hover ? Theme.surface-hover : transparent);
+    background: root.active ? Theme.segmented-active : (ta.has-hover ? Theme.surface-hover : transparent);
     border-width: fs.has-focus ? 2px : (root.active ? 1px : 0px);
-    border-color: fs.has-focus ? Theme.ring : Theme.border-subtle;
+    border-color: fs.has-focus ? Theme.ring : Theme.border-input;
     accessible-role: button;
     accessible-label: root.label;
     forward-focus: fs;
@@ -255,6 +265,14 @@ component SegmentCell inherits Rectangle {
         key-pressed(event) => {
             if (event.text == Key.Return || event.text == " ") {
                 root.clicked();
+                return accept;
+            }
+            if (event.text == Key.LeftArrow) {
+                root.move-prev();
+                return accept;
+            }
+            if (event.text == Key.RightArrow) {
+                root.move-next();
                 return accept;
             }
             return reject;
@@ -288,7 +306,7 @@ export component TwSegmented2 inherits Rectangle {
 
     height: 36px;
     border-radius: Theme.radius-sm;
-    background: Theme.surface-muted;
+    background: Theme.segmented-rail;
     border-width: 1px;
     border-color: Theme.border-subtle;
 
@@ -298,18 +316,16 @@ export component TwSegmented2 inherits Rectangle {
         SegmentCell {
             label: root.opt0;
             active: !root.second-selected;
-            clicked => {
-                root.second-selected = false;
-                root.changed(false);
-            }
+            clicked => { root.second-selected = false; root.changed(false); }
+            move-next => { root.second-selected = true; root.changed(true); }
+            move-prev => { root.second-selected = true; root.changed(true); }
         }
         SegmentCell {
             label: root.opt1;
             active: root.second-selected;
-            clicked => {
-                root.second-selected = true;
-                root.changed(true);
-            }
+            clicked => { root.second-selected = true; root.changed(true); }
+            move-next => { root.second-selected = false; root.changed(false); }
+            move-prev => { root.second-selected = false; root.changed(false); }
         }
     }
 }
@@ -323,7 +339,7 @@ export component TwSegmented3 inherits Rectangle {
 
     height: 36px;
     border-radius: Theme.radius-sm;
-    background: Theme.surface-muted;
+    background: Theme.segmented-rail;
     border-width: 1px;
     border-color: Theme.border-subtle;
 
@@ -334,16 +350,22 @@ export component TwSegmented3 inherits Rectangle {
             label: root.opt0;
             active: root.current-index == 0;
             clicked => { root.current-index = 0; root.changed(0); }
+            move-prev => { root.current-index = 2; root.changed(2); }
+            move-next => { root.current-index = 1; root.changed(1); }
         }
         SegmentCell {
             label: root.opt1;
             active: root.current-index == 1;
             clicked => { root.current-index = 1; root.changed(1); }
+            move-prev => { root.current-index = 0; root.changed(0); }
+            move-next => { root.current-index = 2; root.changed(2); }
         }
         SegmentCell {
             label: root.opt2;
             active: root.current-index == 2;
             clicked => { root.current-index = 2; root.changed(2); }
+            move-prev => { root.current-index = 1; root.changed(1); }
+            move-next => { root.current-index = 0; root.changed(0); }
         }
     }
 }
@@ -358,7 +380,7 @@ export component TwSegmented4 inherits Rectangle {
 
     height: 36px;
     border-radius: Theme.radius-sm;
-    background: Theme.surface-muted;
+    background: Theme.segmented-rail;
     border-width: 1px;
     border-color: Theme.border-subtle;
 
@@ -369,21 +391,29 @@ export component TwSegmented4 inherits Rectangle {
             label: root.opt0;
             active: root.current-index == 0;
             clicked => { root.current-index = 0; root.changed(0); }
+            move-prev => { root.current-index = 3; root.changed(3); }
+            move-next => { root.current-index = 1; root.changed(1); }
         }
         SegmentCell {
             label: root.opt1;
             active: root.current-index == 1;
             clicked => { root.current-index = 1; root.changed(1); }
+            move-prev => { root.current-index = 0; root.changed(0); }
+            move-next => { root.current-index = 2; root.changed(2); }
         }
         SegmentCell {
             label: root.opt2;
             active: root.current-index == 2;
             clicked => { root.current-index = 2; root.changed(2); }
+            move-prev => { root.current-index = 1; root.changed(1); }
+            move-next => { root.current-index = 3; root.changed(3); }
         }
         SegmentCell {
             label: root.opt3;
             active: root.current-index == 3;
             clicked => { root.current-index = 3; root.changed(3); }
+            move-prev => { root.current-index = 2; root.changed(2); }
+            move-next => { root.current-index = 0; root.changed(0); }
         }
     }
 }

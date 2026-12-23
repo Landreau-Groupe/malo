@@ -1,4 +1,5 @@
-//! Fallback Wayland natif pur Rust (`winit` Wayland + `softbuffer` + Slint `MinimalSoftwareWindow`).
+//! Fallback Wayland natif pur Rust (`winit` Wayland + `softbuffer` + Slint `MinimalSoftwareWindow`
+//! + presse-papiers Wayland natif `smithay-clipboard` via `malo-os`).
 //!
 //! Activé automatiquement sous Linux/WSL2 uniquement lorsque `i-slint-backend-winit` forcerait X11
 //! alors que `libxkbcommon-x11.so.0` est absent et qu'une session Wayland (`WAYLAND_DISPLAY`) est
@@ -9,22 +10,31 @@ use std::cell::{Cell, RefCell};
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use malo_core::error::{MaloError, Result};
+use malo_os::linux::WaylandClipboard;
+use raw_window_handle::HasDisplayHandle;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{
-    Clipboard, Key, Platform, PlatformError, PointerEventButton, Renderer, WindowAdapter,
-    WindowEvent, WindowProperties,
+    Clipboard, EventLoopProxy, Key, Platform, PlatformError, PointerEventButton, Renderer,
+    WindowAdapter, WindowEvent, WindowProperties,
 };
-use slint::{LogicalPosition, PhysicalPosition, PhysicalSize, Rgb8Pixel, SharedString, WindowSize};
+use slint::{
+    EventLoopError, LogicalPosition, PhysicalPosition, PhysicalSize, Rgb8Pixel, SharedString,
+    WindowSize,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize as WinitLogicalSize, PhysicalSize as WinitPhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent as WinitWindowEvent};
+use winit::event::{
+    ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent as WinitWindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WinitKey, NamedKey};
+use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::platform::wayland::EventLoopBuilderExtWayland;
-use winit::window::{Window as WinitWindow, WindowId};
+use winit::window::{Window as WinitWindow, WindowId, WindowLevel};
 
 type SoftSurface = softbuffer::Surface<Rc<WinitWindow>, Rc<WinitWindow>>;
 
@@ -54,29 +64,35 @@ struct ManagedWindow {
     slint_win: Rc<MinimalSoftwareWindow>,
     visible: Cell<bool>,
     needs_redraw: Cell<bool>,
+    always_on_top: Cell<bool>,
     title: RefCell<String>,
     preferred_size: Cell<(u32, u32)>,
     min_size: Cell<Option<(u32, u32)>>,
+    max_size: Cell<Option<(u32, u32)>>,
     winit_win: RefCell<Option<Rc<WinitWindow>>>,
     surface: RefCell<Option<SoftSurface>>,
     cursor_pos: Cell<LogicalPosition>,
     rgb_scratch: RefCell<Vec<Rgb8Pixel>>,
+    last_dims: Cell<(u32, u32)>,
 }
 
 impl ManagedWindow {
     fn new() -> Self {
-        let slint_win = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        let slint_win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         Self {
             slint_win,
             visible: Cell::new(false),
             needs_redraw: Cell::new(true),
+            always_on_top: Cell::new(false),
             title: RefCell::new("Malo".to_owned()),
             preferred_size: Cell::new((1140, 740)),
             min_size: Cell::new(None),
+            max_size: Cell::new(None),
             winit_win: RefCell::new(None),
             surface: RefCell::new(None),
             cursor_pos: Cell::new(LogicalPosition::new(0.0, 0.0)),
             rgb_scratch: RefCell::new(Vec::new()),
+            last_dims: Cell::new((0, 0)),
         }
     }
 
@@ -95,11 +111,14 @@ impl ManagedWindow {
     fn close_native(&self) {
         *self.surface.borrow_mut() = None;
         *self.winit_win.borrow_mut() = None;
+        self.rgb_scratch.borrow_mut().clear();
+        self.rgb_scratch.borrow_mut().shrink_to_fit();
+        self.last_dims.set((0, 0));
     }
 
-    fn ensure_native_created(&self, event_loop: &ActiveEventLoop) {
+    fn ensure_native_created(&self, event_loop: &ActiveEventLoop) -> bool {
         if self.winit_win.borrow().is_some() {
-            return;
+            return true;
         }
         let (pw, ph) = self.preferred_size.get();
         let mut attrs = WinitWindow::default_attributes()
@@ -108,10 +127,18 @@ impl ManagedWindow {
         if let Some((mw, mh)) = self.min_size.get() {
             attrs = attrs.with_min_inner_size(WinitLogicalSize::new(f64::from(mw), f64::from(mh)));
         }
+        if let Some((xw, xh)) = self.max_size.get() {
+            attrs = attrs.with_max_inner_size(WinitLogicalSize::new(f64::from(xw), f64::from(xh)));
+        }
+        if self.always_on_top.get() {
+            attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
+        }
         let Ok(win) = event_loop.create_window(attrs) else {
-            return;
+            self.visible.set(false);
+            return false;
         };
         let win_rc = Rc::new(win);
+        win_rc.set_ime_allowed(true);
         let scale = f64_to_f32_clamped(win_rc.scale_factor());
         let phys = win_rc.inner_size();
         self.slint_win
@@ -119,8 +146,10 @@ impl ManagedWindow {
             .dispatch_event(WindowEvent::ScaleFactorChanged {
                 scale_factor: scale,
             });
-        self.slint_win
-            .set_size(PhysicalSize::new(phys.width.max(1), phys.height.max(1)));
+        let safe_w = phys.width.max(1);
+        let safe_h = phys.height.max(1);
+        self.slint_win.set_size(PhysicalSize::new(safe_w, safe_h));
+        self.last_dims.set((safe_w, safe_h));
 
         if let Ok(ctx) = softbuffer::Context::new(Rc::clone(&win_rc))
             && let Ok(surface) = softbuffer::Surface::new(&ctx, Rc::clone(&win_rc))
@@ -129,6 +158,7 @@ impl ManagedWindow {
         }
         win_rc.request_redraw();
         *self.winit_win.borrow_mut() = Some(win_rc);
+        true
     }
 
     fn render_frame(&self) {
@@ -145,8 +175,13 @@ impl ManagedWindow {
         let Some(total_px) = w.checked_mul(h) else {
             return;
         };
-        self.slint_win
-            .set_size(PhysicalSize::new(phys.width, phys.height));
+
+        if self.last_dims.get() != (phys.width, phys.height) {
+            self.last_dims.set((phys.width, phys.height));
+            self.slint_win
+                .set_size(PhysicalSize::new(phys.width, phys.height));
+            self.slint_win.request_redraw();
+        }
 
         let mut rgb = self.rgb_scratch.borrow_mut();
         if rgb.len() != total_px {
@@ -222,8 +257,15 @@ impl WindowAdapter for AdapterProxy {
     fn update_window_properties(&self, properties: WindowProperties<'_>) {
         let title = properties.title().to_string();
         if !title.is_empty() {
+            let on_top = title.starts_with("Malo — ") && !title.contains("Garde locale");
+            self.0.always_on_top.set(on_top);
             if let Some(ref w) = *self.0.winit_win.borrow() {
                 w.set_title(&title);
+                w.set_window_level(if on_top {
+                    WindowLevel::AlwaysOnTop
+                } else {
+                    WindowLevel::Normal
+                });
             }
             *self.0.title.borrow_mut() = title;
         }
@@ -237,14 +279,63 @@ impl WindowAdapter for AdapterProxy {
             let mw = f32_to_u32_clamped(min_sz.width, 320);
             let mh = f32_to_u32_clamped(min_sz.height, 240);
             self.0.min_size.set(Some((mw, mh)));
+            if let Some(ref w) = *self.0.winit_win.borrow() {
+                w.set_min_inner_size(Some(WinitLogicalSize::new(f64::from(mw), f64::from(mh))));
+            }
         }
+        if let Some(max_sz) = constraints.max {
+            let xw = f32_to_u32_clamped(max_sz.width, 4096);
+            let xh = f32_to_u32_clamped(max_sz.height, 4096);
+            self.0.max_size.set(Some((xw, xh)));
+            if let Some(ref w) = *self.0.winit_win.borrow() {
+                w.set_max_inner_size(Some(WinitLogicalSize::new(f64::from(xw), f64::from(xh))));
+            }
+        }
+    }
+}
+
+type PendingCallbacks = Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>;
+
+struct WaylandEventLoopProxy {
+    quit_requested: Arc<AtomicBool>,
+    pending_callbacks: PendingCallbacks,
+}
+
+impl EventLoopProxy for WaylandEventLoopProxy {
+    fn quit_event_loop(&self) -> std::result::Result<(), EventLoopError> {
+        self.quit_requested.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn invoke_from_event_loop(
+        &self,
+        event: Box<dyn FnOnce() + Send>,
+    ) -> std::result::Result<(), EventLoopError> {
+        let Ok(mut guard) = self.pending_callbacks.lock() else {
+            return Err(EventLoopError::EventLoopTerminated);
+        };
+        guard.push(event);
+        Ok(())
     }
 }
 
 struct SharedState {
     start: Instant,
     windows: RefCell<Vec<Rc<ManagedWindow>>>,
-    quit_requested: Cell<bool>,
+    quit_requested: Arc<AtomicBool>,
+    pending_callbacks: PendingCallbacks,
+    /// Native Wayland `wl_data_device` clipboard bound to the live `EventLoop` (dropped before `EventLoop`).
+    clipboard: RefCell<Option<WaylandClipboard>>,
+    /// Reused across sequential `win.run()` invocations via `run_app_on_demand` (never recreates `EventLoop`).
+    event_loop: RefCell<Option<EventLoop<()>>>,
+}
+
+impl Drop for SharedState {
+    fn drop(&mut self) {
+        // Strictly drop clipboard before EventLoop so `wl_display` outlives `smithay-clipboard`.
+        *self.clipboard.borrow_mut() = None;
+        *self.event_loop.borrow_mut() = None;
+    }
 }
 
 struct WaylandFallbackPlatform {
@@ -257,7 +348,10 @@ impl WaylandFallbackPlatform {
             state: Rc::new(SharedState {
                 start: Instant::now(),
                 windows: RefCell::new(Vec::new()),
-                quit_requested: Cell::new(false),
+                quit_requested: Arc::new(AtomicBool::new(false)),
+                pending_callbacks: Arc::new(Mutex::new(Vec::new())),
+                clipboard: RefCell::new(None),
+                event_loop: RefCell::new(None),
             }),
         }
     }
@@ -274,43 +368,76 @@ impl Platform for WaylandFallbackPlatform {
         self.state.start.elapsed()
     }
 
+    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+        Some(Box::new(WaylandEventLoopProxy {
+            quit_requested: Arc::clone(&self.state.quit_requested),
+            pending_callbacks: Arc::clone(&self.state.pending_callbacks),
+        }))
+    }
+
     fn run_event_loop(&self) -> std::result::Result<(), PlatformError> {
-        self.state.quit_requested.set(false);
-        let mut builder = EventLoop::builder();
-        builder.with_wayland();
-        let event_loop = builder
-            .build()
-            .map_err(|err| PlatformError::Other(format!("échec boucle Wayland : {err}")))?;
+        self.state.quit_requested.store(false, Ordering::Release);
+        let mut loop_slot = self.state.event_loop.borrow_mut();
+        if loop_slot.is_none() {
+            let mut builder = EventLoop::builder();
+            builder.with_wayland();
+            let ev_loop = builder
+                .build()
+                .map_err(|err| PlatformError::Other(format!("échec boucle Wayland : {err}")))?;
+            if let Ok(dh) = ev_loop.display_handle()
+                && let Some(cb) = WaylandClipboard::from_raw_display_handle(dh.as_raw())
+            {
+                *self.state.clipboard.borrow_mut() = Some(cb);
+            }
+            *loop_slot = Some(ev_loop);
+        }
+        let Some(event_loop) = loop_slot.as_mut() else {
+            return Err(PlatformError::Other(
+                "boucle Wayland non initialisée".to_owned(),
+            ));
+        };
         let mut app = WaylandApp {
             state: Rc::clone(&self.state),
             ever_shown: false,
+            creation_failed: false,
             modifiers: winit::keyboard::ModifiersState::empty(),
         };
         event_loop
-            .run_app(&mut app)
+            .run_app_on_demand(&mut app)
             .map_err(|err| PlatformError::Other(format!("erreur exécution Wayland : {err}")))?;
+        if app.creation_failed {
+            return Err(PlatformError::Other(
+                "échec création de fenêtre Wayland".to_owned(),
+            ));
+        }
         Ok(())
     }
 
     fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
-        if clipboard == Clipboard::DefaultClipboard
-            && let Ok(mut cb) = arboard::Clipboard::new()
-        {
-            let _ = cb.set_text(text.to_owned());
+        if let Some(ref cb) = *self.state.clipboard.borrow() {
+            match clipboard {
+                Clipboard::DefaultClipboard => cb.store(text),
+                Clipboard::SelectionClipboard => cb.store_primary(text),
+                _ => {}
+            }
         }
     }
 
     fn clipboard_text(&self, clipboard: Clipboard) -> Option<String> {
-        if clipboard != Clipboard::DefaultClipboard {
-            return None;
+        let cb_guard = self.state.clipboard.borrow();
+        let cb = cb_guard.as_ref()?;
+        match clipboard {
+            Clipboard::DefaultClipboard => cb.load(),
+            Clipboard::SelectionClipboard => cb.load_primary(),
+            _ => None,
         }
-        arboard::Clipboard::new().ok()?.get_text().ok()
     }
 }
 
 struct WaylandApp {
     state: Rc<SharedState>,
     ever_shown: bool,
+    creation_failed: bool,
     modifiers: winit::keyboard::ModifiersState,
 }
 
@@ -320,14 +447,26 @@ impl WaylandApp {
         let mut visible_count = 0_usize;
         for mw in &wins {
             if mw.visible.get() {
+                if !mw.ensure_native_created(event_loop) {
+                    self.creation_failed = true;
+                    self.state.quit_requested.store(true, Ordering::Release);
+                    break;
+                }
                 visible_count = visible_count.saturating_add(1);
                 self.ever_shown = true;
-                mw.ensure_native_created(event_loop);
             } else if mw.winit_win.borrow().is_some() {
                 mw.close_native();
             }
         }
-        if self.state.quit_requested.get() || (self.ever_shown && visible_count == 0) {
+        // Purge hidden/dropped windows whose only remaining strong reference is in `state.windows`.
+        self.state
+            .windows
+            .borrow_mut()
+            .retain(|mw| mw.visible.get() || Rc::strong_count(mw) > 2);
+
+        if self.state.quit_requested.load(Ordering::Acquire)
+            || (self.ever_shown && visible_count == 0)
+        {
             for mw in &wins {
                 mw.close_native();
             }
@@ -380,6 +519,47 @@ impl WaylandApp {
         mw.slint_win.window().dispatch_event(ev);
         mw.request_winit_redraw();
     }
+
+    fn dispatch_mouse_wheel(mw: &ManagedWindow, delta: MouseScrollDelta) {
+        let position = mw.cursor_pos.get();
+        let (dx, dy) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (x * 40.0, y * 40.0),
+            MouseScrollDelta::PixelDelta(pos) => {
+                (f64_to_f32_clamped(pos.x), f64_to_f32_clamped(pos.y))
+            }
+        };
+        mw.slint_win
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x: dx,
+                delta_y: dy,
+            });
+        mw.request_winit_redraw();
+    }
+
+    fn handle_modifiers_changed(
+        &mut self,
+        mw: &ManagedWindow,
+        next: winit::keyboard::ModifiersState,
+    ) {
+        let prev = self.modifiers;
+        self.modifiers = next;
+        for (was_on, now_on, key) in [
+            (prev.control_key(), next.control_key(), Key::Control),
+            (prev.shift_key(), next.shift_key(), Key::Shift),
+            (prev.alt_key(), next.alt_key(), Key::Alt),
+            (prev.super_key(), next.super_key(), Key::Meta),
+        ] {
+            if was_on && !now_on {
+                mw.slint_win
+                    .window()
+                    .dispatch_event(WindowEvent::KeyReleased {
+                        text: SharedString::from(key),
+                    });
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for WaylandApp {
@@ -389,6 +569,15 @@ impl ApplicationHandler for WaylandApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let queued: Vec<Box<dyn FnOnce() + Send>> = self
+            .state
+            .pending_callbacks
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for cb in queued {
+            cb();
+        }
         slint::platform::update_timers_and_animations();
         self.sync_windows(event_loop);
         if event_loop.exiting() {
@@ -436,8 +625,10 @@ impl ApplicationHandler for WaylandApp {
                 self.sync_windows(event_loop);
             }
             WinitWindowEvent::Resized(phys) => {
-                mw.slint_win
-                    .set_size(PhysicalSize::new(phys.width.max(1), phys.height.max(1)));
+                let sw = phys.width.max(1);
+                let sh = phys.height.max(1);
+                mw.last_dims.set((sw, sh));
+                mw.slint_win.set_size(PhysicalSize::new(sw, sh));
                 mw.request_winit_redraw();
             }
             WinitWindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -478,27 +669,27 @@ impl ApplicationHandler for WaylandApp {
                 Self::dispatch_mouse_input(&mw, state, button);
             }
             WinitWindowEvent::MouseWheel { delta, .. } => {
-                let position = mw.cursor_pos.get();
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x * 40.0, y * 40.0),
-                    MouseScrollDelta::PixelDelta(pos) => {
-                        (f64_to_f32_clamped(pos.x), f64_to_f32_clamped(pos.y))
-                    }
-                };
-                mw.slint_win
-                    .window()
-                    .dispatch_event(WindowEvent::PointerScrolled {
-                        position,
-                        delta_x: dx,
-                        delta_y: dy,
-                    });
-                mw.request_winit_redraw();
+                Self::dispatch_mouse_wheel(&mw, delta);
             }
             WinitWindowEvent::ModifiersChanged(mods) => {
-                self.modifiers = mods.state();
+                self.handle_modifiers_changed(&mw, mods.state());
             }
-            WinitWindowEvent::KeyboardInput { event: key_ev, .. } => {
+            WinitWindowEvent::KeyboardInput {
+                event: key_ev,
+                is_synthetic,
+                ..
+            } if !is_synthetic => {
                 self.dispatch_key(&mw, &key_ev);
+            }
+            WinitWindowEvent::Ime(Ime::Commit(text)) => {
+                let s = SharedString::from(text.as_str());
+                mw.slint_win
+                    .window()
+                    .dispatch_event(WindowEvent::KeyPressed { text: s.clone() });
+                mw.slint_win
+                    .window()
+                    .dispatch_event(WindowEvent::KeyReleased { text: s });
+                mw.request_winit_redraw();
             }
             WinitWindowEvent::Focused(active) => {
                 mw.slint_win

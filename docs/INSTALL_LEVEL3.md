@@ -40,7 +40,7 @@ Utilisez `malo level script --os linux|macos|windows` pour générer les manifes
 1. Générer le **`LaunchDaemon`** via `malo level script --os macos > local.malo.guard.plist` et relire son contenu (destiné à `/Library/LaunchDaemons/local.malo.guard.plist`, cohérent avec les droits `root:wheel`).
 2. Placer la configuration en lecture seule `root:wheel` dans `/Library/Application Support/Malo/`.
 3. Kill-switch d'urgence canonique : `/private/var/run/malo/disable` (validé par `validate_unix_killswitch` avec contrôle complet des parents, `O_NOFOLLOW`, `fstat`, `root`, `nlink == 1`, `mode & 0o022 == 0`).
-4. **Statut macOS** : le démon d'interception Niveau 3 (`fanotify` étant spécifique à Linux/WSL2) ainsi que les intégrations natives Keychain / Touch ID et `proc_pidinfo` ne sont **pas encore implémentés** (`malo guard daemon` retourne explicitement `LevelUnavailable`). Le `LaunchDaemon` généré est fourni comme modèle pour déploiement futur uniquement.
+4. **Statut macOS** : l'inspection native des processus (`proc_pidinfo(PROC_PIDTBSDINFO)` + `proc_pidpath`), le socket IPC authentifié `getpeereid` (Niveau 2) et le packaging natif `Malo.app` / `.dmg` sont implémentés. En revanche, le démon d'interception temps réel Niveau 3 (`fanotify` étant spécifique à Linux/WSL2) ainsi que Keychain / Touch ID ne sont **pas encore implémentés** (`malo guard daemon` Niveau 3 retourne explicitement `LevelUnavailable`). Le `LaunchDaemon` généré est fourni comme modèle pour déploiement futur uniquement.
 
 ---
 
@@ -49,7 +49,7 @@ Utilisez `malo level script --os linux|macos|windows` pour générer les manifes
 1. Générer le script PowerShell lisible (zéro `-EncodedCommand`, sauvegarde ACL préalable `icacls /save`, contrôle `$LASTEXITCODE`) via `malo level script --os windows > install-malo-level3.ps1`.
 2. Relire chaque ligne (`icacls` restreint `C:\ProgramData\Malo` à `SYSTEM` et `Administrateurs`, tâche planifiée `MaloGuardLevel3`).
 3. Le canal IPC local spécifie/cible `\\.\pipe\malo-<SID>`, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE` et DACL explicite (zéro port TCP).
-4. **Statut Windows** : les vérifications Win32 natives (`OpenProcessToken`/`TokenElevation`, `LockFileEx`, DACL `C:\ProgramData\Malo\disable` et `GetNamedPipeClientProcessId`) sont documentées et échouent en fail-closed tant que la compilation/intégration native Windows n'a pas été exécutée sur `windows-latest`.
+4. **Statut Windows** : les primitives Win32 natives (`windows-sys` : `OpenProcessToken`/`TokenElevation`, `LockFileEx`, `FILE_FLAG_OPEN_REPARSE_POINT` + `GetFileInformationByHandle`, `SetConsoleMode` anti-écho, `QueryFullProcessImageNameW`, `GetSecurityInfo` kill-switch, et serveur/client Named Pipe Niveau 2 `\\.\pipe\malo-<SID>` avec DACL SDDL, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `GetNamedPipeClientProcessId` et `WaitNamedPipeW`) sont implémentées et testées sur `windows-latest`. Le broker d'interception temps réel Niveau 3 reste planifié (`malo guard daemon` Niveau 3 retourne explicitement `LevelUnavailable`).
 
 ---
 

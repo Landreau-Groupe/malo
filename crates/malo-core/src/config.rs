@@ -247,9 +247,21 @@ pub fn default_file_rules() -> Vec<FileRule> {
         .collect()
 }
 
+fn is_overly_broad_file_glob(glob: &str) -> bool {
+    let trimmed = glob.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed
+        .split('/')
+        .all(|seg| matches!(seg, "*" | "**" | "." | ""))
+}
+
 fn is_overly_broad_exclusion(excl: &str, flavor: OsPathFlavor) -> bool {
     let trimmed = excl.trim();
-    if matches!(trimmed, "/" | "~" | "**" | "*" | "." | "..") {
+    if matches!(trimmed, "/" | "~" | "**" | "*" | "." | "..")
+        || trimmed.contains(['*', '?', '[', ']'])
+    {
         return true;
     }
     let Ok(norm) = normalize_for_glob(trimmed, flavor) else {
@@ -393,6 +405,12 @@ impl MaloConfig {
         for file in &self.guard.protected_files {
             if file.glob.is_empty() || file.glob.bytes().any(|b| b == 0) {
                 return Err(MaloError::Config("glob vide ou contenant NUL".to_owned()));
+            }
+            if is_overly_broad_file_glob(&file.glob) {
+                return Err(MaloError::Config(format!(
+                    "glob trop large refusé (risque de blocage global) : '{}'",
+                    strip_unsafe_display_chars(&file.glob)
+                )));
             }
             Glob::new(&file.glob).map_err(|err| {
                 MaloError::Config(format!(
@@ -545,7 +563,7 @@ pub fn validate_ssh_target(target: &str) -> Result<()> {
         let Some((ipv6, rest)) = after_open.split_once(']') else {
             return Err(MaloError::Config("adresse IPv6 SSH mal fermée".to_owned()));
         };
-        if ipv6.is_empty() || !ipv6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(MaloError::Config("adresse IPv6 SSH invalide".to_owned()));
         }
         if rest.is_empty() {

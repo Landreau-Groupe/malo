@@ -46,7 +46,13 @@ fn validate_bin_path(raw: &str, windows_style: bool) -> Result<()> {
 pub fn linux_systemd_unit(malo_bin_path: &str) -> Result<String> {
     validate_bin_path(malo_bin_path, false)?;
     Ok(format!(
-        r#"[Unit]
+        r#"# Unité systemd Malo Niveau 3 (Linux / WSL2 — fanotify FAN_OPEN_PERM)
+# Installation manuelle après relecture :
+#   sudo install -m 0644 malo-guard.service /etc/systemd/system/malo-guard.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now malo-guard.service
+# Voir docs/INSTALL_LEVEL3.md pour la préparation de /etc/malo/malo.toml et du kill-switch.
+
+[Unit]
 Description=Malo Level 3 Guard Daemon (fanotify FAN_OPEN_PERM)
 After=local-fs.target
 
@@ -62,7 +68,7 @@ ConfigurationDirectoryMode=0755
 StateDirectory=malo
 StateDirectoryMode=0700
 RuntimeDirectory=malo
-RuntimeDirectoryMode=0755
+RuntimeDirectoryMode=0700
 
 # Confinement strict (moindre privilège)
 NoNewPrivileges=yes
@@ -95,7 +101,9 @@ WantedBy=multi-user.target
 pub fn windows_scheduled_task_script(malo_bin_path: &str) -> Result<String> {
     validate_bin_path(malo_bin_path, true)?;
     Ok(format!(
-        r#"# Script d'installation manuelle Malo Niveau 3 (Windows — sans pilote noyau tiers)
+        r#"# Script d'installation manuelle Malo Niveau 3 (Windows — modèle ACL NTFS sans pilote noyau tiers)
+# Note : l'interception temps réel Niveau 3 est active sur Linux/WSL2 (`fanotify`). Sous Windows,
+# utilisez le Niveau 2 (démon Named Pipe local) et ces commandes ACL NTFS pour durcir %ProgramData%\Malo.
 # À relire et exécuter manuellement dans une session Administrateur.
 $ErrorActionPreference = 'Stop'
 
@@ -135,6 +143,9 @@ pub fn macos_launch_daemon_plist(malo_bin_path: &str) -> Result<String> {
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Modèle LaunchDaemon macOS Niveau 3 (/Library/LaunchDaemons/local.malo.guard.plist).
+     Note : l'interception temps réel Niveau 3 est active sur Linux/WSL2 (fanotify).
+     Sous macOS, utilisez le Niveau 2 (démon Unix local) ; voir docs/INSTALL_LEVEL3.md. -->
 <plist version="1.0">
 <dict>
     <key>Label</key>

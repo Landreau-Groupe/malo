@@ -131,7 +131,9 @@ pub fn resolve_paths(
         let socket_file = runtime_dir.join("m.sock");
         #[cfg(all(unix, not(target_os = "macos")))]
         let socket_file = runtime_dir.join("malo.sock");
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let socket_file = runtime_dir.join("malo.pipe");
+        #[cfg(not(any(unix, windows)))]
         let socket_file = PathBuf::new();
 
         return Ok((

@@ -379,10 +379,13 @@ pub fn deserialize_entry_jsonl(line: &str) -> Result<AuditEntry> {
 /// # Errors
 /// Returns an error if JSON serialization fails.
 pub fn export_json(entries: &[AuditEntry]) -> Result<String> {
-    serde_json::to_string_pretty(entries).map_err(|err| MaloError::Serialization {
-        context: "export audit JSON".to_owned(),
-        detail: err.to_string(),
-    })
+    let mut out =
+        serde_json::to_string_pretty(entries).map_err(|err| MaloError::Serialization {
+            context: "export audit JSON".to_owned(),
+            detail: err.to_string(),
+        })?;
+    out.push('\n');
+    Ok(out)
 }
 
 #[must_use]

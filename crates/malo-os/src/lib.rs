@@ -491,7 +491,9 @@ pub fn resolve_app_paths(portable_flag: bool, level: SecurityLevel) -> Result<Ap
         let runtime_dir = dir.join("runtime");
         #[cfg(unix)]
         let socket_file = runtime_dir.join("malo.sock");
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let socket_file = runtime_dir.join("malo.pipe");
+        #[cfg(not(any(unix, windows)))]
         let socket_file = PathBuf::new();
 
         return Ok(AppPaths {

@@ -2666,7 +2666,10 @@ dependencies = [
  "getrandom",
  "libc",
  "malo-core",
+ "raw-window-handle",
+ "smithay-clipboard",
  "tempfile",
+ "windows-sys 0.59.0",
  "zeroize",
 ]
 
@@ -2674,10 +2677,10 @@ dependencies = [
 name = "malo-ui"
 version = "0.1.0"
 dependencies = [
- "arboard",
  "malo-core",
  "malo-ipc",
  "malo-os",
+ "raw-window-handle",
  "slint",
  "slint-build",
  "softbuffer",

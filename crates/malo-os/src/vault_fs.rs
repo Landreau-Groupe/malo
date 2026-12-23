@@ -54,7 +54,12 @@ fn check_open_fd_strict_0600(file: &std::fs::File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn check_open_fd_strict_0600(file: &std::fs::File, path: &Path) -> Result<()> {
+    crate::windows::verify_handle_regular_and_nlink1(file, path)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn check_open_fd_strict_0600(file: &std::fs::File, path: &Path) -> Result<()> {
     let meta = file
         .metadata()
@@ -75,6 +80,10 @@ fn open_nofollow_readonly(path: &Path) -> std::io::Result<std::fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        crate::windows::apply_open_reparse_flag(&mut opts);
     }
     opts.open(path)
 }
@@ -193,7 +202,7 @@ pub fn save_vault_atomic(vault_path: &Path, vault: &VaultFile) -> Result<()> {
 
 /// Exclusive lock guard on `.vault.lock` preventing lost updates across concurrent CLI / GUI calls.
 pub struct VaultLock {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     file: std::fs::File,
 }
 
@@ -205,6 +214,13 @@ impl Drop for VaultLock {
         unsafe {
             let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for VaultLock {
+    fn drop(&mut self) {
+        crate::windows::unlock_file_exclusive(&self.file);
     }
 }
 
@@ -250,7 +266,21 @@ fn lock_named_in_dir(parent: &Path, lock_name: &str) -> Result<VaultLock> {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let lock_path = parent.join(lock_name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        crate::windows::apply_open_reparse_flag(&mut opts);
+        let file = opts
+            .open(&lock_path)
+            .map_err(|err| MaloError::io(format!("ouverture {lock_name}"), err))?;
+        crate::windows::verify_handle_regular_and_nlink1(&file, &lock_path)?;
+        crate::windows::lock_file_exclusive(&file)?;
+        Ok(VaultLock { file })
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (parent, lock_name);
         Ok(VaultLock {})
@@ -351,7 +381,13 @@ pub fn read_secret_from_stdin(from_pipe: bool) -> Result<Zeroizing<String>> {
     } else {
         Some(TermiosEchoGuard::disable_echo(libc::STDIN_FILENO)?)
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let _echo_guard = if from_pipe {
+        None
+    } else {
+        Some(crate::windows::ConsoleEchoGuard::disable_echo()?)
+    };
+    #[cfg(not(any(unix, windows)))]
     if !from_pipe {
         return Err(MaloError::Vault(
             "saisie terminal masquée non prise en charge sur cette plateforme ; utilisez --from-stdin, `malo vault request` ou `malo gui`".to_owned(),
@@ -381,7 +417,7 @@ pub fn read_secret_from_stdin(from_pipe: bool) -> Result<Zeroizing<String>> {
                 }
                 return Err(MaloError::io("lecture secret stdin", err));
             }
-            if n == 0 || byte[0] == b'\n' {
+            if n == 0 || (!from_pipe && byte[0] == b'\n') {
                 break;
             }
             if raw.len() >= cap {
@@ -401,7 +437,7 @@ pub fn read_secret_from_stdin(from_pipe: bool) -> Result<Zeroizing<String>> {
             let n = handle
                 .read(&mut byte)
                 .map_err(|err| MaloError::io("lecture secret stdin", err))?;
-            if n == 0 || byte[0] == b'\n' {
+            if n == 0 || (!from_pipe && byte[0] == b'\n') {
                 break;
             }
             if raw.len() >= cap {
@@ -413,7 +449,10 @@ pub fn read_secret_from_stdin(from_pipe: bool) -> Result<Zeroizing<String>> {
         }
     }
 
-    while raw.last() == Some(&b'\r') {
+    if raw.last() == Some(&b'\n') {
+        let _ = raw.pop();
+    }
+    if raw.last() == Some(&b'\r') {
         let _ = raw.pop();
     }
     let bytes_owned = std::mem::take(&mut *raw);

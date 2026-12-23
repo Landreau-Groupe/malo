@@ -1,10 +1,11 @@
 import { ScrollView, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { MaloIcon, MaloStatusIcon } from "mascot.slint";
+import { MaloIcon } from "mascot.slint";
 import {
     TwBadge,
     TwCard,
     TwInput,
+    TwSegmented3,
     DangerButton,
     PrimaryButton,
     SecondaryButton,
@@ -34,10 +35,10 @@ export component ApprovalPopupWindow inherits Window {
     callback decide-allow-ttl();
 
     title: "Malo — Approbation requise";
-    preferred-width: 560px;
-    preferred-height: 510px;
-    min-width: 510px;
-    min-height: 460px;
+    preferred-width: 580px;
+    preferred-height: 520px;
+    min-width: 540px;
+    min-height: 490px;
     always-on-top: true;
     background: Theme.bg;
     forward-focus: deny-btn;
@@ -59,7 +60,7 @@ export component ApprovalPopupWindow inherits Window {
 
         VerticalLayout {
             padding: 20px;
-            spacing: 14px;
+            spacing: 12px;
 
             // Header
             HorizontalLayout {
@@ -116,8 +117,8 @@ export component ApprovalPopupWindow inherits Window {
                         }
                     }
                     Text {
-                        text: root.caller-meta;
-                        color: Theme.text-muted;
+                        text: root.caller-meta + " · refus auto dans " + root.remaining-seconds + " s";
+                        color: root.remaining-seconds <= 5 ? Theme.danger-fg : Theme.text-muted;
                         font-size: 12px;
                         overflow: elide;
                     }
@@ -136,17 +137,18 @@ export component ApprovalPopupWindow inherits Window {
                     height: 4px;
                     width: parent.width * max(0.0, min(1.0, root.remaining-ratio));
                     border-radius: 2px;
-                    background: root.remaining-seconds <= 5 ? Theme.danger-solid : Theme.primary-bg;
+                    background: root.remaining-seconds <= 5 ? Theme.danger-solid : Theme.accent;
                 }
             }
 
             // Authoritative target & commands
             TwCard {
                 vertical-stretch: 1;
-                min-height: 155px;
+                min-height: 110px;
                 ScrollView {
                     VerticalLayout {
                         width: parent.visible-width;
+                        alignment: start;
                         padding: 14px;
                         spacing: 8px;
 
@@ -176,6 +178,7 @@ export component ApprovalPopupWindow inherits Window {
                             border-color: Theme.border-subtle;
                             VerticalLayout {
                                 padding: 10px;
+                                alignment: start;
                                 Text {
                                     text: root.commands-text;
                                     color: Theme.text;
@@ -217,7 +220,7 @@ export component ApprovalPopupWindow inherits Window {
                 vertical-stretch: 0;
                 spacing: 6px;
                 Text {
-                    text: "Motif de refus (optionnel) — refus automatique dans " + root.remaining-seconds + " s";
+                    text: "Motif de refus (optionnel) · Échap pour refuser";
                     color: Theme.text-muted;
                     font-size: 11.5px;
                     height: 16px;
@@ -276,20 +279,21 @@ export component SecretPromptWindow inherits Window {
     callback decide-deny(string);
     callback decide-use-once(string);
     callback decide-save-and-use(string);
+    callback validate-live(string);
 
     title: "Malo — Saisie sécurisée d'un secret";
     preferred-width: 580px;
-    preferred-height: 590px;
-    min-width: 520px;
-    min-height: 530px;
+    preferred-height: 600px;
+    min-width: 540px;
+    min-height: 560px;
     always-on-top: true;
     background: Theme.bg;
-    forward-focus: secret-deny-btn;
+    forward-focus: secret-field;
 
     init => {
         root.dark-mode = Palette.color-scheme == ColorScheme.dark;
         Theme.dark-mode = root.dark-mode;
-        secret-deny-btn.focus();
+        secret-field.focus();
     }
 
     FocusScope {
@@ -312,7 +316,21 @@ export component SecretPromptWindow inherits Window {
 
                 VerticalLayout {
                     alignment: center;
-                    MaloStatusIcon { state: "question"; box-size: 40px; }
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: Theme.radius-md;
+                        background: Theme.accent-bg;
+                        border-width: 1px;
+                        border-color: Theme.accent-border;
+                        MaloIcon {
+                            x: 11px;
+                            y: 11px;
+                            name: "vault";
+                            size: 18px;
+                            tint: Theme.accent-fg;
+                        }
+                    }
                 }
 
                 VerticalLayout {
@@ -341,8 +359,8 @@ export component SecretPromptWindow inherits Window {
                         }
                     }
                     Text {
-                        text: root.caller-meta;
-                        color: Theme.text-muted;
+                        text: root.caller-meta + " · refus auto dans " + root.remaining-seconds + " s";
+                        color: root.remaining-seconds <= 5 ? Theme.danger-fg : Theme.text-muted;
                         font-size: 12px;
                         overflow: elide;
                     }
@@ -361,17 +379,18 @@ export component SecretPromptWindow inherits Window {
                     height: 4px;
                     width: parent.width * max(0.0, min(1.0, root.remaining-ratio));
                     border-radius: 2px;
-                    background: root.remaining-seconds <= 10 ? Theme.danger-solid : Theme.accent;
+                    background: root.remaining-seconds <= 5 ? Theme.danger-solid : Theme.accent;
                 }
             }
 
             // Target & blind-injection context
             TwCard {
                 vertical-stretch: 1;
-                min-height: 175px;
+                min-height: 110px;
                 ScrollView {
                     VerticalLayout {
                         width: parent.visible-width;
+                        alignment: start;
                         padding: 14px;
                         spacing: 8px;
 
@@ -387,6 +406,7 @@ export component SecretPromptWindow inherits Window {
                                 overflow: elide;
                             }
                             TwBadge {
+                                max-width: 220px;
                                 text: "$" + root.env-var;
                                 fg: Theme.accent-fg;
                                 bg: Theme.accent-bg;
@@ -409,6 +429,7 @@ export component SecretPromptWindow inherits Window {
                             border-color: Theme.border-subtle;
                             VerticalLayout {
                                 padding: 10px;
+                                alignment: start;
                                 spacing: 4px;
                                 Text {
                                     text: "COMMANDE DESTINATAIRE (INJECTION AVEUGLE)";
@@ -459,24 +480,24 @@ export component SecretPromptWindow inherits Window {
                 }
             }
 
-            // Masked secret input
+            // Masked secret input (focused directly for instant Ctrl/Cmd+V; Escape always denies)
             VerticalLayout {
                 vertical-stretch: 0;
                 spacing: 6px;
                 Text {
-                    text: "Valeur du secret (masquée · Ctrl/Cmd+V)";
+                    text: "Valeur du secret (masquée · Ctrl/Cmd+V · Échap pour refuser)";
                     color: Theme.text;
                     font-size: 12.5px;
                     font-weight: 600;
                     height: 18px;
                 }
-                TwInput {
+                secret-field := TwInput {
                     text <=> root.secret-input;
                     input-type: password;
                     placeholder: "Collez le mot de passe, la clé API ou le token...";
-                    edited => { root.error-text = ""; }
+                    edited(val) => { root.validate-live(val); }
                     accepted => {
-                        if (root.allow-enabled && root.secret-input != "") {
+                        if (root.allow-enabled && root.secret-input != "" && root.error-text == "") {
                             if (root.allow-save) {
                                 root.decide-save-and-use(root.secret-input);
                             } else if (root.allow-use-once) {
@@ -502,12 +523,12 @@ export component SecretPromptWindow inherits Window {
 
                 if root.allow-use-once: SecondaryButton {
                     text: "Utiliser une fois";
-                    enabled: root.allow-enabled && root.secret-input != "";
+                    enabled: root.allow-enabled && root.secret-input != "" && root.error-text == "";
                     clicked => { root.decide-use-once(root.secret-input); }
                 }
                 if root.allow-save: PrimaryButton {
                     text: "Enregistrer et utiliser";
-                    enabled: root.allow-enabled && root.secret-input != "";
+                    enabled: root.allow-enabled && root.secret-input != "" && root.error-text == "";
                     clicked => { root.decide-save-and-use(root.secret-input); }
                 }
                 secret-deny-btn := DangerButton {
@@ -525,7 +546,7 @@ export component SecretPromptWindow inherits Window {
                 vertical-stretch: 0;
                 spacing: 6px;
                 Text {
-                    text: "Motif de refus (optionnel) — refus automatique dans " + root.remaining-seconds + " s";
+                    text: "Motif de refus (optionnel)";
                     color: Theme.text-muted;
                     font-size: 11.5px;
                     height: 16px;
@@ -537,6 +558,315 @@ export component SecretPromptWindow inherits Window {
                         root.secret-input = "";
                         root.decide-deny(root.refusal-reason);
                     }
+                }
+            }
+        }
+    }
+}
+
+export component SshHostPromptWindow inherits Window {
+    in property <string> host-alias: "";
+    in property <bool> has-caller-suggested-target: false;
+    in property <string> command-preview: "";
+    in property <string> caller-meta: "";
+    in property <string> caller-cmd: "";
+    in property <string> reason-unverified: "";
+    in property <float> remaining-ratio: 1.0;
+    in property <int> remaining-seconds: 60;
+    in property <bool> allow-enabled: false;
+    in-out property <bool> dark-mode: false;
+    changed dark-mode => { Theme.dark-mode = root.dark-mode; }
+    in-out property <int> env-index: 0;
+    in-out property <string> target-input: "";
+    in-out property <string> refusal-reason: "";
+    in-out property <string> error-text: "";
+
+    callback decide-deny(string);
+    callback decide-save-host(int, string);
+    callback validate-target(string);
+
+    title: "Malo — Enregistrement d'un hôte SSH";
+    preferred-width: 580px;
+    preferred-height: 630px;
+    min-width: 540px;
+    min-height: 590px;
+    always-on-top: true;
+    background: Theme.bg;
+    forward-focus: ssh-deny-btn;
+
+    init => {
+        root.dark-mode = Palette.color-scheme == ColorScheme.dark;
+        Theme.dark-mode = root.dark-mode;
+        ssh-deny-btn.focus();
+    }
+
+    FocusScope {
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.decide-deny(root.refusal-reason);
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            // Header
+            HorizontalLayout {
+                spacing: 12px;
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: Theme.radius-md;
+                        background: Theme.accent-bg;
+                        border-width: 1px;
+                        border-color: Theme.accent-border;
+                        MaloIcon {
+                            x: 11px;
+                            y: 11px;
+                            name: "ssh";
+                            size: 18px;
+                            tint: Theme.accent-fg;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 3px;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Text {
+                            text: "Nouvel hôte SSH demandé";
+                            color: Theme.text;
+                            font-size: 15.5px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            TwBadge {
+                                max-width: 220px;
+                                text: root.host-alias;
+                                fg: Theme.accent-fg;
+                                bg: Theme.accent-bg;
+                                stroke: Theme.accent-border;
+                            }
+                        }
+                    }
+                    Text {
+                        text: root.caller-meta + " · refus auto dans " + root.remaining-seconds + " s";
+                        color: root.remaining-seconds <= 5 ? Theme.danger-fg : Theme.text-muted;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // Countdown bar
+            Rectangle {
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.surface-muted;
+                clip: true;
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    height: 4px;
+                    width: parent.width * max(0.0, min(1.0, root.remaining-ratio));
+                    border-radius: 2px;
+                    background: root.remaining-seconds <= 5 ? Theme.danger-solid : Theme.accent;
+                }
+            }
+
+            // Context card
+            TwCard {
+                vertical-stretch: 1;
+                min-height: 110px;
+                ScrollView {
+                    VerticalLayout {
+                        width: parent.visible-width;
+                        alignment: start;
+                        padding: 14px;
+                        spacing: 8px;
+
+                        Text {
+                            text: "Cet alias SSH n'est pas encore déclaré dans malo.toml. Vérifiez la cible avant de l'enregistrer ; aucune commande ne sera exécutée sans une approbation explicite distincte.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+
+                        if root.env-index == 2: Rectangle {
+                            border-radius: Theme.radius-sm;
+                            background: Theme.danger-bg;
+                            border-width: 1px;
+                            border-color: Theme.danger-border;
+                            VerticalLayout {
+                                padding: 8px;
+                                Text {
+                                    text: "Profil PROD : cet hôte sera enregistré, mais toute commande en attente restera bloquée par défaut.";
+                                    color: Theme.danger-fg;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.command-preview != "": Rectangle {
+                            border-radius: Theme.radius-sm;
+                            background: Theme.surface-muted;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            VerticalLayout {
+                                padding: 10px;
+                                alignment: start;
+                                spacing: 4px;
+                                Text {
+                                    text: "COMMANDE(S) EN ATTENTE D'APPROBATION";
+                                    color: Theme.text-muted;
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: root.command-preview;
+                                    color: Theme.text;
+                                    font-size: 12.5px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.caller-cmd != "": Text {
+                            text: "Appelant (non fiable) : " + root.caller-cmd;
+                            color: Theme.text-muted;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+
+            // Unverified caller declaration
+            if root.reason-unverified != "": Rectangle {
+                border-radius: Theme.radius-md;
+                background: Theme.warning-bg;
+                border-width: 1px;
+                border-color: Theme.warning-border;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 4px;
+                    Text {
+                        text: "DÉCLARATION DE L'APPELANT — NON VÉRIFIÉE";
+                        color: Theme.warning-fg;
+                        font-size: 10.5px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.reason-unverified;
+                        color: Theme.text;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Environment + Target inputs
+            VerticalLayout {
+                vertical-stretch: 0;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: "Environnement";
+                        color: Theme.text;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    TwSegmented3 {
+                        opt0: "dev";
+                        opt1: "staging";
+                        opt2: "prod";
+                        current-index <=> root.env-index;
+                    }
+                }
+
+                Text {
+                    text: "Cible SSH ([user@]hôte[:port] ou [user@][ipv6][:port])";
+                    color: Theme.text;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    height: 18px;
+                }
+                if root.has-caller-suggested-target: Text {
+                    text: "Suggestion pré-remplie par l'appelant (non vérifiée) — contrôlez l'adresse avant validation.";
+                    color: Theme.warning-fg;
+                    font-size: 11px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                TwInput {
+                    text <=> root.target-input;
+                    placeholder: "Ex. deploy@dev.exemple.internal:2222";
+                    edited(val) => { root.validate-target(val); }
+                    accepted => {
+                        if (root.allow-enabled && root.target-input != "" && root.error-text == "") {
+                            root.decide-save-host(root.env-index, root.target-input);
+                        }
+                    }
+                }
+                if root.error-text != "": Text {
+                    text: root.error-text;
+                    color: Theme.danger-fg;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+            }
+
+            // Primary actions placed right after target input
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: 8px;
+                alignment: end;
+
+                PrimaryButton {
+                    text: "Enregistrer l'hôte";
+                    enabled: root.allow-enabled && root.target-input != "" && root.error-text == "";
+                    clicked => { root.decide-save-host(root.env-index, root.target-input); }
+                }
+                ssh-deny-btn := DangerButton {
+                    text: "Refuser (défaut)";
+                    emphasized: true;
+                    clicked => { root.decide-deny(root.refusal-reason); }
+                }
+            }
+
+            // Optional refusal reason below actions
+            VerticalLayout {
+                vertical-stretch: 0;
+                spacing: 6px;
+                Text {
+                    text: "Motif de refus (optionnel) · Échap pour refuser";
+                    color: Theme.text-muted;
+                    font-size: 11.5px;
+                    height: 16px;
+                }
+                TwInput {
+                    text <=> root.refusal-reason;
+                    placeholder: "Ex. serveur non reconnu ou accès interdit";
+                    accepted => { root.decide-deny(root.refusal-reason); }
                 }
             }
         }

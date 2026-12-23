@@ -12,7 +12,7 @@ use malo_core::config::{
 };
 use malo_core::error::{MaloError, Result};
 use malo_core::init::{InitProfile, TargetKind, apply_init_with, plan_init};
-use malo_core::ipc_proto::{ApprovalDecision, SecretPromptDecision};
+use malo_core::ipc_proto::{ApprovalDecision, SecretPromptDecision, SshHostPromptDecision};
 use malo_core::levels::{SecurityLevel, preview_transition};
 use malo_core::paths::OsPathFlavor;
 use malo_core::policy::{GuardPolicy, PolicyDecision};
@@ -21,7 +21,7 @@ use malo_core::ssh::{SshFilterOutcome, evaluate_ssh_request};
 use malo_core::vault::{SecretKind, VaultFile};
 use malo_os::fs_safe::{
     append_audit_entry, read_regular_bounded, validate_secure_regular_file, verify_audit_files,
-    write_atomic_nofollow,
+    write_atomic_nofollow, write_repo_file_atomic_nofollow,
 };
 use malo_os::vault_fs::{load_or_create_vault_key, load_vault_strict, mutate_vault_locked};
 use malo_os::{AppPaths, PlatformInfo};
@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::popup::ActivePopup;
 use crate::secret_popup::ActiveSecretPopup;
+use crate::ssh_host_popup::ActiveSshHostPopup;
 use crate::{AuditRow, FindingRow, HostRow, MaloMainWindow, RuleRow, SecretRow};
 
 const MAX_DISPLAY_AUDIT_ROWS: usize = 100;
@@ -85,13 +86,30 @@ fn secret_prompt_decision_fr(dec: SecretPromptDecision) -> &'static str {
     }
 }
 
+fn risk_label_fr(risk: AuditRisk) -> &'static str {
+    match risk {
+        AuditRisk::Low => "Faible",
+        AuditRisk::Medium => "Moyen",
+        AuditRisk::High => "Élevé",
+    }
+}
+
+fn secret_kind_index(kind: SecretKind) -> i32 {
+    match kind {
+        SecretKind::ApiKey => 0,
+        SecretKind::Token => 1,
+        SecretKind::Password => 2,
+        SecretKind::Generic => 3,
+    }
+}
+
 fn audit_entry_to_row(e: &AuditEntry) -> AuditRow {
     AuditRow {
         seq: e.seq.to_string().into(),
         time: strip_unsafe_display_chars(&e.timestamp).into(),
         category: category_label_fr(e.category).into(),
         decision: decision_label_fr(e.decision).into(),
-        risk: e.risk.as_str().into(),
+        risk: risk_label_fr(e.risk).into(),
         target: strip_unsafe_display_chars(&e.target).into(),
         detail: strip_unsafe_display_chars(&e.detail).into(),
     }
@@ -100,6 +118,7 @@ fn audit_entry_to_row(e: &AuditEntry) -> AuditRow {
 enum ActiveModal {
     Approval { _popup: ActivePopup },
     SecretPrompt { _popup: ActiveSecretPopup },
+    SshHostPrompt { _popup: ActiveSshHostPopup },
 }
 
 struct UiState {
@@ -355,6 +374,7 @@ impl UiState {
             .map(|e| SecretRow {
                 name: strip_unsafe_display_chars(&e.name).into(),
                 kind: e.kind.label_fr().into(),
+                kind_index: secret_kind_index(e.kind),
                 env_var: strip_unsafe_display_chars(&e.env_var_default).into(),
                 description: strip_unsafe_display_chars(&e.description).into(),
                 fingerprint: strip_unsafe_display_chars(&e.fingerprint).into(),
@@ -410,9 +430,9 @@ fn apply_snapshot(ui: &MaloMainWindow, snap: ViewSnapshot) {
     ui.set_level_label(snap.level_label.into());
     ui.set_mode_label(
         if snap.portable {
-            "Mode portable (local)"
+            "Stockage local (portable)"
         } else {
-            "Mode standard OS"
+            "Stockage standard OS"
         }
         .into(),
     );
@@ -441,19 +461,19 @@ fn format_level_preview(from: SecurityLevel, to: SecurityLevel) -> String {
     if !preview.automatic_changes.is_empty() {
         lines.push("\nChangements automatiques :".to_owned());
         for c in preview.automatic_changes {
-            lines.push(format!("  • {c}"));
+            lines.push(format!("  • {}", c.replace('`', "")));
         }
     }
     if !preview.manual_steps.is_empty() {
         lines.push("\nÉtapes manuelles requises (aucune élévation auto) :".to_owned());
         for s in preview.manual_steps {
-            lines.push(format!("  • {s}"));
+            lines.push(format!("  • {}", s.replace('`', "")));
         }
     }
     if !preview.warnings.is_empty() {
         lines.push("\nAvertissements :".to_owned());
         for w in preview.warnings {
-            lines.push(format!("  ⚠ {w}"));
+            lines.push(format!("  ! {}", w.replace('`', "")));
         }
     }
     lines.join("\n")
@@ -771,6 +791,24 @@ fn wire_guard_add_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
         let lbl = label.trim().to_owned();
         let (msg, clear_inputs, snap) = {
             let mut s = st.borrow_mut();
+            let duplicate = if is_glob {
+                s.config.guard.protected_files.iter().any(|f| f.glob == val)
+            } else {
+                s.config.guard.protected_dirs.iter().any(|d| d.path == val)
+            };
+            if duplicate {
+                let msg = format!(
+                    "Règle déjà présente : '{}'.",
+                    strip_unsafe_display_chars(&val)
+                );
+                let snap = s.build_snapshot();
+                drop(s);
+                if let Some(w) = weak.upgrade() {
+                    w.set_status_banner(msg.into());
+                    apply_snapshot(&w, snap);
+                }
+                return;
+            }
             let detail = format!(
                 "ajout règle {} '{}'",
                 if is_glob { "glob" } else { "dossier" },
@@ -878,7 +916,7 @@ fn wire_guard_test_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
     let weak = ui.as_weak();
     let st = Rc::clone(state);
     ui.on_test_guard_rule(move |raw_path, is_write| {
-        let (verdict, is_protected) = {
+        let (verdict, status_code) = {
             let s = st.borrow();
             let action = if is_write {
                 AccessKind::Write
@@ -886,36 +924,46 @@ fn wire_guard_test_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                 AccessKind::Read
             };
             match GuardPolicy::compile(&s.config, &s.paths.config_dir, &[], s.flavor) {
-                Err(err) => (format!("Erreur config : {}", safe_err(&err)), true),
+                Err(err) => (format!("Erreur config : {}", safe_err(&err)), 2),
                 Ok(policy) => match policy.evaluate(Path::new(raw_path.trim()), action) {
                     PolicyDecision::Protected {
-                        rule_label, strict, ..
-                    } => (
-                        format!(
-                            "PROTÉGÉ ({}) · règle : {}",
-                            if strict { "strict" } else { "TTL" },
-                            strip_unsafe_display_chars(&rule_label)
-                        ),
-                        true,
-                    ),
+                        rule_label,
+                        strict,
+                        canonical_path,
+                        ..
+                    } => {
+                        let shown_rule = if rule_label.trim().is_empty() {
+                            canonical_path
+                        } else {
+                            rule_label
+                        };
+                        (
+                            format!(
+                                "ACCÈS PROTÉGÉ ({}, approbation requise) · règle : {}",
+                                if strict { "strict" } else { "TTL" },
+                                strip_unsafe_display_chars(&shown_rule)
+                            ),
+                            1,
+                        )
+                    }
                     PolicyDecision::DenyError { reason } => (
                         format!("REFUS : {}", strip_unsafe_display_chars(&reason)),
-                        true,
+                        2,
                     ),
                     PolicyDecision::Excluded { reason } => (
                         format!("EXCLU : {}", strip_unsafe_display_chars(&reason)),
-                        false,
+                        0,
                     ),
                     PolicyDecision::Allow { reason } => (
                         format!("AUTORISÉ : {}", strip_unsafe_display_chars(&reason)),
-                        false,
+                        0,
                     ),
                 },
             }
         };
         if let Some(w) = weak.upgrade() {
             w.set_rule_test_verdict(verdict.into());
-            w.set_rule_test_protected(is_protected);
+            w.set_rule_test_status(status_code);
         }
     });
 }
@@ -999,6 +1047,67 @@ fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
     });
 
     wire_ssh_simulate_callback(ui, state);
+    wire_ssh_host_prompt_demo_callback(ui, state);
+}
+
+fn wire_ssh_host_prompt_demo_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_trigger_ssh_host_prompt_demo(move || {
+        let has_gui = st.borrow().has_gui_session;
+        let req = match crate::ssh_host_popup::demo_ssh_host_prompt_request() {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(w) = weak.upgrade() {
+                    w.set_status_banner(
+                        format!("Erreur pop-up hôte SSH : {}", safe_err(&err)).into(),
+                    );
+                }
+                return;
+            }
+        };
+        let dark_mode = weak.upgrade().map(|w| w.get_dark_mode());
+        let weak_done = weak.clone();
+        let st_done = Rc::clone(&st);
+        match crate::ssh_host_popup::show_ssh_host_prompt_nonblocking(
+            &req,
+            has_gui,
+            dark_mode,
+            move |resp| {
+                let msg = match resp.decision {
+                    SshHostPromptDecision::Deny => {
+                        let reason = if resp.human_reason.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", strip_unsafe_display_chars(&resp.human_reason))
+                        };
+                        format!("Simulation demande hôte SSH : Refusé{reason}")
+                    }
+                    SshHostPromptDecision::SaveHost => format!(
+                        "Simulation demande hôte SSH : '{}' [{}] -> {} (non persisté en mode démo)",
+                        strip_unsafe_display_chars(&resp.alias),
+                        resp.environment.as_str(),
+                        strip_unsafe_display_chars(&resp.target)
+                    ),
+                };
+                st_done.borrow_mut().active_popup = None;
+                if let Some(w) = weak_done.upgrade() {
+                    w.set_status_banner(msg.into());
+                }
+            },
+        ) {
+            Ok(handle) => {
+                st.borrow_mut().active_popup = Some(ActiveModal::SshHostPrompt { _popup: handle });
+            }
+            Err(err) => {
+                if let Some(w) = weak.upgrade() {
+                    w.set_status_banner(
+                        format!("Pop-up hôte SSH impossible : {}", safe_err(&err)).into(),
+                    );
+                }
+            }
+        }
+    });
 }
 
 fn wire_ssh_simulate_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
@@ -1044,20 +1153,27 @@ fn wire_gov_preview_callback(ui: &MaloMainWindow) {
         } else {
             InitProfile::Standard
         };
-        let msg = match plan_init(Path::new(repo.trim()), &TargetKind::all(), profile, false) {
-            Ok(plan) => {
-                let files: Vec<String> = plan.writes.iter().map(|w| w.rel_path.clone()).collect();
-                format!(
-                    "Dry-run : {} stack(s), {} fichier(s) planifié(s) : {}",
-                    plan.stacks.len(),
-                    files.len(),
-                    files.join(", ")
-                )
-            }
-            Err(err) => format!("Erreur prévisualisation : {}", safe_err(&err)),
-        };
+        let (msg, level) =
+            match plan_init(Path::new(repo.trim()), &TargetKind::all(), profile, false) {
+                Ok(plan) => {
+                    let files: Vec<String> =
+                        plan.writes.iter().map(|w| w.rel_path.clone()).collect();
+                    (
+                        format!(
+                            "Dry-run : {} stack(s), {} fichier(s) planifié(s) : {}",
+                            plan.stacks.len(),
+                            files.len(),
+                            files.join(", ")
+                        ),
+                        0,
+                    )
+                }
+                Err(err) => (format!("Erreur prévisualisation : {}", safe_err(&err)), 2),
+            };
         if let Some(w) = weak.upgrade() {
             w.set_gov_summary(msg.into());
+            w.set_gov_summary_level(level);
+            w.set_check_findings(ModelRc::new(VecModel::from(Vec::<FindingRow>::new())));
         }
     });
 }
@@ -1071,45 +1187,54 @@ fn wire_gov_apply_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
         } else {
             InitProfile::Standard
         };
-        let (msg, snap) = {
+        let (msg, level, snap) = {
             let mut s = st.borrow_mut();
-            let msg = match plan_init(Path::new(repo.trim()), &TargetKind::all(), profile, false)
-                .and_then(|plan| {
-                    let count = plan.writes.len();
-                    apply_init_with(&plan, write_atomic_nofollow)?;
-                    Ok(count)
-                }) {
-                Ok(count) => {
-                    let audit_res = append_audit_entry(
-                        &s.paths.audit_file,
-                        &s.paths.audit_anchor_file,
-                        &AuditEventInput {
-                            category: AuditCategory::Init,
-                            action: "init_sync",
-                            decision: AuditDecision::Info,
-                            target: repo.trim(),
-                            actor: "gui",
-                            risk: AuditRisk::Low,
-                            detail: "synchronisation gouvernance multi-IA",
-                        },
-                    );
-                    s.reload_audit_cache();
-                    match audit_res {
-                        Ok(_) => format!(
-                            "{count} fichier(s) de gouvernance synchronisé(s) et scellé(s)."
-                        ),
-                        Err(err) => format!(
-                            "{count} fichier(s) synchronisé(s) — ALERTE audit : {}",
-                            safe_err(&err)
-                        ),
+            let (msg, level) =
+                match plan_init(Path::new(repo.trim()), &TargetKind::all(), profile, false)
+                    .and_then(|plan| {
+                        let count = plan.writes.len();
+                        apply_init_with(&plan, write_repo_file_atomic_nofollow)?;
+                        Ok(count)
+                    }) {
+                    Ok(count) => {
+                        let audit_res = append_audit_entry(
+                            &s.paths.audit_file,
+                            &s.paths.audit_anchor_file,
+                            &AuditEventInput {
+                                category: AuditCategory::Init,
+                                action: "init_sync",
+                                decision: AuditDecision::Info,
+                                target: repo.trim(),
+                                actor: "gui",
+                                risk: AuditRisk::Low,
+                                detail: "synchronisation gouvernance multi-IA",
+                            },
+                        );
+                        s.reload_audit_cache();
+                        match audit_res {
+                            Ok(_) => (
+                                format!(
+                                    "{count} fichier(s) de gouvernance synchronisé(s) et scellé(s)."
+                                ),
+                                0,
+                            ),
+                            Err(err) => (
+                                format!(
+                                    "{count} fichier(s) synchronisé(s) — ALERTE audit : {}",
+                                    safe_err(&err)
+                                ),
+                                1,
+                            ),
+                        }
                     }
-                }
-                Err(err) => format!("Échec init : {}", safe_err(&err)),
-            };
-            (msg, s.build_snapshot())
+                    Err(err) => (format!("Échec init : {}", safe_err(&err)), 2),
+                };
+            (msg, level, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
             w.set_gov_summary(msg.into());
+            w.set_gov_summary_level(level);
+            w.set_check_findings(ModelRc::new(VecModel::from(Vec::<FindingRow>::new())));
             apply_snapshot(&w, snap);
         }
     });
@@ -1150,8 +1275,10 @@ fn wire_gov_check_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                 } else {
                     "alert"
                 };
+                let summary_level = i32::from(!report.findings.is_empty());
                 if let Some(w) = weak.upgrade() {
                     w.set_gov_summary(summary.into());
+                    w.set_gov_summary_level(summary_level);
                     w.set_check_findings(ModelRc::new(VecModel::from(rows)));
                     w.set_mascot_state(next_mascot.into());
                 }
@@ -1159,6 +1286,7 @@ fn wire_gov_check_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             Err(err) => {
                 if let Some(w) = weak.upgrade() {
                     w.set_gov_summary(format!("Erreur check : {}", safe_err(&err)).into());
+                    w.set_gov_summary_level(2);
                     w.set_check_findings(ModelRc::new(VecModel::from(Vec::<FindingRow>::new())));
                 }
             }
@@ -1197,7 +1325,7 @@ fn wire_audit_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
     let weak = ui.as_weak();
     let st = Rc::clone(state);
     ui.on_export_audit(move |fmt| {
-        let (msg, snap) = {
+        let (msg, is_err, snap) = {
             let mut s = st.borrow_mut();
             s.reload_audit_cache();
             let ext = if fmt == "csv" { "csv" } else { "json" };
@@ -1213,7 +1341,7 @@ fn wire_audit_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             } else {
                 "ATTENTION : chaîne altérée/invalide"
             };
-            let msg = match content_res
+            let (msg, is_err) = match content_res
                 .and_then(|data| write_atomic_nofollow(&export_path, &data, false))
             {
                 Ok(()) => {
@@ -1241,17 +1369,21 @@ fn wire_audit_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                             format!(" — ALERTE audit : {}", safe_err(&e))
                         }
                     };
-                    format!(
-                        "Exporté ({exported_count} entrée(s), {integrity_note}) : {}{warn}",
-                        strip_unsafe_display_chars(&export_path.display().to_string())
+                    (
+                        format!(
+                            "Exporté ({exported_count} entrée(s), {integrity_note}) : {}{warn}",
+                            strip_unsafe_display_chars(&export_path.display().to_string())
+                        ),
+                        false,
                     )
                 }
-                Err(err) => format!("Erreur export : {}", safe_err(&err)),
+                Err(err) => (format!("Erreur export : {}", safe_err(&err)), true),
             };
-            (msg, s.build_snapshot())
+            (msg, is_err, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
             w.set_audit_export_msg(msg.into());
+            w.set_audit_export_error(is_err);
             apply_snapshot(&w, snap);
         }
     });
@@ -1298,6 +1430,8 @@ fn wire_settings_level_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState
                 "Niveau 3 requiert élévation manuelle : exécutez `malo level script` (cf. docs/INSTALL_LEVEL3.md). Aucune élévation silencieuse.".to_owned()
             } else if prev == SecurityLevel::SystemShield {
                 "Rétrogradation depuis le Niveau 3 refusée dans l'UI : suivez la procédure de retour arrière de docs/INSTALL_LEVEL3.md.".to_owned()
+            } else if prev == target {
+                format!("Déjà au Niveau {} ({}).", target.as_u8(), target.label_fr())
             } else {
                 s.config.security_level = target;
                 let detail = format!("transition niveau {} -> {}", prev.as_u8(), target.as_u8());
@@ -1320,6 +1454,7 @@ fn wire_settings_level_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState
         };
         if let Some(w) = weak.upgrade() {
             w.set_status_banner(msg.into());
+            w.set_selected_preview_level(lvl);
             w.set_level_preview_text(refreshed_preview.into());
             apply_snapshot(&w, snap);
         }

@@ -29,11 +29,13 @@ pub fn run_doctor(ctx: &AppContext) -> i32 {
         }
     );
     println!(
-        "  [OK] Mode : {} · niveau {} ({})",
+        "  [OK] Stockage : {} · niveau {} ({})",
         if ctx.paths.portable {
-            "portable"
+            "portable (dossier exécutable)"
+        } else if ctx.config_override.is_some() {
+            "config explicite (--config)"
         } else {
-            "installé OS"
+            "standard OS"
         },
         ctx.config.security_level.as_u8(),
         ctx.config.security_level.label_fr()
@@ -126,16 +128,34 @@ fn check_killswitch_and_audit(ctx: &AppContext) -> usize {
         &ctx.paths.audit_anchor_file,
     ) {
         Ok(audit) if audit.ok => {
-            println!(
-                "  [OK] Journal d'audit (segment actif) : chaîne vérifiée ({} entrée(s))",
-                audit.entries_checked
-            );
+            let cfg_exists = std::fs::symlink_metadata(&ctx.paths.config_file).is_ok();
+            let audit_exists = std::fs::symlink_metadata(&ctx.paths.audit_file).is_ok();
+            if cfg_exists
+                && !audit_exists
+                && ctx.config.security_level != malo_core::levels::SecurityLevel::Portable
+            {
+                warnings = warnings.saturating_add(1);
+                println!(
+                    "  [ALERTE] Journal d'audit absent alors que le niveau {} est actif ({})",
+                    ctx.config.security_level.as_u8(),
+                    crate::context::safe_disp(&ctx.paths.audit_file)
+                );
+            } else {
+                println!(
+                    "  [OK] Journal d'audit (segment actif) : chaîne vérifiée ({} entrée(s))",
+                    audit.entries_checked
+                );
+            }
         }
         Ok(audit) => {
             warnings = warnings.saturating_add(1);
+            let line_suffix = audit
+                .error_line
+                .map_or_else(String::new, |n| format!(" (ligne {n})"));
             println!(
-                "  [ALERTE] Journal d'audit ALTÉRÉ (ligne {:?}) : {}",
-                audit.error_line,
+                "  [ALERTE] Journal d'audit ALTÉRÉ{} sur {} : {}",
+                line_suffix,
+                crate::context::safe_disp(&ctx.paths.audit_file),
                 strip_unsafe_display_chars(audit.reason.as_deref().unwrap_or("inconnue"))
             );
         }
@@ -185,6 +205,49 @@ fn check_config_and_cwd_permissions(ctx: &AppContext) -> usize {
         }
     }
 
+    // Verify strict 0700 on state_dir and 0600 + nlink==1 on existing audit files.
+    if ctx.paths.state_dir != ctx.paths.config_dir
+        && let Ok(meta) = std::fs::symlink_metadata(&ctx.paths.state_dir)
+    {
+        if meta.file_type().is_symlink() {
+            warnings = warnings.saturating_add(1);
+            println!(
+                "  [ALERTE] Dossier d'état est un lien symbolique : {}",
+                safe_disp(&ctx.paths.state_dir)
+            );
+        } else if meta.mode() & 0o077 != 0 {
+            warnings = warnings.saturating_add(1);
+            println!(
+                "  [ALERTE] Permissions trop larges sur {} (mode {:o}, attendu 700) — exécutez `chmod 700`",
+                safe_disp(&ctx.paths.state_dir),
+                meta.mode() & 0o777
+            );
+        }
+    }
+    for audit_f in [
+        &ctx.paths.audit_file,
+        &ctx.paths.audit_state_file,
+        &ctx.paths.audit_anchor_file,
+    ] {
+        if let Ok(meta) = std::fs::symlink_metadata(audit_f) {
+            if meta.file_type().is_symlink() {
+                warnings = warnings.saturating_add(1);
+                println!(
+                    "  [ALERTE] Fichier d'audit est un lien symbolique : {}",
+                    safe_disp(audit_f)
+                );
+            } else if meta.nlink() != 1 || (meta.mode() & 0o077 != 0) {
+                warnings = warnings.saturating_add(1);
+                println!(
+                    "  [ALERTE] Permissions/liens trop larges sur {} (mode {:o}, nlink={}) — exécutez `chmod 600`",
+                    safe_disp(audit_f),
+                    meta.mode() & 0o777,
+                    meta.nlink()
+                );
+            }
+        }
+    }
+
     // Metadata-only check for obviously exposed plaintext key filenames in CWD (never reads content!).
     if let Ok(cwd) = std::env::current_dir() {
         for suspect in [".env", "site_config.json", "id_rsa", "id_ed25519"] {
@@ -214,8 +277,37 @@ fn check_config_and_cwd_permissions(ctx: &AppContext) -> usize {
 }
 
 #[cfg(not(unix))]
-fn check_config_and_cwd_permissions(_ctx: &AppContext) -> usize {
-    0
+#[allow(
+    clippy::print_stdout,
+    reason = "sortie CLI déterministe de `malo doctor` sur Windows"
+)]
+fn check_config_and_cwd_permissions(ctx: &AppContext) -> usize {
+    use crate::context::safe_disp;
+    let mut warnings = 0_usize;
+    if let Ok(meta) = std::fs::symlink_metadata(&ctx.paths.config_dir)
+        && meta.file_type().is_symlink()
+    {
+        warnings = warnings.saturating_add(1);
+        println!(
+            "  [ALERTE] Dossier de config est un lien/reparse point : {}",
+            safe_disp(&ctx.paths.config_dir)
+        );
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for suspect in [".env", "site_config.json", "id_rsa", "id_ed25519"] {
+            let p = cwd.join(suspect);
+            if let Ok(meta) = std::fs::symlink_metadata(&p)
+                && meta.file_type().is_symlink()
+            {
+                warnings = warnings.saturating_add(1);
+                println!(
+                    "  [ALERTE] Fichier sensible '{}' est un lien symbolique",
+                    strip_unsafe_display_chars(suspect)
+                );
+            }
+        }
+    }
+    warnings
 }
 
 #[allow(

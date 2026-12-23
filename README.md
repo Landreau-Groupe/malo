@@ -21,11 +21,11 @@ L'interface native (`malo gui` et `malo popup`) repose sur un design system insp
 
 ![Coffre à secrets Malo en mode sombre](docs/media/malo-vault-dark.png)
 
-### Pop-ups d'approbation et saisie masquée
+### Pop-ups d'approbation, saisie masquée et enregistrement d'hôte SSH
 
-Le focus clavier est placé par défaut sur **Refuser**, les boutons d'autorisation sont verrouillés pendant un délai anti-réflexe de `500 ms`, le compte à rebours refuse automatiquement à expiration, et le motif fourni par l'appelant est isolé dans un encart distinct (*« Déclaration de l'appelant — non vérifiée »*).
+Le focus clavier est placé par défaut sur **Refuser** (ou directement dans le champ masqué pour la saisie de secret, avec `Échap` refusant instantanément), les boutons d'autorisation sont verrouillés pendant un délai anti-réflexe de `500 ms`, le compte à rebours refuse automatiquement à expiration, et le motif fourni par l'appelant est isolé dans un encart distinct (*« Déclaration de l'appelant — non vérifiée »*).
 
-![Pop-up d'approbation SSH et pop-up de saisie masquée d'un secret](docs/media/malo-popups.png)
+![Pop-ups Malo : approbation SSH, saisie masquée d'un secret et enregistrement d'un hôte SSH](docs/media/malo-popups.png)
 
 ---
 
@@ -63,9 +63,10 @@ sequenceDiagram
 - **Demande à la volée** : `malo vault request --name <nom>` (ou `malo vault exec` sur un secret absent) ouvre directement la fenêtre de saisie masquée.
 - **Nettoyage des sorties** : moteur en une passe non-chevauchante masquant le secret en clair, Base64 (standard/URL-safe), URL-encodé, JSON (`/` et `\/`), hexadécimal et inversé.
 
-### 2. Garde SSH anti-obfuscation (`malo ssh`)
+### 2. Garde SSH anti-obfuscation et enregistrement à la demande (`malo ssh`)
 
-- Analyse lexicale POSIX fail-closed exécutée **avant** tout pop-up : bloque `base64`, `eval`, redirections, substitutions, pipelines vers interpréteurs, assignations `VAR=/path cmd`, builtins (`trap`, `export`, `enable`) et options d'exécution (`find -exec`, `sed -e`, `tar -I`, `rg --pre`, `git -c`, `docker --entrypoint`, etc.).
+- Analyse lexicale POSIX fail-closed exécutée **avant** tout pop-up : bloque `base64`, `eval`, redirections, substitutions, pipelines vers interpréteurs, assignations `VAR=/path cmd`, builtins (`trap`, `export`, `enable`), transferts (`sftp`, `ftp`, `telnet`), montages conteneurs sensibles (`docker -v /etc`), et options d'exécution (`find -exec`, `sed -e`, `tar -I`, `rg --pre`, `git -c`/`git config`, `docker --entrypoint`, etc.).
+- **Enregistrement interactif d'un hôte manquant** : si un alias SSH n'existe pas encore dans `malo.toml`, `malo ssh host request --alias <nom>` (ou automatiquement `malo ssh exec` sans `--no-prompt`, **après** validation des commandes) ouvre la fenêtre native `SshHostPromptWindow` permettant à l'opérateur de choisir l'environnement (`dev`/`staging`/`prod`) et de saisir/vérifier la cible avant enregistrement.
 - Plafond dur : 5 commandes atomiques, 1 000 caractères au total.
 - Profil `prod` bloqué par défaut (liste blanche lecture seule explicite et optionnelle).
 
@@ -91,8 +92,8 @@ sequenceDiagram
 | Niveau | Nom | Privilèges | Effet sur le système | Support par OS |
 |---|---|---|---|---|
 | **1** *(défaut)* | Portable | Utilisateur | Aucune modification système | Linux, WSL2, macOS, Windows |
-| **2** | Renforcé | Utilisateur *(opt-in)* | Socket IPC local authentifié (`0` port TCP), audit obligatoire, permissions `0700`, hook Git `pre-commit` assisté | Linux, WSL2, macOS *(Named Pipe Windows planifié)* |
-| **3** | Bouclier Système | Élévation manuelle documentée | Interception temps réel `fanotify` (`FAN_OPEN_PERM`), règles lecture seule `root`, kill-switch figé `/run/malo/disable` | **Linux / WSL2 actif** ; macOS (`LaunchDaemon` modèle, `LevelUnavailable`) ; Windows (script ACL généré, broker Win32 planifié) |
+| **2** | Renforcé | Utilisateur *(opt-in)* | IPC local authentifié (`0` port TCP : socket Unix `SO_PEERCRED`/`getpeereid` ou Named Pipe Windows SDDL DACL), audit obligatoire, durcissement `0700`, hook Git `pre-commit` assisté | Linux, WSL2, macOS, Windows |
+| **3** | Bouclier Système | Élévation manuelle documentée | Interception temps réel `fanotify` (`FAN_OPEN_PERM`), règles lecture seule `root`, kill-switch figé `/run/malo/disable` | **Linux / WSL2 actif** ; macOS (`LaunchDaemon` modèle, `proc_pidinfo` natif, interception N3 planifiée) ; Windows (script ACL généré, primitives Win32 actives, broker N3 planifié) |
 
 `malo` n'exécute jamais d'élévation automatique (`sudo`, UAC) ni `curl | sh`, `eval` ou `powershell -EncodedCommand`. Les scripts Niveau 3 sont générés pour relecture humaine via `malo level script --os linux|macos|windows` (voir [`docs/INSTALL_LEVEL3.md`](docs/INSTALL_LEVEL3.md)).
 
@@ -111,7 +112,12 @@ sudo apt-get install -y --no-install-recommends \
   libxkbcommon-dev libwayland-dev libfontconfig1-dev
 ```
 
-À l'exécution, le binaire bascule automatiquement sur Wayland natif sous Linux/WSL2 lorsque `libxkbcommon-x11.so.0` n'est pas installé (aucun paquet X11 supplémentaire requis pour l'utilisateur final sous WSL2/Wayland).
+### Distribution multi-OS (Linux, macOS `.dmg`, Windows `.exe`)
+
+Le workflow CI (`.github/workflows/ci.yml`) compile et vérifie `malo` sur `ubuntu-latest`, `macos-latest` et `windows-latest` et produit des artefacts autonomes avec empreintes `.sha256` :
+- **Linux (`x86_64`)** : `malo-linux-x86_64.tar.gz` (bascule automatique sur Wayland natif + presse-papiers `wl_data_device` lorsque `libxkbcommon-x11.so.0` est absent, par exemple sous WSL2).
+- **macOS (`arm64`)** : image disque `malo-macos-arm64.dmg` contenant le bundle natif `Malo.app` (double-clic ouvre directement `malo gui`, utilisable également en CLI) et archive `malo-macos-arm64.tar.gz`.
+- **Windows (`x86_64`)** : exécutable autonome `malo-windows-x86_64.exe` et archive portable `malo-windows-x86_64.zip`.
 
 ### Compilation du binaire unique
 
@@ -163,16 +169,16 @@ Options globales : `--portable`, `--config <FICHIER>` *(interdit au Niveau 3)*, 
 |---|---|---|
 | `malo init [dossier]` | Génère `.malo/rules.md`, les adaptateurs IA et `.malo/manifest.sha256` | `--targets`, `--install-hook`, `--dry-run`, `--profile standard\|strict` |
 | `malo check [dossier]` | Vérifie manifeste, secrets, obfuscation et symlinks | `--staged`, `--format text\|json\|sarif` |
-| `malo ssh host <add\|list\|remove>` | Gère les hôtes SSH (`dev`, `staging`, `prod`) | `--alias`, `--env`, `--target` |
-| `malo ssh exec` | Filtre puis soumet un lot de commandes SSH à approbation | `--host`, `--reason`, `--dry-run`, `--mock-decision allow\|deny`, `-- <cmd>...` |
+| `malo ssh host <add\|list\|remove\|request>` | Gère les hôtes SSH (`dev`, `staging`, `prod`) ou demande l'ajout via fenêtre native | `--alias`, `--env`, `--target`, `--reason`, `--mock-decision` |
+| `malo ssh exec` | Filtre puis soumet un lot de commandes SSH à approbation (ouvre l'invite hôte si absent) | `--host`, `--reason`, `--no-prompt`, `--dry-run`, `--mock-decision allow\|deny`, `-- <cmd>...` |
 | `malo vault <set\|list\|remove\|request\|exec>` | Coffre chiffré, saisie à la demande et injection aveugle | `--kind`, `--env-var`, `--from-stdin`, `--secret <nom[=VAR]>`, `--no-prompt`, `--dry-run`, `--mock-decision` |
-| `malo guard <status\|check-config\|test-rule\|add-dir\|add-file\|dry-run\|daemon>` | Règles fichiers/dossiers et démon IPC / `fanotify` | `--label`, `--allow-ttl`, `--max-requests` |
+| `malo guard <status\|list\|check-config\|test-rule\|add-dir\|remove-dir\|add-file\|remove-file\|dry-run\|daemon>` | Règles fichiers/dossiers et démon IPC / `fanotify` | `--label`, `--allow-ttl`, `--max-requests` |
 | `malo audit <tail\|verify\|export>` | Consultation, vérification SHA-256 et export JSON/CSV | `-n`, `--format json\|csv`, `--output` |
 | `malo status` | Résumé rapide de l'état local | — |
 | `malo level <show\|preview\|set\|script>` | Gestion des niveaux 1 / 2 et génération script Niveau 3 | `--os linux\|macos\|windows`, `--bin` |
 | `malo doctor` | Diagnostic environnement (permissions, `fanotify`, audit, coffre, GUI) | — |
 | `malo gui` | Lance l'interface graphique native Slint | — |
-| `malo popup` | Pop-up fail-closed ou pont stdio anonyme | `--stdio-approval`, `--stdio-secret-prompt`, `--demo-secret` |
+| `malo popup` | Pop-up fail-closed ou pont stdio anonyme | `--stdio-approval`, `--stdio-secret-prompt`, `--stdio-ssh-host-prompt`, `--demo-secret`, `--demo-ssh-host` |
 
 ### Codes retour
 

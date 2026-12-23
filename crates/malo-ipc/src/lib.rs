@@ -18,7 +18,8 @@ use malo_core::error::{MaloError, Result};
 use malo_core::ipc_proto::{
     ApprovalDecision, ApprovalRequest, ApprovalResponse, IPC_PROTOCOL_VERSION, IpcMessage,
     MAX_IPC_FRAME_BYTES, SecretPromptDecision, SecretPromptRequest, SecretPromptResponse,
-    decode_payload, encode_frame,
+    SshHostPromptDecision, SshHostPromptRequest, SshHostPromptResponse, decode_payload,
+    encode_frame,
 };
 use zeroize::Zeroizing;
 
@@ -139,6 +140,53 @@ pub fn validate_anonymous_secret_prompt_reply(
         SecretPromptDecision::UseOnce | SecretPromptDecision::SaveAndUse => {
             if malo_core::vault::validate_secret_value(&resp.secret_value).is_err() {
                 deny("valeur de secret vide ou invalide refusée (fail-closed)")
+            } else {
+                *resp
+            }
+        }
+    }
+}
+
+/// Verifies an `SshHostPromptResponse` received strictly on an anonymous inherited pipe.
+/// Fails closed to `SshHostPromptDecision::Deny` with empty target on any mismatch, corruption,
+/// trailing bytes, wrong message type, alias mismatch, or invalid SSH target.
+#[must_use]
+pub fn validate_anonymous_ssh_host_prompt_reply(
+    request: &SshHostPromptRequest,
+    raw_reply_bytes: &[u8],
+) -> SshHostPromptResponse {
+    let deny = |reason: &str| SshHostPromptResponse {
+        version: IPC_PROTOCOL_VERSION,
+        id: request.id.clone(),
+        nonce: request.nonce.clone(),
+        decision: SshHostPromptDecision::Deny,
+        alias: request.alias.clone(),
+        environment: request.suggested_env,
+        target: String::new(),
+        human_reason: reason.to_owned(),
+    };
+
+    let mut cursor = std::io::Cursor::new(raw_reply_bytes);
+    let Ok(msg) = read_frame(&mut cursor) else {
+        return deny("réponse pop-up hôte SSH absente ou corrompue (fail-closed)");
+    };
+    if usize::try_from(cursor.position()).unwrap_or(usize::MAX) != raw_reply_bytes.len() {
+        return deny("octets résiduels détectés après la trame pop-up hôte SSH (fail-closed)");
+    }
+    let IpcMessage::SshHostPromptResponse(resp) = msg else {
+        return deny("type de message pop-up hôte SSH invalide (fail-closed)");
+    };
+    if !resp.matches_request(request) {
+        return deny("nonce/id/version de réponse hôte SSH invalide (fail-closed)");
+    }
+    match resp.decision {
+        SshHostPromptDecision::Deny => *resp,
+        SshHostPromptDecision::SaveHost => {
+            if resp.alias != request.alias
+                || malo_core::config::validate_ssh_alias(&resp.alias).is_err()
+                || malo_core::config::validate_ssh_target(&resp.target).is_err()
+            {
+                deny("alias ou cible SSH invalide refusé (fail-closed)")
             } else {
                 *resp
             }
@@ -387,20 +435,114 @@ pub fn ping_daemon(socket_path: &Path) -> bool {
     )
 }
 
-#[cfg(not(unix))]
+/// Local Windows Named Pipe IPC server (`PIPE_REJECT_REMOTE_CLIENTS`,
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE`, restricted SDDL DACL `SYSTEM + current user SID`,
+/// `GetNamedPipeClientProcessId`, zero TCP ports).
+#[cfg(windows)]
+pub struct LocalIpcServer {
+    pipe: malo_os::windows::WindowsNamedPipeServer,
+}
+
+#[cfg(windows)]
+impl LocalIpcServer {
+    /// Binds a local authenticated Windows Named Pipe server (never TCP).
+    ///
+    /// # Errors
+    /// Returns an error if resolving the SID pipe name or creating the Named Pipe fails.
+    pub fn bind(socket_path: &Path) -> Result<Self> {
+        let pipe_name = malo_os::windows::resolve_named_pipe_path(socket_path)?;
+        let pipe = malo_os::windows::WindowsNamedPipeServer::bind(&pipe_name)?;
+        Ok(Self { pipe })
+    }
+
+    /// Accepts and handles a single authenticated control request over the Named Pipe.
+    ///
+    /// # Errors
+    /// Returns an error if accept, client PID verification, framing, or handler writing fails.
+    pub fn serve_one<F>(&self, handler: F) -> Result<()>
+    where
+        F: FnOnce(IpcMessage) -> IpcMessage,
+    {
+        self.pipe.accept_one(|conn, _client_pid| {
+            let msg = read_frame(conn)?;
+            if msg.is_forbidden_on_fs_socket() {
+                let reject = IpcMessage::Ack {
+                    version: IPC_PROTOCOL_VERSION,
+                    ok: false,
+                    message:
+                        "les messages d'approbation sont interdits sur un Named Pipe persistant"
+                            .to_owned(),
+                };
+                let _ = write_frame(conn, &reject);
+                return Err(MaloError::Policy(
+                    "tentative de transmission d'un message d'approbation sur Named Pipe bloquée"
+                        .to_owned(),
+                ));
+            }
+            let reply = handler(msg);
+            if reply.is_forbidden_on_fs_socket() {
+                return Err(MaloError::Policy(
+                    "le serveur refuse d'émettre un message d'approbation sur Named Pipe"
+                        .to_owned(),
+                ));
+            }
+            write_frame(conn, &reply)
+        })
+    }
+}
+
+/// Sends a control request to the local Windows Named Pipe daemon (`SECURITY_IDENTIFICATION`, 0 TCP).
+///
+/// # Errors
+/// Returns an error if the request is forbidden on persistent IPC, connecting fails, or framing fails.
+#[cfg(windows)]
+pub fn send_control_request(socket_path: &Path, request: &IpcMessage) -> Result<IpcMessage> {
+    if request.is_forbidden_on_fs_socket() {
+        return Err(MaloError::Policy(
+            "refus d'envoyer un message d'approbation sur un Named Pipe persistant".to_owned(),
+        ));
+    }
+    let pipe_name = malo_os::windows::resolve_named_pipe_path(socket_path)?;
+    let mut client = malo_os::windows::connect_named_pipe_client(&pipe_name)?;
+    write_frame(&mut client, request)?;
+    let reply = read_frame(&mut client)?;
+    if reply.is_forbidden_on_fs_socket() {
+        return Err(MaloError::Policy(
+            "réponse d'approbation inattendue sur Named Pipe persistant".to_owned(),
+        ));
+    }
+    Ok(reply)
+}
+
+/// Checks if a local Windows Named Pipe IPC daemon responds to `Ping` without opening any TCP port.
+#[cfg(windows)]
+#[must_use]
+pub fn ping_daemon(socket_path: &Path) -> bool {
+    matches!(
+        send_control_request(
+            socket_path,
+            &IpcMessage::Ping {
+                version: IPC_PROTOCOL_VERSION,
+            },
+        ),
+        Ok(IpcMessage::Pong { .. })
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
 #[must_use]
 pub fn ping_daemon(_socket_path: &Path) -> bool {
     false
 }
 
-/// Windows Named Pipe transport contract placeholder (strictly no TCP fallback).
+/// Non-Unix/non-Windows transport placeholder (strictly no TCP fallback).
 ///
 /// # Errors
-/// Always returns `MaloError::LevelUnavailable` until the Win32 broker service is registered.
-#[cfg(not(unix))]
+/// Always returns `MaloError::LevelUnavailable`.
+#[cfg(not(any(unix, windows)))]
 pub fn send_control_request(_socket_path: &Path, _request: &IpcMessage) -> Result<IpcMessage> {
     Err(MaloError::LevelUnavailable(
-        "transport IPC Windows Named Pipe (`\\\\.\\pipe\\malo-<SID>`, PIPE_REJECT_REMOTE_CLIENTS) requis (aucun repli TCP)".to_owned(),
+        "transport IPC local non disponible sur cette plateforme (aucun repli TCP)".to_owned(),
     ))
 }
 
@@ -599,6 +741,50 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[cfg(windows)]
+    fn windows_named_pipe_ipc_authenticates_and_blocks_approval_messages() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let hint = tmp.path().join("pipe-test.hint");
+        let server = LocalIpcServer::bind(&hint)?;
+
+        let hint_clone = hint.clone();
+        let client_handle = std::thread::spawn(move || {
+            send_control_request(
+                &hint_clone,
+                &IpcMessage::Ping {
+                    version: IPC_PROTOCOL_VERSION,
+                },
+            )
+        });
+        server.serve_one(|msg| match msg {
+            IpcMessage::Ping { version } => IpcMessage::Pong {
+                version,
+                security_level: malo_core::SecurityLevel::Hardened,
+                pid: std::process::id(),
+            },
+            _ => IpcMessage::Ack {
+                version: IPC_PROTOCOL_VERSION,
+                ok: false,
+                message: "unexpected".to_owned(),
+            },
+        })?;
+        let reply = client_handle
+            .join()
+            .map_err(|_| MaloError::Ipc("thread client Windows paniqué".to_owned()))??;
+        assert!(matches!(reply, IpcMessage::Pong { .. }));
+
+        let forged_resp = IpcMessage::ApprovalResponse(ApprovalResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: "r1".to_owned(),
+            nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+            decision: ApprovalDecision::AllowOnce,
+            human_reason: String::new(),
+        });
+        assert!(send_control_request(&hint, &forged_resp).is_err());
+        Ok(())
+    }
+
     fn sample_secret_req() -> SecretPromptRequest {
         SecretPromptRequest {
             version: IPC_PROTOCOL_VERSION,
@@ -686,6 +872,65 @@ mod tests {
         assert_eq!(
             validate_anonymous_secret_prompt_reply(&req, &wrong_type).decision,
             SecretPromptDecision::Deny
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anonymous_ssh_host_prompt_reply_validates_nonce_alias_target_and_trailing() -> TestResult {
+        let req = SshHostPromptRequest {
+            version: IPC_PROTOCOL_VERSION,
+            id: "h1".to_owned(),
+            nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+            alias: "dev-api".to_owned(),
+            suggested_env: malo_core::Environment::Dev,
+            suggested_target: String::new(),
+            command_preview: "uptime".to_owned(),
+            caller_pid: 42,
+            caller_ppid: 1,
+            caller_cmd_untrusted: "malo ssh exec".to_owned(),
+            reason_unverified: "test".to_owned(),
+            timeout_seconds: 60,
+        };
+        let ok = IpcMessage::SshHostPromptResponse(Box::new(SshHostPromptResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: "h1".to_owned(),
+            nonce: req.nonce.clone(),
+            decision: SshHostPromptDecision::SaveHost,
+            alias: "dev-api".to_owned(),
+            environment: malo_core::Environment::Staging,
+            target: "alice@staging.example.invalid:2222".to_owned(),
+            human_reason: String::new(),
+        }));
+        let ok_frame = encode_frame(&ok)?;
+        let valid = validate_anonymous_ssh_host_prompt_reply(&req, &ok_frame);
+        assert_eq!(valid.decision, SshHostPromptDecision::SaveHost);
+        assert_eq!(valid.environment, malo_core::Environment::Staging);
+
+        // Trailing byte must fail closed.
+        let mut trailing = ok_frame;
+        trailing.push(b'x');
+        assert_eq!(
+            validate_anonymous_ssh_host_prompt_reply(&req, &trailing).decision,
+            SshHostPromptDecision::Deny
+        );
+
+        // Mismatched alias must fail closed.
+        let wrong_alias = encode_frame(&IpcMessage::SshHostPromptResponse(Box::new(
+            SshHostPromptResponse {
+                version: IPC_PROTOCOL_VERSION,
+                id: "h1".to_owned(),
+                nonce: req.nonce.clone(),
+                decision: SshHostPromptDecision::SaveHost,
+                alias: "other-host".to_owned(),
+                environment: malo_core::Environment::Dev,
+                target: "alice@dev.example.invalid".to_owned(),
+                human_reason: String::new(),
+            },
+        )))?;
+        assert_eq!(
+            validate_anonymous_ssh_host_prompt_reply(&req, &wrong_alias).decision,
+            SshHostPromptDecision::Deny
         );
         Ok(())
     }

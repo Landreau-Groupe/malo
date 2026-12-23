@@ -158,10 +158,13 @@ impl VaultFile {
     /// Returns an error if validation or JSON serialization fails.
     pub fn to_json_string(&self) -> Result<String> {
         self.validate()?;
-        serde_json::to_string_pretty(self).map_err(|err| MaloError::Serialization {
-            context: "coffre à secrets".to_owned(),
-            detail: err.to_string(),
-        })
+        let mut out =
+            serde_json::to_string_pretty(self).map_err(|err| MaloError::Serialization {
+                context: "coffre à secrets".to_owned(),
+                detail: err.to_string(),
+            })?;
+        out.push('\n');
+        Ok(out)
     }
 
     /// Validates schema version, bounds, unique names & nonces, fingerprints, and metadata hygiene.
@@ -478,8 +481,10 @@ pub fn validate_secret_name(name: &str) -> Result<()> {
 /// # Errors
 /// Returns an error if empty, oversized, or containing NUL.
 pub fn validate_secret_value(val: &str) -> Result<()> {
-    if val.is_empty() {
-        return Err(MaloError::Vault("valeur de secret vide refusée".to_owned()));
+    if val.trim().is_empty() {
+        return Err(MaloError::Vault(
+            "valeur de secret vide ou composée uniquement d'espaces refusée".to_owned(),
+        ));
     }
     if val.len() > MAX_SECRET_VALUE_BYTES {
         return Err(MaloError::Vault(format!(
@@ -845,14 +850,24 @@ fn short_flag_cluster_has_any(arg: &str, forbidden: &[u8]) -> bool {
         .is_some_and(|cluster| cluster.bytes().any(|b| forbidden.contains(&b)))
 }
 
+fn is_dynamic_loader_binary(base: &str) -> bool {
+    base.starts_with("ld-linux")
+        || base.starts_with("ld-musl")
+        || base.starts_with("ld.so")
+        || (base.starts_with("ld-") && base.contains(".so"))
+}
+
 /// Validates a single binary name or canonical path against the anti-exfiltration blocklist
-/// (normalizing `.exe`/`.com` and rejecting Windows script wrappers and versioned interpreters).
+/// (normalizing `.exe`/`.com` and rejecting Windows script wrappers, dynamic loaders, and versioned interpreters).
 ///
 /// # Errors
 /// Returns `MaloError::Vault` if the binary is forbidden.
 pub fn validate_vault_exec_binary_name(raw_bin: &str) -> Result<String> {
     let base = normalize_binary_basename(raw_bin)?;
-    if BLOCKED_VAULT_BINARIES.contains(&base.as_str()) || is_blocked_versioned_binary(&base) {
+    if BLOCKED_VAULT_BINARIES.contains(&base.as_str())
+        || is_blocked_versioned_binary(&base)
+        || is_dynamic_loader_binary(&base)
+    {
         return Err(MaloError::Vault(format!(
             "exécutable '{base}' interdit avec injection de secrets (risque d'exfiltration directe)"
         )));
@@ -1024,15 +1039,6 @@ pub fn validate_vault_exec_with_resolved_binary(
                 "argument de commande non ASCII imprimable ou trop long refusé".to_owned(),
             ));
         }
-        let lower = arg.to_ascii_lowercase();
-        if lower.contains("/proc/")
-            || lower.contains("encodedcommand")
-            || lower.contains("printenv")
-        {
-            return Err(MaloError::Vault(
-                "argument suspect (/proc/, EncodedCommand ou printenv) bloqué".to_owned(),
-            ));
-        }
     }
     let preview = format_command_preview(argv);
     if preview.len() > MAX_EXEC_TOTAL_CMD_BYTES {
@@ -1056,6 +1062,14 @@ pub fn validate_vault_exec_with_resolved_binary(
         validate_interpreter_args(&base_real, rest)?;
         if base_real == "git" {
             validate_git_args(rest)?;
+        }
+    }
+    for arg in rest {
+        let lower = arg.to_ascii_lowercase();
+        if lower.contains("/proc/") || lower.contains("encodedcommand") {
+            return Err(MaloError::Vault(
+                "argument suspect (/proc/ ou EncodedCommand) bloqué".to_owned(),
+            ));
         }
     }
     Ok(())

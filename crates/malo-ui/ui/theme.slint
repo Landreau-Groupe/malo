@@ -10,11 +10,16 @@ export global Theme {
     out property <color> surface-hover: dark-mode ? #2E2E33 : #E4E4E7;    // hover state
     out property <color> input-bg: dark-mode ? #09090B : #FFFFFF;         // zinc-950 / white
 
-    // Borders & focus rings (WCAG 1.4.11 non-text contrast)
-    out property <color> border-subtle: dark-mode ? #27272A : #E4E4E7;    // zinc-800 / zinc-200
-    out property <color> border-input: dark-mode ? #52525B : #A1A1AA;     // zinc-600 / zinc-400
-    out property <color> border-strong: dark-mode ? #71717A : #71717A;    // zinc-500
+    // Segmented control elevation (active tab always rises above rail in both themes)
+    out property <color> segmented-rail: dark-mode ? #141418 : #F4F4F5;
+    out property <color> segmented-active: dark-mode ? #2E2E36 : #FFFFFF;
+
+    // Borders & focus rings (WCAG 1.4.11 non-text contrast >= 3:1)
+    out property <color> border-subtle: dark-mode ? #3F3F46 : #E4E4E7;    // zinc-700 / zinc-200
+    out property <color> border-input: dark-mode ? #71717A : #71717A;     // zinc-500 (>= 3.9:1 both modes)
+    out property <color> border-strong: dark-mode ? #A1A1AA : #52525B;    // zinc-400 / zinc-600
     out property <color> ring: dark-mode ? #3B82F6 : #2563EB;             // blue-500 / blue-600
+    out property <color> danger-focus-ring: dark-mode ? #FAFAFA : #18181B; // high-contrast ring on red CTA
 
     // Typography (AAA on primary/secondary, AA+ on muted/placeholder)
     out property <color> text: dark-mode ? #FAFAFA : #09090B;             // zinc-50 / zinc-950

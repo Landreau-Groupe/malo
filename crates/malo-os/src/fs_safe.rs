@@ -114,6 +114,16 @@ pub fn validate_secure_regular_file(file: &Path) -> Result<()> {
             )));
         }
     }
+    #[cfg(windows)]
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        crate::windows::apply_open_reparse_flag(&mut opts);
+        let opened = opts
+            .open(file)
+            .map_err(|err| MaloError::io(format!("ouverture nofollow {}", disp(file)), err))?;
+        crate::windows::verify_handle_regular_and_nlink1(&opened, file)?;
+    }
     Ok(())
 }
 
@@ -140,7 +150,7 @@ fn ensure_no_symlink_ancestors(dir: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn fchmod_fd(file: &std::fs::File, mode: u32) -> Result<()> {
+fn fchmod_fd(file: &std::fs::File, mode: libc::mode_t) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     // SAFETY: `file` is a valid open descriptor borrowed for this call.
     let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode) };
@@ -331,7 +341,11 @@ pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::windows::apply_open_reparse_flag(&mut opts);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let meta = std::fs::symlink_metadata(path)
             .map_err(|err| MaloError::io(format!("stat {}", disp(path)), err))?;
@@ -340,9 +354,21 @@ pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<String> {
         }
     }
 
-    let file = opts
-        .open(path)
-        .map_err(|err| MaloError::io(format!("ouverture nofollow {}", disp(path)), err))?;
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(MaloError::SymlinkRejected(path.to_path_buf()));
+        }
+        Err(err) => {
+            return Err(MaloError::io(
+                format!("ouverture nofollow {}", disp(path)),
+                err,
+            ));
+        }
+    };
+    #[cfg(windows)]
+    crate::windows::verify_handle_regular_and_nlink1(&file, path)?;
     let meta = file
         .metadata()
         .map_err(|err| MaloError::io(format!("fstat {}", disp(path)), err))?;
@@ -378,6 +404,25 @@ pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<String> {
 /// # Errors
 /// Returns an error if any parent or target is a symlink or any filesystem step fails.
 pub fn write_atomic_nofollow(path: &Path, content: &str, executable: bool) -> Result<()> {
+    write_atomic_nofollow_inner(path, content, executable, false)
+}
+
+/// Atomically writes a shared repository file (e.g. `AGENTS.md`, `CLAUDE.md`, `.git/hooks/pre-commit`)
+/// without following symlinks, preserving standard readable repository permissions (`0644`/`0755`)
+/// instead of forcing `0600`/`0700`.
+///
+/// # Errors
+/// Returns an error if any parent or target is a symlink or any filesystem step fails.
+pub fn write_repo_file_atomic_nofollow(path: &Path, content: &str, executable: bool) -> Result<()> {
+    write_atomic_nofollow_inner(path, content, executable, true)
+}
+
+fn write_atomic_nofollow_inner(
+    path: &Path,
+    content: &str,
+    executable: bool,
+    repo_shared_mode: bool,
+) -> Result<()> {
     let parent = path.parent().ok_or_else(|| MaloError::InvalidPath {
         path: disp(path),
         reason: "dossier parent absent".to_owned(),
@@ -389,7 +434,7 @@ pub fn write_atomic_nofollow(path: &Path, content: &str, executable: bool) -> Re
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            builder.mode(if repo_shared_mode { 0o755 } else { 0o700 });
         }
         builder
             .create(parent)
@@ -417,9 +462,16 @@ pub fn write_atomic_nofollow(path: &Path, content: &str, executable: bool) -> Re
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
+    let (open_mode, chmod_mode): (u32, libc::mode_t) = match (repo_shared_mode, executable) {
+        (true, true) => (0o755, 0o755),
+        (true, false) => (0o644, 0o644),
+        (false, true) => (0o700, 0o700),
+        (false, false) => (0o600, 0o600),
+    };
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(if executable { 0o700 } else { 0o600 })
+        opts.mode(open_mode)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     let mut file = opts
@@ -430,9 +482,9 @@ pub fn write_atomic_nofollow(path: &Path, content: &str, executable: bool) -> Re
         file.write_all(content.as_bytes())
             .map_err(|err| MaloError::io("écriture temp", err))?;
         #[cfg(unix)]
-        fchmod_fd(&file, if executable { 0o700 } else { 0o600 })?;
+        fchmod_fd(&file, chmod_mode)?;
         #[cfg(not(unix))]
-        let _ = executable;
+        let _ = (executable, repo_shared_mode);
         file.sync_all()
             .map_err(|err| MaloError::io("fsync temp", err))?;
         Ok(())
@@ -506,6 +558,13 @@ pub fn bind_unix_socket_0600(socket_path: &Path) -> Result<std::os::unix::net::U
                 disp(socket_path)
             )));
         }
+        // Refuse to unlink a socket that still has a live daemon listening on it!
+        if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
+            return Err(MaloError::Ipc(format!(
+                "un démon Malo est déjà actif sur le socket {}",
+                disp(socket_path)
+            )));
+        }
         std::fs::remove_file(socket_path)
             .map_err(|err| MaloError::io("nettoyage socket obsolète", err))?;
     }
@@ -559,6 +618,26 @@ impl Drop for FlockGuard<'_> {
         unsafe {
             let _ = libc::flock(fd, libc::LOCK_UN);
         }
+    }
+}
+
+#[cfg(windows)]
+struct WinLockGuard<'a> {
+    file: &'a std::fs::File,
+}
+
+#[cfg(windows)]
+impl<'a> WinLockGuard<'a> {
+    fn lock_exclusive(file: &'a std::fs::File) -> Result<Self> {
+        crate::windows::lock_file_exclusive(file)?;
+        Ok(Self { file })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinLockGuard<'_> {
+    fn drop(&mut self) {
+        crate::windows::unlock_file_exclusive(self.file);
     }
 }
 
@@ -737,6 +816,20 @@ pub fn append_audit_entry_with_limit(
     };
     #[cfg(unix)]
     let _lock = FlockGuard::lock_exclusive(&lock_file)?;
+    #[cfg(windows)]
+    let lock_file = {
+        let lock_path = parent.join(".audit.lock");
+        let mut lopts = std::fs::OpenOptions::new();
+        lopts.read(true).write(true).create(true).truncate(false);
+        crate::windows::apply_open_reparse_flag(&mut lopts);
+        let lf = lopts
+            .open(&lock_path)
+            .map_err(|err| MaloError::io(format!("ouverture verrou {}", disp(&lock_path)), err))?;
+        crate::windows::verify_handle_regular_and_nlink1(&lf, &lock_path)?;
+        lf
+    };
+    #[cfg(windows)]
+    let _lock = WinLockGuard::lock_exclusive(&lock_file)?;
 
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create(true).append(true);
@@ -746,11 +839,17 @@ pub fn append_audit_entry_with_limit(
         opts.mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        crate::windows::apply_open_reparse_flag(&mut opts);
+    }
     let mut file = opts
         .open(audit_path)
         .map_err(|err| MaloError::io(format!("ouverture audit {}", disp(audit_path)), err))?;
     #[cfg(unix)]
     check_audit_file_security(&file, audit_path)?;
+    #[cfg(windows)]
+    crate::windows::verify_handle_regular_and_nlink1(&file, audit_path)?;
 
     let meta = file
         .metadata()
@@ -875,9 +974,16 @@ fn rotate_audit_segment(
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
-    fresh_opts
+    #[cfg(windows)]
+    {
+        crate::windows::apply_open_reparse_flag(&mut fresh_opts);
+    }
+    let reopened = fresh_opts
         .open(audit_path)
-        .map_err(|err| MaloError::io("réouverture audit après rotation", err))
+        .map_err(|err| MaloError::io("réouverture audit après rotation", err))?;
+    #[cfg(windows)]
+    crate::windows::verify_handle_regular_and_nlink1(&reopened, audit_path)?;
+    Ok(reopened)
 }
 
 /// Verifies the active audit segment using `audit.state` (rotation-aware) and `audit.head`.

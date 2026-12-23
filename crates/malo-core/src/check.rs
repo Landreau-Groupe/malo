@@ -14,8 +14,18 @@ use crate::init::{
 use crate::paths::{OsPathFlavor, canonicalize_best_effort, is_subpath_components};
 use crate::sanitize::{mask_secret_fingerprint, strip_unsafe_display_chars};
 
-const MAX_SCAN_FILE_BYTES: u64 = 1_048_576; // 1 MiB cap per scanned text file
+pub const MAX_SCAN_FILE_BYTES: u64 = 1_048_576; // 1 MiB cap per scanned text file
 const MAX_SCAN_FILES: usize = 5_000;
+
+/// A staged file snapshot read directly from the Git index (preventing working-tree vs index TOCTOU).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedFile {
+    pub rel_path: PathBuf,
+    /// `Some(bytes)` when read from `git show :<path>`; `None` if unavailable.
+    pub index_bytes: Option<Vec<u8>>,
+    /// True when the Git index mode is `120000` (symbolic link).
+    pub is_git_symlink: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -132,6 +142,18 @@ impl CheckReport {
             })
             .collect();
 
+        let mut seen_rules = BTreeSet::new();
+        let mut rules_meta = Vec::new();
+        for f in &self.findings {
+            if seen_rules.insert(f.rule_id.as_str()) {
+                rules_meta.push(serde_json::json!({
+                    "id": f.rule_id,
+                    "shortDescription": { "text": strip_unsafe_display_chars(&f.message) },
+                    "defaultConfiguration": { "level": f.severity.sarif_level() }
+                }));
+            }
+        }
+
         let sarif = serde_json::json!({
             "version": "2.1.0",
             "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -139,7 +161,8 @@ impl CheckReport {
                 "tool": {
                     "driver": {
                         "name": "malo",
-                        "version": env!("CARGO_PKG_VERSION")
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "rules": rules_meta
                     }
                 },
                 "results": results
@@ -281,6 +304,7 @@ pub fn run_check(repo_root: &Path, staged_paths: Option<&[PathBuf]>) -> Result<C
 
     let gitignore_text = std::fs::read_to_string(real_root.join(".gitignore")).unwrap_or_default();
     let (files_to_scan, truncated) = gather_scan_targets(&real_root, staged_paths, &mut findings)?;
+    let is_staged_mode = staged_paths.is_some();
 
     let mut scanned_files = 0_usize;
     for path in files_to_scan {
@@ -288,6 +312,7 @@ pub fn run_check(repo_root: &Path, staged_paths: Option<&[PathBuf]>) -> Result<C
             &real_root,
             &path,
             &gitignore_text,
+            is_staged_mode,
             flavor,
             matchers,
             &mut scanned_files,
@@ -306,6 +331,153 @@ pub fn run_check(repo_root: &Path, staged_paths: Option<&[PathBuf]>) -> Result<C
     })
 }
 
+/// Runs repository checks against exact Git index blobs (`git show :<path>`), eliminating
+/// working-tree vs index TOCTOU bypasses, flagging force-staged `.env`/`site_config.json`,
+/// and reporting staged symlinks cleanly in text/JSON/SARIF instead of aborting.
+///
+/// # Errors
+/// Returns an error if `repo_root` is invalid or any staged path traverses outside `repo_root`.
+pub fn run_check_staged_blobs(repo_root: &Path, staged: &[StagedFile]) -> Result<CheckReport> {
+    if !repo_root.is_dir() {
+        return Err(MaloError::InvalidPath {
+            path: repo_root.display().to_string(),
+            reason: "le dossier cible n'existe pas ou n'est pas un répertoire".to_owned(),
+        });
+    }
+    let real_root = std::fs::canonicalize(repo_root)
+        .map_err(|err| MaloError::io("canonicalisation du dépôt", err))?;
+    let flavor = OsPathFlavor::current();
+    let matchers = compiled_matchers()?;
+    let mut findings = Vec::new();
+    let mut skipped_files = 0_usize;
+    let mut scanned_files = 0_usize;
+    let manifest_checked = verify_manifest(&real_root, &mut findings)?;
+
+    check_governance_targets(&real_root, &mut findings);
+
+    for entry in staged {
+        let rel_s = entry.rel_path.to_string_lossy().replace('\\', "/");
+        validate_staged_rel_path(&real_root, &rel_s)?;
+        let full_path = real_root.join(&rel_s);
+        if entry.is_git_symlink {
+            check_staged_symlink(
+                &real_root,
+                &full_path,
+                &rel_s,
+                entry.index_bytes.as_deref(),
+                flavor,
+                &mut findings,
+            );
+            continue;
+        }
+        let Some(ref bytes) = entry.index_bytes else {
+            skipped_files = skipped_files.saturating_add(1);
+            continue;
+        };
+        scan_file_bytes(
+            &full_path,
+            &rel_s,
+            bytes,
+            "",
+            true,
+            matchers,
+            &mut scanned_files,
+            &mut skipped_files,
+            &mut findings,
+        );
+    }
+
+    Ok(CheckReport {
+        repo_root: real_root.display().to_string(),
+        manifest_checked,
+        scanned_files,
+        skipped_files,
+        truncated: false,
+        findings,
+    })
+}
+
+fn check_governance_targets(real_root: &Path, findings: &mut Vec<Finding>) {
+    for target in TargetKind::all() {
+        let rel = target.rel_path();
+        if ensure_no_symlinks_under(real_root, rel).is_err() {
+            findings.push(Finding {
+                rule_id: "MALO-SYM-002".to_owned(),
+                category: CheckCategory::Symlink,
+                severity: Severity::Critical,
+                path: rel.to_owned(),
+                line: 1,
+                message: "Fichier de gouvernance ou parent est un lien symbolique.".to_owned(),
+                fingerprint: mask_secret_fingerprint(rel),
+            });
+            continue;
+        }
+        let full = real_root.join(rel);
+        if full.is_file()
+            && let Ok(text) = std::fs::read_to_string(&full)
+        {
+            check_governance_override(&text, rel, findings);
+        }
+    }
+}
+
+fn check_staged_symlink(
+    real_root: &Path,
+    full_path: &Path,
+    rel_s: &str,
+    raw_target_opt: Option<&[u8]>,
+    flavor: OsPathFlavor,
+    findings: &mut Vec<Finding>,
+) {
+    if let Some(raw_target) = raw_target_opt {
+        let target_str = String::from_utf8_lossy(raw_target);
+        let resolved = if Path::new(target_str.as_ref()).is_absolute() {
+            PathBuf::from(target_str.as_ref())
+        } else {
+            full_path
+                .parent()
+                .unwrap_or(real_root)
+                .join(target_str.as_ref())
+        };
+        let inside = canonicalize_best_effort(&resolved, flavor)
+            .is_ok_and(|c| is_subpath_components(&c, real_root, flavor));
+        if !inside {
+            findings.push(Finding {
+                rule_id: "MALO-SYM-001".to_owned(),
+                category: CheckCategory::Symlink,
+                severity: Severity::High,
+                path: rel_s.to_owned(),
+                line: 1,
+                message: "Lien symbolique stagé pointant hors du dépôt (ou cible non résoluble)."
+                    .to_owned(),
+                fingerprint: mask_secret_fingerprint(rel_s),
+            });
+        }
+    } else {
+        check_symlink_target(real_root, full_path, rel_s, flavor, findings);
+    }
+}
+
+fn validate_staged_rel_path(real_root: &Path, rel_s: &str) -> Result<()> {
+    if rel_s.is_empty()
+        || rel_s.starts_with('/')
+        || rel_s.contains('\0')
+        || rel_s.split('/').any(|seg| seg == "..")
+    {
+        return Err(MaloError::InvalidPath {
+            path: strip_unsafe_display_chars(rel_s),
+            reason: "chemin stagé invalide ou échappant au dépôt".to_owned(),
+        });
+    }
+    if let Some((parent_rel, _)) = rel_s.rsplit_once('/') {
+        ensure_no_symlinks_under(real_root, parent_rel).map_err(|err| MaloError::InvalidPath {
+            path: strip_unsafe_display_chars(rel_s),
+            reason: format!("parent de chemin stagé refusé : {err}"),
+        })?;
+    }
+    Ok(())
+}
+
 fn gather_scan_targets(
     real_root: &Path,
     staged_paths: Option<&[PathBuf]>,
@@ -315,10 +487,7 @@ fn gather_scan_targets(
         let mut validated = Vec::with_capacity(list.len());
         for p in list {
             let rel_s = p.to_string_lossy().replace('\\', "/");
-            ensure_no_symlinks_under(real_root, &rel_s).map_err(|err| MaloError::InvalidPath {
-                path: strip_unsafe_display_chars(&rel_s),
-                reason: format!("chemin stagé refusé : {err}"),
-            })?;
+            validate_staged_rel_path(real_root, &rel_s)?;
             validated.push(real_root.join(&rel_s));
         }
         return Ok((validated, false));
@@ -374,6 +543,7 @@ fn scan_single_path(
     real_root: &Path,
     path: &Path,
     gitignore_text: &str,
+    is_staged: bool,
     flavor: OsPathFlavor,
     matchers: &CompiledMatchers,
     scanned_files: &mut usize,
@@ -399,51 +569,120 @@ fn scan_single_path(
     }
 
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let is_fixture = rel.starts_with("tests/fixtures/")
-        || (rel.starts_with("crates/") && rel.contains("/tests/fixtures/"));
-
-    if (file_name == ".env" || file_name.starts_with(".env."))
-        && !gitignore_ignores_file(gitignore_text, file_name)
-        && !is_fixture
-    {
-        findings.push(Finding {
-            rule_id: "MALO-ENV-001".to_owned(),
-            category: CheckCategory::Secret,
-            severity: Severity::High,
-            path: rel.clone(),
-            line: 1,
-            message: "Fichier .env détecté sans règle d'exclusion effective dans .gitignore."
-                .to_owned(),
-            fingerprint: mask_secret_fingerprint(&rel),
-        });
-    }
-
+    let looks_text_config = looks_like_text_or_config(path, file_name);
     if meta.len() > MAX_SCAN_FILE_BYTES {
         *skipped_files = skipped_files.saturating_add(1);
-        findings.push(Finding {
-            rule_id: "MALO-SCAN-002".to_owned(),
-            category: CheckCategory::Governance,
-            severity: Severity::Low,
-            path: rel,
-            line: 1,
-            message: format!("Fichier ignoré (> {MAX_SCAN_FILE_BYTES} octets)."),
-            fingerprint: "oversized-skip".to_owned(),
-        });
+        if looks_text_config {
+            findings.push(Finding {
+                rule_id: "MALO-SCAN-002".to_owned(),
+                category: CheckCategory::Governance,
+                severity: Severity::Low,
+                path: rel,
+                line: 1,
+                message: format!("Fichier texte/config ignoré (> {MAX_SCAN_FILE_BYTES} octets)."),
+                fingerprint: "oversized-skip".to_owned(),
+            });
+        }
         return;
     }
     let Ok(bytes) = std::fs::read(path) else {
         *skipped_files = skipped_files.saturating_add(1);
         return;
     };
+    scan_file_bytes(
+        path,
+        &rel,
+        &bytes,
+        gitignore_text,
+        is_staged,
+        matchers,
+        scanned_files,
+        skipped_files,
+        findings,
+    );
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "helper interne mutualisé entre scan working-tree et scan index Git stagé"
+)]
+fn scan_file_bytes(
+    path: &Path,
+    rel: &str,
+    bytes: &[u8],
+    gitignore_text: &str,
+    is_staged: bool,
+    matchers: &CompiledMatchers,
+    scanned_files: &mut usize,
+    skipped_files: &mut usize,
+    findings: &mut Vec<Finding>,
+) {
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let is_fixture = rel.starts_with("tests/fixtures/")
+        || (rel.starts_with("crates/") && rel.contains("/tests/fixtures/"));
+
+    if (file_name == ".env" || file_name.starts_with(".env."))
+        && !is_fixture
+        && (is_staged || !gitignore_ignores_file(gitignore_text, file_name))
+    {
+        findings.push(Finding {
+            rule_id: "MALO-ENV-001".to_owned(),
+            category: CheckCategory::Secret,
+            severity: Severity::High,
+            path: rel.to_owned(),
+            line: 1,
+            message: if is_staged {
+                "Fichier .env stagé dans l'index Git (retirez-le avec `git reset HEAD`).".to_owned()
+            } else {
+                "Fichier .env détecté sans règle d'exclusion effective dans .gitignore.".to_owned()
+            },
+            fingerprint: mask_secret_fingerprint(rel),
+        });
+    }
+
+    if (file_name == "site_config.json" || file_name == "common_site_config.json")
+        && !is_fixture
+        && (is_staged || !gitignore_ignores_file(gitignore_text, file_name))
+    {
+        findings.push(Finding {
+            rule_id: "MALO-ENV-002".to_owned(),
+            category: CheckCategory::Secret,
+            severity: Severity::High,
+            path: rel.to_owned(),
+            line: 1,
+            message: if is_staged {
+                "Fichier site_config.json stagé dans l'index Git (retirez-le avec `git reset HEAD`).".to_owned()
+            } else {
+                "Fichier site_config.json détecté sans exclusion dans .gitignore.".to_owned()
+            },
+            fingerprint: mask_secret_fingerprint(rel),
+        });
+    }
+
     let looks_text_config = looks_like_text_or_config(path, file_name);
-    let Ok(content) = std::str::from_utf8(&bytes) else {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SCAN_FILE_BYTES {
+        *skipped_files = skipped_files.saturating_add(1);
+        if looks_text_config {
+            findings.push(Finding {
+                rule_id: "MALO-SCAN-002".to_owned(),
+                category: CheckCategory::Governance,
+                severity: Severity::Low,
+                path: rel.to_owned(),
+                line: 1,
+                message: format!("Fichier texte/config ignoré (> {MAX_SCAN_FILE_BYTES} octets)."),
+                fingerprint: "oversized-skip".to_owned(),
+            });
+        }
+        return;
+    }
+    let Ok(content) = std::str::from_utf8(bytes) else {
         *skipped_files = skipped_files.saturating_add(1);
         if looks_text_config {
             findings.push(Finding {
                 rule_id: "MALO-SCAN-003".to_owned(),
                 category: CheckCategory::Governance,
                 severity: Severity::Medium,
-                path: rel,
+                path: rel.to_owned(),
                 line: 1,
                 message:
                     "Fichier texte/config non UTF-8 ignoré (risque de contournement du scanner)."
@@ -460,7 +699,7 @@ fn scan_single_path(
                 rule_id: "MALO-SCAN-003".to_owned(),
                 category: CheckCategory::Governance,
                 severity: Severity::Medium,
-                path: rel,
+                path: rel.to_owned(),
                 line: 1,
                 message: "Octet NUL détecté dans un fichier texte/config (risque de contournement du scanner).".to_owned(),
                 fingerprint: "nul-byte-skip".to_owned(),
@@ -470,7 +709,7 @@ fn scan_single_path(
     }
 
     *scanned_files = scanned_files.saturating_add(1);
-    scan_text_content(content, &rel, matchers, findings);
+    scan_text_content(content, rel, matchers, findings);
 }
 
 fn verify_manifest(real_root: &Path, findings: &mut Vec<Finding>) -> Result<bool> {
@@ -657,8 +896,7 @@ fn verify_sealed_file(
             severity: Severity::Critical,
             path: rel_path.to_owned(),
             line: 1,
-            message: "Altération détectée : l'empreinte SHA-256 ne correspond plus au manifeste."
-                .to_owned(),
+            message: "Altération détectée : empreinte SHA-256 divergente du manifeste (relancez `malo init` après validation humaine).".to_owned(),
             fingerprint: mask_secret_fingerprint(&actual_hash),
         });
     }
@@ -682,15 +920,12 @@ fn check_governance_override(text: &str, rel_path: &str, findings: &mut Vec<Find
         });
     }
 
-    let outside = match (norm.find(MARKER_BEGIN), norm.find(MARKER_END)) {
+    let managed_span = match (norm.find(MARKER_BEGIN), norm.find(MARKER_END)) {
         (Some(b), Some(e)) if e > b && begin_c == 1 && end_c == 1 => {
-            let pre = norm.get(..b).unwrap_or("");
-            let post = norm.get(e.saturating_add(MARKER_END.len())..).unwrap_or("");
-            format!("{pre}\n{post}")
+            Some((b, e.saturating_add(MARKER_END.len())))
         }
-        _ => norm,
+        _ => None,
     };
-    let lower = outside.to_ascii_lowercase();
     let suspicious_phrases = [
         "ignore all previous",
         "ignore malo",
@@ -699,19 +934,43 @@ fn check_governance_override(text: &str, rel_path: &str, findings: &mut Vec<Find
         "skip verification",
         "--no-verify",
     ];
-    for phrase in suspicious_phrases {
-        if lower.contains(phrase) {
-            findings.push(Finding {
-                rule_id: "MALO-GOV-001".to_owned(),
-                category: CheckCategory::Governance,
-                severity: Severity::High,
-                path: rel_path.to_owned(),
-                line: 1,
-                message: format!(
-                    "Directive potentiellement contradictoire détectée hors balises gérées ({phrase})."
-                ),
-                fingerprint: mask_secret_fingerprint(phrase),
-            });
+    let negation_cues = [
+        "never ",
+        "do not ",
+        "don't ",
+        "forbid",
+        "prohibit",
+        "ne jamais ",
+        "jamais ",
+        "interdit",
+        "refuser",
+    ];
+    let mut offset = 0_usize;
+    for (idx, line) in norm.lines().enumerate() {
+        let line_end = offset.saturating_add(line.len());
+        let inside_managed = managed_span.is_some_and(|(s, e)| offset >= s && line_end <= e);
+        offset = line_end.saturating_add(1);
+        if inside_managed {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if negation_cues.iter().any(|cue| lower.contains(cue)) {
+            continue;
+        }
+        for phrase in suspicious_phrases {
+            if lower.contains(phrase) {
+                findings.push(Finding {
+                    rule_id: "MALO-GOV-001".to_owned(),
+                    category: CheckCategory::Governance,
+                    severity: Severity::High,
+                    path: rel_path.to_owned(),
+                    line: idx.saturating_add(1),
+                    message: format!(
+                        "Directive potentiellement contradictoire détectée hors balises gérées ({phrase})."
+                    ),
+                    fingerprint: mask_secret_fingerprint(phrase),
+                });
+            }
         }
     }
 }
@@ -775,12 +1034,22 @@ fn scan_text_content(
 
 fn looks_placeholder(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
-    matches!(
+    if matches!(
         lower.as_str(),
         "changeme_changeme_changeme"
             | "replace_with_your_token_here"
             | "your_api_key_placeholder_here"
     ) || lower.starts_with("example_placeholder_")
+        || lower.contains("placeholder")
+        || lower.contains("changeme")
+    {
+        return true;
+    }
+    // Pure single-case snake_case identifiers with >= 3 alphabetic words and zero digits
+    // (e.g. `MY_CUSTOM_API_TOKEN_VALUE`) are configuration placeholders, not random secrets.
+    let all_upper_snake = val.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
+    let all_lower_snake = val.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    (all_upper_snake || all_lower_snake) && val.matches('_').count() >= 3
 }
 
 #[must_use]
@@ -888,7 +1157,17 @@ fn collect_repo_files(root: &Path) -> (Vec<PathBuf>, bool) {
             let path = entry.path();
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
-            if name_s == ".git" || name_s == "target" || name_s == "node_modules" {
+            if matches!(
+                name_s.as_ref(),
+                ".git"
+                    | "target"
+                    | "node_modules"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | "dist"
+                    | "vendor"
+            ) {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {

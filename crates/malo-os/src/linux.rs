@@ -142,6 +142,49 @@ pub fn check_gui_runtime_prereqs() -> Result<()> {
     Ok(())
 }
 
+/// Safe RAII wrapper around `smithay-clipboard` bound to a live Wayland display handle.
+/// Kept in `malo-os` so `malo-ui` remains 100% `#![forbid(unsafe_code)]`.
+pub struct WaylandClipboard {
+    inner: smithay_clipboard::Clipboard,
+}
+
+impl WaylandClipboard {
+    /// Creates a Wayland clipboard from an active `winit` display handle.
+    ///
+    /// # Safety contract
+    /// The caller MUST drop `WaylandClipboard` before the underlying Wayland `EventLoop` /
+    /// `wl_display` is destroyed.
+    #[must_use]
+    pub fn from_raw_display_handle(handle: raw_window_handle::RawDisplayHandle) -> Option<Self> {
+        let raw_window_handle::RawDisplayHandle::Wayland(wl) = handle else {
+            return None;
+        };
+        let ptr = wl.display.as_ptr();
+        // SAFETY: `wl.display` is a live `NonNull<wl_display>` obtained from `EventLoop::display_handle()`;
+        // `WaylandClipboard` is owned by the event-loop scope and dropped before `EventLoop` drops.
+        let inner = unsafe { smithay_clipboard::Clipboard::new(ptr) };
+        Some(Self { inner })
+    }
+
+    #[must_use]
+    pub fn load(&self) -> Option<String> {
+        self.inner.load().ok()
+    }
+
+    pub fn store(&self, text: &str) {
+        self.inner.store(text);
+    }
+
+    #[must_use]
+    pub fn load_primary(&self) -> Option<String> {
+        self.inner.load_primary().ok()
+    }
+
+    pub fn store_primary(&self, text: &str) {
+        self.inner.store_primary(text);
+    }
+}
+
 /// Inspects kernel peer credentials via `SO_PEERCRED` on a connected Linux `AF_UNIX` stream socket.
 ///
 /// # Errors
@@ -931,6 +974,7 @@ fn validate_popup_spawn_params(
 pub enum PopupStdioMode {
     Approval,
     SecretPrompt,
+    SshHostPrompt,
 }
 
 impl PopupStdioMode {
@@ -939,6 +983,7 @@ impl PopupStdioMode {
         match self {
             Self::Approval => "--stdio-approval",
             Self::SecretPrompt => "--stdio-secret-prompt",
+            Self::SshHostPrompt => "--stdio-ssh-host-prompt",
         }
     }
 }

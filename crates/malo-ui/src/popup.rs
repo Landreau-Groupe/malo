@@ -208,7 +208,14 @@ fn populate_popup_window(win: &ApprovalPopupWindow, req: &ApprovalRequest) {
     win.set_kind_icon(kind_icon.into());
     // Authoritative fields were already validated free of ANSI/control/bidi chars.
     win.set_target_text(req.target.as_str().into());
-    win.set_action_text(req.action.as_str().into());
+    let human_action = match req.action.as_str() {
+        "read" => "lecture",
+        "write" => "écriture",
+        "ssh_exec" => "exécution SSH",
+        "injection_aveugle" => "injection aveugle",
+        other => other,
+    };
+    win.set_action_text(human_action.into());
     win.set_risk_label(req.risk.label_fr().into());
     win.set_caller_meta(format!("PID {} · PPID {}", req.caller_pid, req.caller_ppid).into());
 

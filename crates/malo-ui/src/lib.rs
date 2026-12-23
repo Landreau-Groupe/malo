@@ -27,7 +27,7 @@ mod generated {
 
 pub use generated::{
     ApprovalPopupWindow, AuditRow, FindingRow, HostRow, MaloMainWindow, RuleRow,
-    SecretPromptWindow, SecretRow,
+    SecretPromptWindow, SecretRow, SshHostPromptWindow,
 };
 
 #[forbid(unsafe_code)]
@@ -36,6 +36,8 @@ pub mod controller;
 pub mod popup;
 #[forbid(unsafe_code)]
 pub mod secret_popup;
+#[forbid(unsafe_code)]
+pub mod ssh_host_popup;
 #[cfg(target_os = "linux")]
 #[forbid(unsafe_code)]
 mod wayland_fallback;

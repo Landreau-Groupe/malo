@@ -16,95 +16,128 @@ use crate::context::{AppContext, EXIT_ALERT, EXIT_OK, safe_disp};
 )]
 pub fn run_audit(ctx: &AppContext, args: &AuditArgs) -> Result<i32> {
     match &args.subcommand {
-        AuditSubcommand::Tail { lines } => {
-            let (entries, archived_used) = read_tail_audit_entries(ctx, *lines)?;
-            if archived_used > 0 {
-                println!("(incluant {archived_used} segment(s) archivé(s))");
-            }
-            if entries.is_empty() {
-                println!("Journal d'audit vide.");
-                return Ok(EXIT_OK);
-            }
-            for e in entries {
-                println!(
-                    "#{} [{}] {} {} {} -> {} ({})",
-                    e.seq,
-                    strip_unsafe_display_chars(&e.timestamp),
-                    e.category.as_str(),
-                    strip_unsafe_display_chars(&e.action),
-                    e.decision.as_str(),
-                    strip_unsafe_display_chars(&e.target),
-                    strip_unsafe_display_chars(&e.detail)
-                );
-            }
-            Ok(EXIT_OK)
-        }
-        AuditSubcommand::Verify => {
-            let report = verify_audit_files(
-                &ctx.paths.audit_file,
-                &ctx.paths.audit_state_file,
-                &ctx.paths.audit_anchor_file,
-            )?;
-            let archived = list_archived_audit_segments(&ctx.paths.state_dir).len();
-            let note = if archived > 0 {
-                format!(" ({archived} segment(s) archivé(s) non inclus)")
-            } else {
-                String::new()
-            };
-            if report.ok {
-                println!(
-                    "CHAÎNE VÉRIFIÉE (segment actif{note}) : {} entrée(s), tête = {}",
-                    report.entries_checked, report.head_hash
-                );
-                Ok(EXIT_OK)
-            } else {
-                eprintln!(
-                    "ALTÉRATION DÉTECTÉE (segment actif, ligne {:?}) : {}",
-                    report.error_line,
-                    strip_unsafe_display_chars(report.reason.as_deref().unwrap_or("inconnue"))
-                );
-                Ok(EXIT_ALERT)
-            }
-        }
+        AuditSubcommand::Tail { lines } => run_audit_tail(ctx, *lines),
+        AuditSubcommand::Verify => run_audit_verify(ctx),
         AuditSubcommand::Export { format, output } => {
-            let report = verify_audit_files(
-                &ctx.paths.audit_file,
-                &ctx.paths.audit_state_file,
-                &ctx.paths.audit_anchor_file,
-            )?;
-            if !report.ok {
-                eprintln!(
-                    "AVERTISSEMENT : intégrité du segment actif compromise (ligne {:?}) : {}",
-                    report.error_line,
-                    strip_unsafe_display_chars(report.reason.as_deref().unwrap_or("inconnue"))
-                );
-            }
-            let (entries, _) = read_all_audit_entries(ctx)?;
-            let payload = match format {
-                ExportFormat::Json => export_json(&entries)?,
-                ExportFormat::Csv => export_csv(&entries),
-            };
-            if let Some(out_path) = output {
-                let abs = if out_path.is_absolute() {
-                    out_path.clone()
-                } else {
-                    std::env::current_dir()
-                        .map_err(|err| MaloError::io("lecture dossier courant", err))?
-                        .join(out_path)
-                };
-                reject_protected_state_overwrite(ctx, &abs)?;
-                write_atomic_nofollow(&abs, &payload, false)?;
-                println!(
-                    "{} entrée(s) exportée(s) dans {}.",
-                    entries.len(),
-                    safe_disp(&abs)
-                );
-            } else {
-                print!("{payload}");
-            }
-            Ok(EXIT_OK)
+            run_audit_export(ctx, *format, output.as_deref())
         }
     }
+}
+
+#[allow(clippy::print_stdout, reason = "sortie CLI `malo audit tail`")]
+fn run_audit_tail(ctx: &AppContext, lines: usize) -> Result<i32> {
+    if lines == 0 {
+        println!("0 entrée demandée (-n 0).");
+        return Ok(EXIT_OK);
+    }
+    let (entries, archived_used) = read_tail_audit_entries(ctx, lines)?;
+    if archived_used > 0 {
+        println!("(incluant {archived_used} segment(s) archivé(s))");
+    }
+    if entries.is_empty() {
+        println!("Journal d'audit vide.");
+        return Ok(EXIT_OK);
+    }
+    for e in entries {
+        println!(
+            "#{} [{}] {} {} {} -> {} ({})",
+            e.seq,
+            strip_unsafe_display_chars(&e.timestamp),
+            e.category.as_str(),
+            strip_unsafe_display_chars(&e.action),
+            e.decision.as_str(),
+            strip_unsafe_display_chars(&e.target),
+            strip_unsafe_display_chars(&e.detail)
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI `malo audit verify`"
+)]
+fn run_audit_verify(ctx: &AppContext) -> Result<i32> {
+    let report = verify_audit_files(
+        &ctx.paths.audit_file,
+        &ctx.paths.audit_state_file,
+        &ctx.paths.audit_anchor_file,
+    )?;
+    let archived = list_archived_audit_segments(&ctx.paths.state_dir).len();
+    let note = if archived > 0 {
+        format!(" ({archived} segment(s) archivé(s) non inclus)")
+    } else {
+        String::new()
+    };
+    if report.ok {
+        println!(
+            "CHAÎNE VÉRIFIÉE (segment actif{note}) : {} entrée(s), tête = {}",
+            report.entries_checked, report.head_hash
+        );
+        Ok(EXIT_OK)
+    } else {
+        let line_suffix = report
+            .error_line
+            .map_or_else(String::new, |n| format!(", ligne {n}"));
+        eprintln!(
+            "ALTÉRATION DÉTECTÉE ({}, segment actif{line_suffix}) : {}",
+            safe_disp(&ctx.paths.audit_file),
+            strip_unsafe_display_chars(report.reason.as_deref().unwrap_or("inconnue"))
+        );
+        eprintln!(
+            "Action conseillée : sauvegardez les preuves via `malo audit export --format json` puis vérifiez `{}` et `{}`.",
+            safe_disp(&ctx.paths.audit_file),
+            safe_disp(&ctx.paths.audit_anchor_file)
+        );
+        Ok(EXIT_ALERT)
+    }
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI `malo audit export`"
+)]
+fn run_audit_export(ctx: &AppContext, format: ExportFormat, output: Option<&Path>) -> Result<i32> {
+    let report = verify_audit_files(
+        &ctx.paths.audit_file,
+        &ctx.paths.audit_state_file,
+        &ctx.paths.audit_anchor_file,
+    )?;
+    if !report.ok {
+        let line_suffix = report
+            .error_line
+            .map_or_else(String::new, |n| format!(" (ligne {n})"));
+        eprintln!(
+            "AVERTISSEMENT : intégrité du segment actif compromise{line_suffix} : {}",
+            strip_unsafe_display_chars(report.reason.as_deref().unwrap_or("inconnue"))
+        );
+    }
+    let (entries, _) = read_all_audit_entries(ctx)?;
+    let payload = match format {
+        ExportFormat::Json => export_json(&entries)?,
+        ExportFormat::Csv => export_csv(&entries),
+    };
+    if let Some(out_path) = output {
+        let abs = if out_path.is_absolute() {
+            out_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|err| MaloError::io("lecture dossier courant", err))?
+                .join(out_path)
+        };
+        reject_protected_state_overwrite(ctx, &abs)?;
+        write_atomic_nofollow(&abs, &payload, false)?;
+        println!(
+            "{} entrée(s) exportée(s) dans {}.",
+            entries.len(),
+            safe_disp(&abs)
+        );
+    } else {
+        print!("{payload}");
+    }
+    Ok(EXIT_OK)
 }
 
 fn reject_protected_state_overwrite(ctx: &AppContext, target: &Path) -> Result<()> {
@@ -260,11 +293,13 @@ pub fn run_status(ctx: &AppContext) -> Result<i32> {
         if platform.is_wsl2 { " (WSL2)" } else { "" }
     );
     println!(
-        "Mode : {} · config : {}",
+        "Stockage : {} · config : {}",
         if ctx.paths.portable {
-            "portable"
+            "portable (dossier exécutable)"
+        } else if ctx.config_override.is_some() {
+            "config explicite (--config)"
         } else {
-            "installé OS"
+            "standard OS"
         },
         safe_disp(&ctx.paths.config_file)
     );

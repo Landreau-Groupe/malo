@@ -12,6 +12,7 @@ use crate::context::{AppContext, EXIT_ALERT, EXIT_OK, safe_disp};
 pub fn run_guard(ctx: &mut AppContext, args: &GuardArgs) -> Result<i32> {
     match &args.subcommand {
         GuardSubcommand::Status => Ok(run_status(ctx)),
+        GuardSubcommand::List => Ok(run_list(ctx)),
         GuardSubcommand::CheckConfig => run_check_config(ctx),
         GuardSubcommand::TestRule { path, action } => run_test_rule(ctx, path, *action),
         GuardSubcommand::AddDir {
@@ -19,14 +20,57 @@ pub fn run_guard(ctx: &mut AppContext, args: &GuardArgs) -> Result<i32> {
             label,
             allow_ttl,
         } => run_add_rule(ctx, path, label, !allow_ttl, false),
+        GuardSubcommand::RemoveDir { path } => run_remove_rule(ctx, path, false),
         GuardSubcommand::AddFile {
             glob,
             label,
             allow_ttl,
         } => run_add_rule(ctx, glob, label, !allow_ttl, true),
+        GuardSubcommand::RemoveFile { glob } => run_remove_rule(ctx, glob, true),
         GuardSubcommand::DryRun => run_dry_run(ctx),
         GuardSubcommand::Daemon { max_requests } => run_daemon(ctx, *max_requests),
     }
+}
+
+#[allow(clippy::print_stdout, reason = "sortie CLI de `malo guard list`")]
+fn run_list(ctx: &AppContext) -> i32 {
+    if !ctx.config.guard.enabled {
+        println!("ATTENTION : guard.enabled = false dans la configuration active.");
+    }
+    println!(
+        "Règles de protection ({} dossier(s), {} glob(s), {} exclusion(s)) :",
+        ctx.config.guard.protected_dirs.len(),
+        ctx.config.guard.protected_files.len(),
+        ctx.config.guard.exclusions.len()
+    );
+    for d in &ctx.config.guard.protected_dirs {
+        let lbl = if d.label.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", strip_unsafe_display_chars(&d.label))
+        };
+        println!(
+            "  [dossier | {}] {}{lbl}",
+            if d.strict { "strict" } else { "TTL" },
+            strip_unsafe_display_chars(&d.path),
+        );
+    }
+    for f in &ctx.config.guard.protected_files {
+        let lbl = if f.label.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", strip_unsafe_display_chars(&f.label))
+        };
+        println!(
+            "  [glob    | {}] {}{lbl}",
+            if f.strict { "strict" } else { "TTL" },
+            strip_unsafe_display_chars(&f.glob),
+        );
+    }
+    for ex in &ctx.config.guard.exclusions {
+        println!("  [exclusion] {}", strip_unsafe_display_chars(ex));
+    }
+    EXIT_OK
 }
 
 #[allow(clippy::print_stdout, reason = "sortie CLI de `malo guard status`")]
@@ -78,6 +122,12 @@ fn run_status(ctx: &AppContext) -> i32 {
     reason = "sortie CLI de `malo guard check-config`"
 )]
 fn run_check_config(ctx: &AppContext) -> Result<i32> {
+    if ctx.config_override.is_some() && std::fs::symlink_metadata(&ctx.paths.config_file).is_err() {
+        return Err(MaloError::Config(format!(
+            "fichier de configuration introuvable : {}",
+            safe_disp(&ctx.paths.config_file)
+        )));
+    }
     let _policy = GuardPolicy::compile(&ctx.config, &ctx.paths.config_dir, &[], ctx.flavor)?;
     println!(
         "Configuration valide : {} ({} dossier(s), {} glob(s)).",
@@ -137,6 +187,18 @@ fn run_add_rule(
     is_glob: bool,
 ) -> Result<i32> {
     if is_glob {
+        if ctx
+            .config
+            .guard
+            .protected_files
+            .iter()
+            .any(|f| f.glob == value)
+        {
+            return Err(MaloError::Config(format!(
+                "règle glob déjà présente : '{}'",
+                strip_unsafe_display_chars(value)
+            )));
+        }
         ctx.config.guard.protected_files.push(FileRule {
             glob: value.to_owned(),
             actions: vec![AccessKind::Read, AccessKind::Write],
@@ -144,6 +206,24 @@ fn run_add_rule(
             label: label.to_owned(),
         });
     } else {
+        if ctx
+            .config
+            .guard
+            .protected_dirs
+            .iter()
+            .any(|d| d.path == value)
+        {
+            return Err(MaloError::Config(format!(
+                "règle dossier déjà présente : '{}'",
+                strip_unsafe_display_chars(value)
+            )));
+        }
+        if !std::path::Path::new(value).exists() {
+            eprintln!(
+                "AVERTISSEMENT : le dossier '{}' n'existe pas encore sur le disque.",
+                strip_unsafe_display_chars(value)
+            );
+        }
         ctx.config.guard.protected_dirs.push(DirRule {
             path: value.to_owned(),
             actions: vec![AccessKind::Read, AccessKind::Write],
@@ -187,25 +267,117 @@ fn run_add_rule(
     }
 }
 
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI de `malo guard remove-dir/remove-file`"
+)]
+fn run_remove_rule(ctx: &mut AppContext, value: &str, is_glob: bool) -> Result<i32> {
+    let kind_lbl = if is_glob { "glob" } else { "dossier" };
+    let enforce = ctx.config.security_level != SecurityLevel::Portable;
+    if is_glob {
+        let Some(pos) = ctx
+            .config
+            .guard
+            .protected_files
+            .iter()
+            .position(|f| f.glob == value)
+        else {
+            return Err(MaloError::Config(format!(
+                "règle glob introuvable : '{}'",
+                strip_unsafe_display_chars(value)
+            )));
+        };
+        let removed = ctx.config.guard.protected_files.remove(pos);
+        match ctx.save_config(
+            AuditCategory::Guard,
+            "guard_rule_remove",
+            &format!("retrait {kind_lbl} '{value}'"),
+            enforce,
+        ) {
+            Ok(warn) => {
+                println!(
+                    "Règle {kind_lbl} retirée : {}",
+                    strip_unsafe_display_chars(value)
+                );
+                if let Some(w) = warn {
+                    eprintln!("ALERTE : {w}");
+                }
+                Ok(EXIT_OK)
+            }
+            Err(err) => {
+                ctx.config.guard.protected_files.insert(pos, removed);
+                Err(err)
+            }
+        }
+    } else {
+        let Some(pos) = ctx
+            .config
+            .guard
+            .protected_dirs
+            .iter()
+            .position(|d| d.path == value)
+        else {
+            return Err(MaloError::Config(format!(
+                "règle dossier introuvable : '{}'",
+                strip_unsafe_display_chars(value)
+            )));
+        };
+        let removed = ctx.config.guard.protected_dirs.remove(pos);
+        match ctx.save_config(
+            AuditCategory::Guard,
+            "guard_rule_remove",
+            &format!("retrait {kind_lbl} '{value}'"),
+            enforce,
+        ) {
+            Ok(warn) => {
+                println!(
+                    "Règle {kind_lbl} retirée : {}",
+                    strip_unsafe_display_chars(value)
+                );
+                if let Some(w) = warn {
+                    eprintln!("ALERTE : {w}");
+                }
+                Ok(EXIT_OK)
+            }
+            Err(err) => {
+                ctx.config.guard.protected_dirs.insert(pos, removed);
+                Err(err)
+            }
+        }
+    }
+}
+
 #[allow(clippy::print_stdout, reason = "sortie CLI de `malo guard dry-run`")]
 fn run_dry_run(ctx: &AppContext) -> Result<i32> {
     let _policy = GuardPolicy::compile(&ctx.config, &ctx.paths.config_dir, &[], ctx.flavor)?;
     let fanotify = malo_os::probe_fanotify_support();
+    if !ctx.config.guard.enabled {
+        println!("ATTENTION : guard.enabled = false dans la configuration active.");
+    }
     println!("Simulation guard (aucune interception noyau installée) :");
     for d in &ctx.config.guard.protected_dirs {
+        let lbl = if d.label.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", strip_unsafe_display_chars(&d.label))
+        };
         println!(
-            "  [dossier   | {}] {} ({})",
+            "  [dossier   | {}] {}{lbl}",
             if d.strict { "strict" } else { "TTL" },
             strip_unsafe_display_chars(&d.path),
-            strip_unsafe_display_chars(&d.label)
         );
     }
     for f in &ctx.config.guard.protected_files {
+        let lbl = if f.label.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", strip_unsafe_display_chars(&f.label))
+        };
         println!(
-            "  [glob      | {}] {} ({})",
+            "  [glob      | {}] {}{lbl}",
             if f.strict { "strict" } else { "TTL" },
             strip_unsafe_display_chars(&f.glob),
-            strip_unsafe_display_chars(&f.label)
         );
     }
     for ex in &ctx.config.guard.exclusions {
@@ -237,7 +409,7 @@ fn run_daemon(ctx: &mut AppContext, max_requests: Option<usize>) -> Result<i32> 
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(
     clippy::print_stdout,
     clippy::print_stderr,
@@ -248,9 +420,14 @@ fn run_level2_ipc_daemon(ctx: &mut AppContext, max_requests: Option<usize>) -> R
     use malo_core::ipc_proto::{IPC_PROTOCOL_VERSION, IpcMessage};
 
     let server = malo_ipc::LocalIpcServer::bind(&ctx.paths.socket_file)?;
+    #[cfg(unix)]
     println!(
         "Démon Malo Niveau 2 démarré sur socket local {} (0 port TCP).",
         safe_disp(&ctx.paths.socket_file)
+    );
+    #[cfg(windows)]
+    println!(
+        "Démon Malo Niveau 2 démarré sur Named Pipe local Windows (PIPE_REJECT_REMOTE_CLIENTS, 0 port TCP)."
     );
 
     let mut handled_count = 0_usize;
@@ -315,7 +492,7 @@ fn run_level2_ipc_daemon(ctx: &mut AppContext, max_requests: Option<usize>) -> R
     Ok(EXIT_OK)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_level2_reload(
     was_portable: bool,
     reload_override: Option<&std::path::Path>,
@@ -368,7 +545,7 @@ fn handle_level2_reload(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn read_audit_anchor_for_status(anchor_path: &std::path::Path) -> String {
     match std::fs::symlink_metadata(anchor_path) {
         Ok(meta) if meta.file_type().is_file() => {
@@ -382,10 +559,10 @@ fn read_audit_anchor_for_status(anchor_path: &std::path::Path) -> String {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn run_level2_ipc_daemon(_ctx: &mut AppContext, _max_requests: Option<usize>) -> Result<i32> {
     Err(MaloError::LevelUnavailable(
-        "démon IPC Niveau 2 réservé aux plateformes Unix (Named Pipe Windows planifié sous service dédié)".to_owned(),
+        "démon IPC Niveau 2 non disponible sur cette plateforme".to_owned(),
     ))
 }
 
