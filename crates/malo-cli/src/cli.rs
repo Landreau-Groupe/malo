@@ -683,18 +683,21 @@ pub struct VaultExecArgs {
 )]
 pub struct PopupArgs {
     /// Lit une trame `ApprovalRequest` sur `stdin` et renvoie `ApprovalResponse` sur `stdout`.
-    #[arg(long, conflicts_with_all = ["stdio_secret_prompt", "stdio_ssh_host_prompt", "demo_secret", "demo_ssh_host"])]
+    #[arg(long, conflicts_with_all = ["stdio_approval_notify", "stdio_secret_prompt", "stdio_ssh_host_prompt", "demo_secret", "demo_ssh_host"])]
     pub stdio_approval: bool,
+    /// Comme `--stdio-approval`, mais affiche d'abord une notification système native à cliquer.
+    #[arg(long, conflicts_with_all = ["stdio_approval", "stdio_secret_prompt", "stdio_ssh_host_prompt", "demo_secret", "demo_ssh_host"])]
+    pub stdio_approval_notify: bool,
     /// Lit une trame `SecretPromptRequest` sur `stdin` et renvoie `SecretPromptResponse` sur `stdout`.
-    #[arg(long, conflicts_with_all = ["stdio_approval", "stdio_ssh_host_prompt", "demo_secret", "demo_ssh_host"])]
+    #[arg(long, conflicts_with_all = ["stdio_approval", "stdio_approval_notify", "stdio_ssh_host_prompt", "demo_secret", "demo_ssh_host"])]
     pub stdio_secret_prompt: bool,
     /// Lit une trame `SshHostPromptRequest` sur `stdin` et renvoie `SshHostPromptResponse` sur `stdout`.
-    #[arg(long, conflicts_with_all = ["stdio_approval", "stdio_secret_prompt", "demo_secret", "demo_ssh_host"])]
+    #[arg(long, conflicts_with_all = ["stdio_approval", "stdio_approval_notify", "stdio_secret_prompt", "demo_secret", "demo_ssh_host"])]
     pub stdio_ssh_host_prompt: bool,
     /// Lance un aperçu du pop-up de saisie sécurisée d'un secret.
-    #[arg(long, conflicts_with_all = ["stdio_approval", "stdio_secret_prompt", "stdio_ssh_host_prompt", "demo_ssh_host"])]
+    #[arg(long, conflicts_with_all = ["stdio_approval", "stdio_approval_notify", "stdio_secret_prompt", "stdio_ssh_host_prompt", "demo_ssh_host"])]
     pub demo_secret: bool,
     /// Lance un aperçu du pop-up d'enregistrement d'un nouvel hôte SSH.
-    #[arg(long, conflicts_with_all = ["stdio_approval", "stdio_secret_prompt", "stdio_ssh_host_prompt", "demo_secret"])]
+    #[arg(long, conflicts_with_all = ["stdio_approval", "stdio_approval_notify", "stdio_secret_prompt", "stdio_ssh_host_prompt", "demo_secret"])]
     pub demo_ssh_host: bool,
 }

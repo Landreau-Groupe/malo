@@ -999,6 +999,7 @@ fn spawn_fanotify_worker(
     let worker_anchor_file = ctx.paths.audit_anchor_file.clone();
     let worker_timeout = ctx.config.guard.timeout_seconds;
     let worker_ttl = ctx.config.guard.allow_ttl_seconds;
+    let worker_notify_before_popup = ctx.config.guard.notify_before_popup;
     let audit_tx_worker = audit_tx.clone();
     let fallback_target = event
         .resolved_path
@@ -1016,6 +1017,7 @@ fn spawn_fanotify_worker(
                 &worker_anchor_file,
                 worker_timeout,
                 worker_ttl,
+                worker_notify_before_popup,
                 &worker_guard,
                 &worker_cache,
                 &audit_tx_worker,
@@ -1082,6 +1084,7 @@ fn handle_fanotify_worker(
     anchor_file: &std::path::Path,
     timeout_seconds: u64,
     allow_ttl_seconds: u64,
+    notify_before_popup: bool,
     guard: &malo_os::linux::FanotifyGuard,
     ttl_cache: &std::sync::Mutex<malo_core::policy::TtlCache>,
     audit_tx: &std::sync::mpsc::SyncSender<Level3AuditMsg>,
@@ -1130,6 +1133,7 @@ fn handle_fanotify_worker(
     let (mut allow, reason) = prompt_fanotify_approval(
         timeout_seconds,
         allow_ttl_seconds,
+        notify_before_popup,
         guard,
         exe,
         &proc_info,
@@ -1243,6 +1247,7 @@ fn killswitch_allows_access(
 fn prompt_fanotify_approval(
     timeout_seconds: u64,
     allow_ttl_seconds: u64,
+    notify_before_popup: bool,
     guard: &malo_os::linux::FanotifyGuard,
     exe: &std::path::Path,
     proc_info: &malo_os::ProcessInfo,
@@ -1258,7 +1263,7 @@ fn prompt_fanotify_approval(
         encode_frame,
     };
     use malo_core::ssh::RiskLevel;
-    use malo_os::linux::{extract_safe_display_env, spawn_popup_stdio};
+    use malo_os::linux::{PopupStdioMode, extract_safe_display_env, spawn_popup_mode_stdio};
 
     let Ok(nonce) = malo_os::generate_nonce_hex() else {
         return (false, "échec CSPRNG nonce (fail-closed)".to_owned());
@@ -1292,8 +1297,14 @@ fn prompt_fanotify_approval(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let resp = spawn_popup_stdio(
+    let mode = if notify_before_popup {
+        PopupStdioMode::ApprovalNotify
+    } else {
+        PopupStdioMode::Approval
+    };
+    let resp = spawn_popup_mode_stdio(
         exe,
+        mode,
         Some((caller_uid, target_group)),
         &env_refs,
         &frame,

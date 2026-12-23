@@ -497,17 +497,31 @@ pub(crate) fn read_single_stdio_frame(label: &str) -> Result<IpcMessage> {
 }
 
 /// Reads a single `ApprovalRequest` frame from `stdin` (anonymous pipe), rejects trailing bytes,
-/// opens the fail-closed pop-up, and writes the bound `ApprovalResponse` frame to `stdout`.
+/// runs an optional notification `gate` before opening the fail-closed pop-up, and writes the
+/// bound `ApprovalResponse` frame to `stdout`.
 ///
 /// # Errors
 /// Returns an error if framing, trailing-byte check, or stdout writing fails.
-pub fn run_popup_stdio(has_gui_session: bool) -> Result<()> {
+pub fn run_popup_stdio_with_gate<F>(has_gui_session: bool, gate: F) -> Result<()>
+where
+    F: FnOnce(&ApprovalRequest) -> Option<String>,
+{
     let IpcMessage::ApprovalRequest(req) = read_single_stdio_frame("pop-up")? else {
         return Err(MaloError::Ipc(
             "message ApprovalRequest attendu sur stdin".to_owned(),
         ));
     };
-    let resp = run_popup_request(&req, has_gui_session);
+    let resp = if let Some(deny_reason) = gate(&req) {
+        ApprovalResponse {
+            version: malo_core::ipc_proto::IPC_PROTOCOL_VERSION,
+            id: req.id.clone(),
+            nonce: req.nonce.clone(),
+            decision: ApprovalDecision::Deny,
+            human_reason: deny_reason,
+        }
+    } else {
+        run_popup_request(&req, has_gui_session)
+    };
     let frame = Zeroizing::new(encode_frame(&IpcMessage::ApprovalResponse(resp))?);
     let mut stdout = std::io::stdout().lock();
     stdout
@@ -517,6 +531,15 @@ pub fn run_popup_stdio(has_gui_session: bool) -> Result<()> {
         .flush()
         .map_err(|err| MaloError::io("flush réponse pop-up stdout", err))?;
     Ok(())
+}
+
+/// Reads a single `ApprovalRequest` frame from `stdin` (anonymous pipe), rejects trailing bytes,
+/// opens the fail-closed pop-up, and writes the bound `ApprovalResponse` frame to `stdout`.
+///
+/// # Errors
+/// Returns an error if framing, trailing-byte check, or stdout writing fails.
+pub fn run_popup_stdio(has_gui_session: bool) -> Result<()> {
+    run_popup_stdio_with_gate(has_gui_session, |_| None)
 }
 
 /// Builds a synthetic demo request using a real CSPRNG nonce (never falls back to a static nonce).

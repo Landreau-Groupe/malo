@@ -1022,6 +1022,7 @@ fn validate_popup_spawn_params(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupStdioMode {
     Approval,
+    ApprovalNotify,
     SecretPrompt,
     SshHostPrompt,
 }
@@ -1031,6 +1032,7 @@ impl PopupStdioMode {
     pub const fn cli_flag(self) -> &'static str {
         match self {
             Self::Approval => "--stdio-approval",
+            Self::ApprovalNotify => "--stdio-approval-notify",
             Self::SecretPrompt => "--stdio-secret-prompt",
             Self::SshHostPrompt => "--stdio-ssh-host-prompt",
         }

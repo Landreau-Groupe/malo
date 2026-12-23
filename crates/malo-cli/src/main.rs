@@ -130,6 +130,33 @@ fn dispatch_popup(args: &crate::cli::PopupArgs) -> Result<i32> {
     let has_gui = malo_os::current_platform_info().has_gui_session;
     if args.stdio_approval {
         malo_ui::popup::run_popup_stdio(has_gui)?;
+    } else if args.stdio_approval_notify {
+        malo_ui::popup::run_popup_stdio_with_gate(has_gui, |req| {
+            if !has_gui {
+                return None;
+            }
+            let body = context::notification_body_from_reason(
+                &req.reason_unverified,
+                format!("{} ({})", req.target, req.action),
+            );
+            match malo_os::notify::wait_system_notification_before_popup(
+                "Accès fichier protégé",
+                &body,
+                req.timeout_seconds,
+                false,
+                std::path::Path::new(""),
+            ) {
+                malo_os::notify::SystemNotifyOutcome::Clicked
+                | malo_os::notify::SystemNotifyOutcome::Unavailable => None,
+                malo_os::notify::SystemNotifyOutcome::TimedOut => Some(format!(
+                    "délai expiré ({} s) : notification système non ouverte (fail-closed)",
+                    req.timeout_seconds
+                )),
+                malo_os::notify::SystemNotifyOutcome::Dismissed => {
+                    Some("notification système ignorée par l'opérateur (fail-closed)".to_owned())
+                }
+            }
+        })?;
     } else if args.stdio_secret_prompt {
         malo_ui::secret_popup::run_secret_prompt_stdio(has_gui)?;
     } else if args.stdio_ssh_host_prompt {
