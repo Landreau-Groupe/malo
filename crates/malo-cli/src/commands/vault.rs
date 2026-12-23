@@ -1642,10 +1642,38 @@ mod tests {
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
+    #[cfg(unix)]
+    fn resolve_test_python(
+        flavor: malo_core::paths::OsPathFlavor,
+    ) -> Result<Option<ResolvedExecutable>> {
+        match resolve_canonical_executable("python3", flavor) {
+            Ok(exe) => Ok(exe),
+            Err(MaloError::Vault(msg)) if msg.contains("inscriptible groupe/tous") => {
+                // Sur les runners macOS, `/usr/local/bin/python3` (Homebrew/Framework) est parfois
+                // en `0775`, ce que le contrôle fail-closed refuse légitimement. Repli sur le
+                // binaire système `/usr/bin/python3` (0755 root:wheel) uniquement dans le test,
+                // sans jamais affaiblir `check_unix_executable_metadata`.
+                if cfg!(target_os = "macos") {
+                    resolve_canonical_executable("/usr/bin/python3", flavor)
+                } else {
+                    Err(MaloError::Vault(msg))
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn resolve_test_python(
+        flavor: malo_core::paths::OsPathFlavor,
+    ) -> Result<Option<ResolvedExecutable>> {
+        resolve_canonical_executable("python3", flavor)
+    }
+
     #[test]
     fn blind_exec_clears_parent_env_injects_secret_and_scrubs_stdout_and_stderr() -> TestResult {
         let flavor = malo_os::current_platform_info().flavor;
-        let Some(python_exe) = resolve_canonical_executable("python3", flavor)? else {
+        let Some(python_exe) = resolve_test_python(flavor)? else {
             return Ok(());
         };
         let tmp = tempfile::tempdir()?;

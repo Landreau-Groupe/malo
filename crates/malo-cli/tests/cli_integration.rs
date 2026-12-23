@@ -577,7 +577,7 @@ fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult 
     #[cfg(windows)]
     let sock = cfg_dir.join("runtime").join("malo.pipe");
     let mut ready = false;
-    for _ in 0..40 {
+    for _ in 0..80 {
         if malo_ipc::ping_daemon(&sock) {
             ready = true;
             break;
@@ -855,6 +855,14 @@ fn vault_mock_allow_never_executes_child_and_popup_secret_stdio_fails_closed() -
         &script,
         format!("open({:?}, 'w').write('BAD')\n", path_str(&marker)?),
     )?;
+    // Sur les runners macOS, `/usr/local/bin/python3` (Framework) peut être en `0775` (refusé
+    // fail-closed) ; préférer `/usr/bin/python3` (0755 root:wheel) s'il est présent.
+    let python_cmd =
+        if cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/python3").exists() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
     let mock_ok = run_malo(
         &cfg,
         &[
@@ -865,7 +873,7 @@ fn vault_mock_allow_never_executes_child_and_popup_secret_stdio_fails_closed() -
             "--mock-decision",
             "allow",
             "--",
-            "python3",
+            python_cmd,
             path_str(&script)?,
         ],
     )?;

@@ -237,7 +237,12 @@ pub fn resolve_named_pipe_path(socket_hint: &Path) -> Result<String> {
     if socket_hint.as_os_str().is_empty() {
         return Ok(base);
     }
-    let digest = sha256_hex(socket_hint.to_string_lossy().as_bytes());
+    let normalized = malo_core::paths::lexical_normalize_str(
+        &socket_hint.to_string_lossy(),
+        malo_core::paths::OsPathFlavor::Windows,
+    )
+    .to_ascii_lowercase();
+    let digest = sha256_hex(normalized.as_bytes());
     let suffix = digest.get(..12).unwrap_or(&digest);
     Ok(format!("{base}-{suffix}"))
 }
@@ -1165,6 +1170,18 @@ mod tests {
             .join()
             .map_err(|_| std::io::Error::other("client thread panicked"))??;
         assert_eq!(&reply, b"pong");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_named_pipe_path_normalizes_separators_case_and_verbatim_prefix() -> TestResult {
+        let a = resolve_named_pipe_path(Path::new(r"D:\a\_temp\malo\runtime\malo.pipe"))?;
+        let b = resolve_named_pipe_path(Path::new(r"D:/a/_temp/malo/runtime\malo.pipe"))?;
+        let c = resolve_named_pipe_path(Path::new(r"d:\a\_temp\malo\runtime\malo.pipe"))?;
+        let d = resolve_named_pipe_path(Path::new(r"\\?\D:\a\_temp\malo\runtime\malo.pipe"))?;
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert_eq!(c, d);
         Ok(())
     }
 }
