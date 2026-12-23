@@ -277,4 +277,5 @@ flowchart LR
 - **Spécification et modèle de menaces STRIDE** : [`docs/SPEC.md`](docs/SPEC.md)
 - **Installation manuelle et retour arrière Niveau 3** : [`docs/INSTALL_LEVEL3.md`](docs/INSTALL_LEVEL3.md)
 - **Journal complet des revues de sécurité** : [`docs/REVIEW_LOG.md`](docs/REVIEW_LOG.md)
+- **Signalement de vulnérabilité** : [`SECURITY.md`](SECURITY.md)
 - **Licences** : code original sous `MIT OR Apache-2.0` ([`LICENSE`](LICENSE)) ; interface liée à Slint sous `LicenseRef-Slint-Royalty-free-2.0` ([`NOTICE`](NOTICE)).
