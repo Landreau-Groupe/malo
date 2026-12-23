@@ -558,6 +558,8 @@ fn assert_level2_status_and_reload(sock: &Path, cfg: &Path) -> TestResult {
 #[test]
 #[cfg(any(unix, windows))]
 fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult {
+    use malo_core::ipc_proto::{IPC_PROTOCOL_VERSION, IpcMessage};
+
     let tmp = tempfile::tempdir()?;
     let cfg_dir = tmp.path().join("malo");
     let cfg = cfg_dir.join("malo.toml");
@@ -577,14 +579,47 @@ fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult 
     #[cfg(windows)]
     let sock = cfg_dir.join("runtime").join("malo.pipe");
     let mut ready = false;
-    for _ in 0..80 {
-        if malo_ipc::ping_daemon(&sock) {
-            ready = true;
+    let mut last_err = String::new();
+    for _ in 0..200 {
+        if daemon.is_finished() {
             break;
+        }
+        match malo_ipc::send_control_request(
+            &sock,
+            &IpcMessage::Ping {
+                version: IPC_PROTOCOL_VERSION,
+            },
+        ) {
+            Ok(IpcMessage::Pong { .. }) => {
+                ready = true;
+                break;
+            }
+            Ok(other) => last_err = format!("réponse inattendue : {other:?}"),
+            Err(err) => last_err = err.to_string(),
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(ready, "daemon IPC non joignable");
+    if !ready {
+        let sock_meta = std::fs::symlink_metadata(&sock);
+        let daemon_detail = if daemon.is_finished() {
+            match daemon.join() {
+                Ok(Ok(out)) => format!(
+                    "daemon terminé code={:?} stdout={} stderr={}",
+                    out.status.code(),
+                    stdout_str(&out),
+                    stderr_str(&out)
+                ),
+                Ok(Err(err)) => format!("daemon io error={err}"),
+                Err(_) => "daemon thread panicked".to_owned(),
+            }
+        } else {
+            "daemon encore actif".to_owned()
+        };
+        return Err(std::io::Error::other(format!(
+            "daemon IPC non joignable (sock={sock:?} meta={sock_meta:?} last_err={last_err}; {daemon_detail})"
+        ))
+        .into());
+    }
 
     assert_level2_status_and_reload(&sock, &cfg)?;
 
@@ -909,6 +944,7 @@ fn vault_mock_allow_never_executes_child_and_popup_secret_stdio_fails_closed() -
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("SESSIONNAME")
         .env_remove("__CF_USER_TEXT_ENCODING")
+        .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 22")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1163,6 +1199,7 @@ fn popup_ssh_host_stdio_fails_closed_without_display() -> TestResult {
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("SESSIONNAME")
         .env_remove("__CF_USER_TEXT_ENCODING")
+        .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 22")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1393,6 +1430,7 @@ fn hostile_audit_ssh_and_staged_blob_regressions() -> TestResult {
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("SESSIONNAME")
         .env_remove("__CF_USER_TEXT_ENCODING")
+        .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 22")
         .output()?;
     assert_eq!(no_gui_req.status.code(), Some(3));
     assert!(
@@ -1948,6 +1986,7 @@ fn redteam_10_agent_cli_and_git_regressions() -> TestResult {
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env_remove("SESSIONNAME")
         .env_remove("__CF_USER_TEXT_ENCODING")
+        .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 22")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

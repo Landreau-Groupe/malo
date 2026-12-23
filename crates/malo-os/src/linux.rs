@@ -600,50 +600,58 @@ impl FanotifyGuard {
         }
     }
 
-    fn open_verified_mark_fd(
+    fn open_nofollow_and_stat(
+        c_path: &std::ffi::CStr,
         path: &Path,
-        extra_exclusions: &[PathBuf],
+        flags: libc::c_int,
+        label: &str,
     ) -> Result<(OwnedFd, libc::stat)> {
-        let c_path = path_to_cstring(path)?;
-        // Open FIRST with `O_PATH | O_NOFOLLOW | O_CLOEXEC` so every subsequent check and
-        // `fanotify_mark(fd, flags, mask, check_fd, NULL)` operate on the exact same inode (0 TOCTOU).
         // SAFETY: `c_path` is a live NUL-terminated string; returned fd is wrapped in `OwnedFd`.
-        let check_raw = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if check_raw < 0 {
+        let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
+        if raw < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ELOOP) {
                 return Err(MaloError::SymlinkRejected(path.to_path_buf()));
             }
             return Err(MaloError::io(
                 format!(
-                    "open O_PATH|O_NOFOLLOW {}",
+                    "open {label} {}",
                     strip_unsafe_display_chars(&path.display().to_string())
                 ),
                 err,
             ));
         }
-        // SAFETY: `check_raw >= 0` is uniquely owned by `check_fd`.
-        let check_fd = unsafe { OwnedFd::from_raw_fd(check_raw) };
-
+        // SAFETY: `raw >= 0` is uniquely owned by `fd`.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         // SAFETY: zeroed `libc::stat` is valid to initialize via `fstat`.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `check_fd` is a valid open `O_PATH` descriptor; `st` is valid writable memory.
-        if unsafe { libc::fstat(check_fd.as_raw_fd(), &raw mut st) } != 0 {
+        // SAFETY: `fd` is a valid open descriptor; `st` is writable memory.
+        if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
             return Err(MaloError::io(
-                "fstat O_PATH avant fanotify_mark",
+                format!("fstat {label} avant fanotify_mark"),
                 std::io::Error::last_os_error(),
             ));
         }
-        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        Ok((fd, st))
+    }
+
+    fn validate_mark_probe(
+        probe_fd: &OwnedFd,
+        probe_st: &libc::stat,
+        path: &Path,
+        extra_exclusions: &[PathBuf],
+    ) -> Result<libc::mode_t> {
+        let probe_type = probe_st.st_mode & libc::S_IFMT;
+        if probe_type == libc::S_IFLNK {
             return Err(MaloError::SymlinkRejected(path.to_path_buf()));
         }
-
-        let canon = std::fs::read_link(format!("/proc/self/fd/{}", check_fd.as_raw_fd())).map_err(
+        if probe_type != libc::S_IFDIR && probe_type != libc::S_IFREG {
+            return Err(MaloError::Policy(format!(
+                "refus de poser fanotify_mark sur un fichier spécial : {}",
+                strip_unsafe_display_chars(&path.display().to_string())
+            )));
+        }
+        let canon = std::fs::read_link(format!("/proc/self/fd/{}", probe_fd.as_raw_fd())).map_err(
             |err| {
                 MaloError::io(
                     format!(
@@ -676,16 +684,54 @@ impl FanotifyGuard {
                 "refus de poser fanotify_mark sur un dossier/binaire runtime Malo".to_owned(),
             ));
         }
-        if is_forbidden_pseudo_fs(&check_fd) {
+        if is_forbidden_pseudo_fs(probe_fd) {
             return Err(MaloError::Policy(
                 "refus de poser fanotify_mark sur pseudo-filesystem noyau (procfs/sysfs/devtmpfs/cgroup)".to_owned(),
             ));
         }
-        Ok((check_fd, st))
+        Ok(probe_type)
+    }
+
+    fn open_verified_mark_fd(
+        path: &Path,
+        extra_exclusions: &[PathBuf],
+    ) -> Result<(OwnedFd, libc::stat)> {
+        let c_path = path_to_cstring(path)?;
+        // Step 1: Probe safely via `O_PATH | O_NOFOLLOW | O_CLOEXEC` (no side-effects on FIFOs,
+        // devices, or pseudo-filesystems) and validate type, canonical path, and filesystem type.
+        let (probe_fd, probe_st) = Self::open_nofollow_and_stat(
+            &c_path,
+            path,
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            "O_PATH|O_NOFOLLOW",
+        )?;
+        let probe_type = Self::validate_mark_probe(&probe_fd, &probe_st, path, extra_exclusions)?;
+
+        // Step 2: Reopen WITHOUT `O_PATH` because Linux `fanotify_find_path(..., NULL)` calls
+        // `fdget()`, which rejects `O_PATH` descriptors with `-EBADF` (`os error 9`).
+        // Verify `(st_dev, st_ino, file_type)` match identically against `probe_fd` (0 TOCTOU).
+        let is_dir = probe_type == libc::S_IFDIR;
+        let open_flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK
+            | if is_dir { libc::O_DIRECTORY } else { 0 };
+        let (mark_fd, mark_st) =
+            Self::open_nofollow_and_stat(&c_path, path, open_flags, "O_RDONLY|O_NOFOLLOW")?;
+        if mark_st.st_dev != probe_st.st_dev
+            || mark_st.st_ino != probe_st.st_ino
+            || (mark_st.st_mode & libc::S_IFMT) != probe_type
+        {
+            return Err(MaloError::Policy(format!(
+                "altération TOCTOU détectée avant fanotify_mark sur {}",
+                strip_unsafe_display_chars(&path.display().to_string())
+            )));
+        }
+        Ok((mark_fd, mark_st))
     }
 
     /// Adds a `FAN_OPEN_PERM` mark (plus `FAN_EVENT_ON_CHILD` on directories) directly on the
-    /// verified `O_PATH | O_NOFOLLOW` descriptor (`pathname == NULL`, zero path TOCTOU).
+    /// verified `O_RDONLY | O_NOFOLLOW` descriptor (`pathname == NULL`, zero path TOCTOU, non-`O_PATH`).
     ///
     /// # Errors
     /// Returns an error on forbidden filesystems/paths, symlinks, NUL bytes, or `fanotify_mark` failure.
@@ -698,8 +744,8 @@ impl FanotifyGuard {
             libc::FAN_OPEN_PERM
         };
         let flags = libc::FAN_MARK_ADD | libc::FAN_MARK_DONT_FOLLOW;
-        // SAFETY: `self.fd` and `check_fd` are live descriptors; Linux `fanotify_mark` supports
-        // `pathname == NULL` with an `O_PATH` `dirfd` to mark the exact opened inode without TOCTOU.
+        // SAFETY: `self.fd` and `check_fd` are live non-`O_PATH` descriptors; Linux `fanotify_mark`
+        // supports `pathname == NULL` with an `O_RDONLY` `dirfd` to mark the exact opened inode.
         let rc = unsafe {
             libc::fanotify_mark(
                 self.fd.as_raw_fd(),
@@ -721,16 +767,16 @@ impl FanotifyGuard {
         Ok(())
     }
 
-    /// Marks the mountpoint containing `path` directly on its verified `O_PATH | O_NOFOLLOW`
-    /// descriptor (`pathname == NULL`, zero path TOCTOU) and returns `st.st_dev` from `fstat`.
+    /// Marks the mountpoint containing `path` directly on its verified `O_RDONLY | O_NOFOLLOW`
+    /// descriptor (`pathname == NULL`, zero path TOCTOU, non-`O_PATH`) and returns `st.st_dev`.
     ///
     /// # Errors
     /// Returns an error if `path` is a symlink, forbidden path, pseudo-FS, or `fanotify_mark` fails.
     pub fn mark_mount(&self, path: &Path, extra_exclusions: &[PathBuf]) -> Result<u64> {
         let (check_fd, st) = Self::open_verified_mark_fd(path, extra_exclusions)?;
         let flags = libc::FAN_MARK_ADD | libc::FAN_MARK_MOUNT | libc::FAN_MARK_DONT_FOLLOW;
-        // SAFETY: `self.fd` and `check_fd` are live descriptors; `pathname == NULL` marks the exact
-        // mount backing `check_fd` without re-traversing path components.
+        // SAFETY: `self.fd` and `check_fd` are live non-`O_PATH` descriptors; `pathname == NULL`
+        // marks the exact mount backing `check_fd` without re-traversing path components.
         let rc = unsafe {
             libc::fanotify_mark(
                 self.fd.as_raw_fd(),
@@ -1243,5 +1289,50 @@ mod tests {
     fn probe_fanotify_runs_without_root() {
         let probe = probe_fanotify_support();
         assert_ne!(probe.detail, "");
+    }
+
+    #[test]
+    fn open_verified_mark_fd_returns_non_o_path_fd_and_rejects_symlinks_and_pseudo_fs() -> TestResult
+    {
+        // `/tmp` peut être en `tmpfs` (refusé par `is_forbidden_pseudo_fs`).
+        let tmp_dir = tempfile::tempdir()?;
+        let tmp_is_tmpfs = std::fs::File::open(tmp_dir.path())
+            .map(OwnedFd::from)
+            .is_ok_and(|fd| is_forbidden_pseudo_fs(&fd));
+        let workspace_target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let real_tmp = if tmp_is_tmpfs && workspace_target.is_dir() {
+            tempfile::tempdir_in(workspace_target)?
+        } else {
+            tmp_dir
+        };
+        let dir_path = real_tmp.path().join("protege");
+        std::fs::create_dir(&dir_path)?;
+        let file_path = dir_path.join("secret.txt");
+        std::fs::write(&file_path, "synth")?;
+        let link_path = real_tmp.path().join("link");
+        std::os::unix::fs::symlink(&file_path, &link_path)?;
+
+        let dir_fd = OwnedFd::from(std::fs::File::open(&dir_path)?);
+        if !is_forbidden_pseudo_fs(&dir_fd) {
+            for target in [&dir_path, &file_path] {
+                let (fd, _st) = FanotifyGuard::open_verified_mark_fd(target, &[])?;
+                // SAFETY: `fd` is a valid open descriptor owned by this test.
+                let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+                assert!(fl >= 0);
+                assert_eq!(
+                    fl & libc::O_PATH,
+                    0,
+                    "fanotify_mark rejette O_PATH avec -EBADF ; le fd doit être O_RDONLY"
+                );
+            }
+        }
+
+        assert!(matches!(
+            FanotifyGuard::open_verified_mark_fd(&link_path, &[]),
+            Err(MaloError::SymlinkRejected(_))
+        ));
+        assert!(FanotifyGuard::open_verified_mark_fd(Path::new("/proc/version"), &[]).is_err());
+        assert!(FanotifyGuard::open_verified_mark_fd(Path::new("/"), &[]).is_err());
+        Ok(())
     }
 }
