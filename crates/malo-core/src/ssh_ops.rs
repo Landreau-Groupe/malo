@@ -737,6 +737,7 @@ fn finalize_openssh_block(block: &OpenSshBlock, default_env: Environment, out: &
             description: String::new(),
             jump_host,
             identity_file,
+            password_secret: None,
         });
     }
 }
@@ -896,6 +897,7 @@ mod tests {
             description: "Bastion dev".to_owned(),
             jump_host: None,
             identity_file: Some("~/.ssh/id_dev".to_owned()),
+            password_secret: None,
         });
         cfg.hosts.push(SshHost {
             alias: "db-dev".to_owned(),
@@ -905,6 +907,7 @@ mod tests {
             description: "Base dev".to_owned(),
             jump_host: Some("bastion".to_owned()),
             identity_file: None,
+            password_secret: None,
         });
         cfg.hosts.push(SshHost {
             alias: "prod-web".to_owned(),
@@ -914,6 +917,7 @@ mod tests {
             description: "Prod".to_owned(),
             jump_host: None,
             identity_file: None,
+            password_secret: None,
         });
         cfg
     }

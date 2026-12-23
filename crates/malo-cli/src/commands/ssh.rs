@@ -2,8 +2,8 @@ use std::process::Command;
 
 use malo_core::audit::{AuditCategory, AuditDecision, AuditRisk};
 use malo_core::config::{
-    Environment, SshHost, validate_ssh_alias, validate_ssh_identity_file, validate_ssh_jump_host,
-    validate_ssh_target,
+    Environment, SshHost, build_ssh_target_from_parts, default_ssh_password_secret_name,
+    validate_ssh_alias, validate_ssh_identity_file, validate_ssh_jump_host, validate_ssh_target,
 };
 use malo_core::error::{MaloError, Result};
 use malo_core::hex::sha256_hex;
@@ -17,6 +17,7 @@ use malo_core::ssh::{
     validate_single_command,
 };
 use malo_core::ssh_ops::{resolve_host_exact_or_prefix, resolve_host_selectors};
+use zeroize::Zeroizing;
 
 use crate::cli::{MockDecision, SshArgs, SshExecArgs, SshHostAction, SshSubcommand};
 use crate::commands::ssh_extra;
@@ -44,19 +45,29 @@ fn run_host_action(ctx: &mut AppContext, action: &SshHostAction) -> Result<i32> 
             alias,
             env,
             target,
+            user,
+            host,
+            port,
             tags,
             description,
             jump,
             identity,
+            password_secret,
+            password_stdin,
         } => run_host_add(
             ctx,
             alias,
             *env,
-            target,
+            target.as_deref(),
+            user.as_deref(),
+            host.as_deref(),
+            port.as_deref(),
             tags,
             description,
             jump.as_deref(),
             identity.as_deref(),
+            password_secret.as_deref(),
+            *password_stdin,
         ),
         SshHostAction::List { tag } => Ok(run_host_list(ctx, tag.as_deref())),
         SshHostAction::Show { alias } => ssh_extra::run_host_show(ctx, alias),
@@ -70,20 +81,37 @@ fn run_host_action(ctx: &mut AppContext, action: &SshHostAction) -> Result<i32> 
             clear_jump,
             identity,
             clear_identity,
+            password_secret,
+            clear_password_secret,
+            password_stdin,
             rename,
-        } => ssh_extra::run_host_edit(
-            ctx,
-            alias,
-            *env,
-            target.as_deref(),
-            tags.as_deref(),
-            description.as_deref(),
-            jump.as_deref(),
-            *clear_jump,
-            identity.as_deref(),
-            *clear_identity,
-            rename.as_deref(),
-        ),
+        } => {
+            let password = if *clear_password_secret {
+                ssh_extra::PasswordEdit::Clear
+            } else if *password_stdin {
+                ssh_extra::PasswordEdit::FromStdin
+            } else if let Some(sec) = password_secret.as_deref() {
+                ssh_extra::PasswordEdit::Secret(sec)
+            } else {
+                ssh_extra::PasswordEdit::Keep
+            };
+            ssh_extra::run_host_edit(
+                ctx,
+                &ssh_extra::HostEditParams {
+                    alias,
+                    env: *env,
+                    target: target.as_deref(),
+                    tags: tags.as_deref(),
+                    description: description.as_deref(),
+                    jump: jump.as_deref(),
+                    clear_jump: *clear_jump,
+                    identity: identity.as_deref(),
+                    clear_identity: *clear_identity,
+                    password,
+                    rename: rename.as_deref(),
+                },
+            )
+        }
         SshHostAction::Remove { alias } => run_host_remove(ctx, alias),
         SshHostAction::Request {
             alias,
@@ -116,14 +144,28 @@ fn run_host_add(
     ctx: &mut AppContext,
     alias: &str,
     env: crate::cli::EnvArg,
-    target: &str,
+    target_opt: Option<&str>,
+    user_opt: Option<&str>,
+    host_opt: Option<&str>,
+    port_opt: Option<&str>,
     tags: &str,
     description: &str,
     jump: Option<&str>,
     identity: Option<&str>,
+    password_secret_arg: Option<&str>,
+    password_stdin: bool,
 ) -> Result<i32> {
     validate_ssh_alias(alias)?;
-    validate_ssh_target(target)?;
+    let target = if let Some(t) = target_opt {
+        validate_ssh_target(t)?;
+        t.to_owned()
+    } else if let Some(h) = host_opt {
+        build_ssh_target_from_parts(user_opt.unwrap_or(""), h, port_opt.unwrap_or(""))?
+    } else {
+        return Err(MaloError::Config(
+            "précisez soit `--target [user@]hôte[:port]`, soit `--host <hôte>` (avec `--user`/`--port` optionnels)".to_owned(),
+        ));
+    };
     let parsed_tags = ssh_extra::parse_tags_csv(tags)?;
     let jump_host = match jump {
         Some(j) => {
@@ -139,24 +181,66 @@ fn run_host_add(
         }
         None => None,
     };
+    let stdin_password = if password_stdin {
+        Some(malo_os::vault_fs::read_secret_from_stdin(true)?)
+    } else {
+        None
+    };
+    let password_secret = if let Some(sec) = password_secret_arg {
+        malo_core::vault::validate_secret_name(sec)?;
+        let vault = malo_os::vault_fs::load_vault_strict(&ctx.paths.vault_file)?;
+        if vault.find(sec).is_none() {
+            return Err(MaloError::Vault(format!(
+                "secret mot de passe SSH introuvable dans le coffre : '{}'",
+                strip_unsafe_display_chars(sec)
+            )));
+        }
+        Some(sec.to_owned())
+    } else if stdin_password.is_some() {
+        Some(default_ssh_password_secret_name(alias)?)
+    } else {
+        None
+    };
     let environment = ssh_extra::env_from_arg(env);
+    let has_pwd = password_secret.is_some();
     ctx.config.ssh.hosts.push(SshHost {
         alias: alias.to_owned(),
         environment,
-        target: target.to_owned(),
+        target: target.clone(),
         tags: parsed_tags,
         description: sanitize_log_field(description, 256),
         jump_host,
         identity_file,
+        password_secret: password_secret.clone(),
     });
-    let detail = format!("ajout hôte SSH '{alias}' ({})", environment.as_str());
+    if let Err(err) = ctx.config.validate(ctx.flavor) {
+        let _ = ctx.config.ssh.hosts.pop();
+        return Err(err);
+    }
+    if let (Some(sec_name), Some(pwd)) = (password_secret.as_deref(), stdin_password.as_ref())
+        && let Err(err) =
+            crate::commands::vault::store_ssh_password_secret(ctx, sec_name, alias, pwd)
+    {
+        let _ = ctx.config.ssh.hosts.pop();
+        return Err(err);
+    }
+    let detail = format!(
+        "ajout hôte SSH '{alias}' ({}{})",
+        environment.as_str(),
+        if has_pwd { ", mdp coffre" } else { "" }
+    );
     let enforce = ctx.config.security_level != malo_core::levels::SecurityLevel::Portable;
     match ctx.save_config(AuditCategory::Ssh, "ssh_host_add", &detail, enforce) {
         Ok(warn) => {
             println!(
-                "Hôte SSH '{alias}' ({}) ajouté -> {}",
+                "Hôte SSH '{alias}' ({}) ajouté -> {}{}",
                 environment.as_str(),
-                strip_unsafe_display_chars(target)
+                strip_unsafe_display_chars(&target),
+                if has_pwd {
+                    " [mot de passe chiffré dans le coffre]"
+                } else {
+                    ""
+                }
             );
             if let Some(w) = warn {
                 eprintln!("ALERTE : {w}");
@@ -330,7 +414,7 @@ fn run_host_request(
         eprintln!("malo ssh host request BLOQUÉ : {}", safe_err(&err));
         return Ok(EXIT_ALERT);
     }
-    let resp = request_human_ssh_host_registration(
+    let mut resp = request_human_ssh_host_registration(
         ctx,
         alias,
         suggested_env,
@@ -339,6 +423,7 @@ fn run_host_request(
         reason,
     )?;
     if resp.decision != SshHostPromptDecision::SaveHost {
+        resp.ssh_password.clear();
         let why = if resp.human_reason.is_empty() {
             "refusé par l'opérateur".to_owned()
         } else {
@@ -359,12 +444,18 @@ fn run_host_request(
         return Ok(EXIT_HUMAN_DENIED);
     }
 
-    persist_prompted_ssh_host(ctx, &resp, "ssh_host_request")?;
+    let saved_pwd = !resp.ssh_password.is_empty();
+    persist_prompted_ssh_host(ctx, &mut resp, "ssh_host_request")?;
     println!(
-        "Hôte SSH '{}' [{}] enregistré -> {}.",
+        "Hôte SSH '{}' [{}] enregistré -> {}{}.",
         strip_unsafe_display_chars(&resp.alias),
         resp.environment.as_str(),
-        strip_unsafe_display_chars(&resp.target)
+        strip_unsafe_display_chars(&resp.target),
+        if saved_pwd {
+            " (mot de passe chiffré dans le coffre)"
+        } else {
+            ""
+        }
     );
     Ok(EXIT_OK)
 }
@@ -372,20 +463,45 @@ fn run_host_request(
 #[allow(clippy::print_stderr, reason = "signalement d'avertissement audit")]
 fn persist_prompted_ssh_host(
     ctx: &mut AppContext,
-    resp: &SshHostPromptResponse,
+    resp: &mut SshHostPromptResponse,
     audit_action: &str,
 ) -> Result<()> {
+    let pwd = Zeroizing::new(std::mem::take(&mut resp.ssh_password));
     validate_ssh_alias(&resp.alias)?;
     validate_ssh_target(&resp.target)?;
-    ctx.config.ssh.hosts.push(SshHost::simple(
-        resp.alias.clone(),
-        resp.environment,
-        resp.target.clone(),
-    ));
+    if let Some(ref id_file) = resp.identity_file {
+        validate_ssh_identity_file(id_file)?;
+    }
+    let password_secret = if pwd.is_empty() {
+        None
+    } else {
+        malo_core::vault::validate_secret_value(&pwd)?;
+        Some(default_ssh_password_secret_name(&resp.alias)?)
+    };
+    let mut host = SshHost::simple(resp.alias.clone(), resp.environment, resp.target.clone());
+    host.identity_file.clone_from(&resp.identity_file);
+    host.password_secret.clone_from(&password_secret);
+    ctx.config.ssh.hosts.push(host);
+    if let Err(err) = ctx.config.validate(ctx.flavor) {
+        let _ = ctx.config.ssh.hosts.pop();
+        return Err(err);
+    }
+    if let Some(ref sec_name) = password_secret
+        && let Err(err) =
+            crate::commands::vault::store_ssh_password_secret(ctx, sec_name, &resp.alias, &pwd)
+    {
+        let _ = ctx.config.ssh.hosts.pop();
+        return Err(err);
+    }
     let detail = format!(
-        "hôte SSH '{}' [{}] enregistré par l'opérateur",
+        "hôte SSH '{}' [{}] enregistré par l'opérateur{}",
         resp.alias,
-        resp.environment.as_str()
+        resp.environment.as_str(),
+        if password_secret.is_some() {
+            " (mdp coffre)"
+        } else {
+            ""
+        }
     );
     let enforce = ctx.config.security_level != malo_core::levels::SecurityLevel::Portable;
     match ctx.save_config(AuditCategory::Ssh, audit_action, &detail, enforce) {
@@ -510,7 +626,7 @@ fn ensure_host_registered_if_needed(
         eprintln!("malo ssh BLOQUÉ : {}", safe_err(&err));
         return Ok(Some(EXIT_ALERT));
     }
-    let resp = request_human_ssh_host_registration(
+    let mut resp = request_human_ssh_host_registration(
         ctx,
         &args.host,
         Environment::Dev,
@@ -519,6 +635,7 @@ fn ensure_host_registered_if_needed(
         &args.reason,
     )?;
     if resp.decision != SshHostPromptDecision::SaveHost {
+        resp.ssh_password.clear();
         let why = if resp.human_reason.is_empty() {
             "refusé par l'opérateur".to_owned()
         } else {
@@ -538,7 +655,7 @@ fn ensure_host_registered_if_needed(
         print_human_denial_for_agent("enregistrer l'hôte SSH", &args.host, &why);
         return Ok(Some(EXIT_HUMAN_DENIED));
     }
-    persist_prompted_ssh_host(ctx, &resp, "ssh_host_prompt_save")?;
+    persist_prompted_ssh_host(ctx, &mut resp, "ssh_host_prompt_save")?;
     Ok(None)
 }
 
@@ -714,7 +831,17 @@ fn execute_approved_batch(
                 strip_unsafe_display_chars(&prepared.host_alias)
             );
         }
-        let code = execute_approved_ssh(&remote_batch, &prepared.ssh_argv)?;
+        let code = execute_approved_ssh(
+            ctx,
+            &remote_batch,
+            &prepared.ssh_argv,
+            ctx.config
+                .ssh
+                .hosts
+                .iter()
+                .find(|h| h.alias == prepared.host_alias)
+                .and_then(|h| h.password_secret.as_deref()),
+        )?;
         if code != EXIT_OK {
             final_code = code;
         }
@@ -926,6 +1053,8 @@ fn request_human_ssh_host_registration(
             alias: alias.to_owned(),
             environment: suggested_env,
             target: String::new(),
+            identity_file: None,
+            ssh_password: String::new(),
             human_reason: deny_reason,
         });
     }
@@ -991,6 +1120,8 @@ fn dispatch_ssh_host_prompt(req: &SshHostPromptRequest) -> Result<SshHostPromptR
                     alias: req.alias.clone(),
                     environment: req.suggested_env,
                     target: String::new(),
+                    identity_file: None,
+                    ssh_password: String::new(),
                     human_reason: format!(
                         "pop-up hôte SSH indisponible ou en erreur (fail-closed) : {}",
                         safe_err(&err)
@@ -1013,7 +1144,13 @@ fn dispatch_ssh_host_prompt(req: &SshHostPromptRequest) -> Result<SshHostPromptR
     }
 }
 
-fn execute_approved_ssh(remote_batch: &str, exec_argv: &[String]) -> Result<i32> {
+fn execute_approved_ssh(
+    ctx: &AppContext,
+    remote_batch: &str,
+    exec_argv: &[String],
+    password_secret: Option<&str>,
+) -> Result<i32> {
+    use std::io::Write;
     #[cfg(unix)]
     let ssh_bin = std::path::PathBuf::from("/usr/bin/ssh");
     #[cfg(windows)]
@@ -1021,9 +1158,28 @@ fn execute_approved_ssh(remote_batch: &str, exec_argv: &[String]) -> Result<i32>
     #[cfg(not(any(unix, windows)))]
     let ssh_bin = std::path::PathBuf::from("ssh");
 
-    let status = Command::new(&ssh_bin)
-        .args(exec_argv)
-        .arg(remote_batch)
+    let mut cmd = Command::new(&ssh_bin);
+    cmd.args(exec_argv).arg(remote_batch);
+    if let Some(sec_name) = password_secret {
+        let pwd = crate::commands::vault::load_decrypted_secret(ctx, sec_name)?;
+        let askpass = crate::commands::ssh_askpass::AskpassGuard::start_with_secret(pwd.clone())?;
+        askpass.apply_to(&mut cmd);
+        let output = cmd
+            .output()
+            .map_err(|err| MaloError::io("lancement OpenSSH", err))?;
+        drop(askpass);
+        let pairs = [(sec_name, pwd.as_str())];
+        let (clean_out, _) = malo_core::vault::scrub_secrets_from_bytes(&output.stdout, &pairs);
+        let (clean_err, _) = malo_core::vault::scrub_secrets_from_bytes(&output.stderr, &pairs);
+        let _ = std::io::stdout()
+            .write_all(&clean_out)
+            .and_then(|()| std::io::stdout().flush());
+        let _ = std::io::stderr()
+            .write_all(&clean_err)
+            .and_then(|()| std::io::stderr().flush());
+        return Ok(output.status.code().unwrap_or(EXIT_ALERT));
+    }
+    let status = cmd
         .status()
         .map_err(|err| MaloError::io("lancement OpenSSH", err))?;
     Ok(status.code().unwrap_or(EXIT_ALERT))

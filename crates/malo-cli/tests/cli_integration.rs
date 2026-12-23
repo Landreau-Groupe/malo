@@ -2080,3 +2080,109 @@ fn redteam_10_agent_cli_and_git_regressions() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn structured_ssh_host_and_encrypted_password_never_leak() -> TestResult {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("malo").join("malo.toml");
+    let synth_pw = ["SshSynth_", "VaultOnly_2026!"].concat();
+
+    let mut add_child = Command::new(malo_bin())
+        .arg("--config")
+        .arg(&cfg)
+        .args([
+            "ssh",
+            "host",
+            "add",
+            "--alias",
+            "lab-pw",
+            "--env",
+            "dev",
+            "--user",
+            "deploy",
+            "--host",
+            "10.0.0.42",
+            "--port",
+            "2222",
+            "-i",
+            "~/.ssh/id_lab",
+            "--password-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = add_child.stdin.take() {
+        stdin.write_all(format!("{synth_pw}\n").as_bytes())?;
+    }
+    let add_out = add_child.wait_with_output()?;
+    assert_eq!(add_out.status.code(), Some(0), "{}", stderr_str(&add_out));
+
+    let toml_txt = std::fs::read_to_string(&cfg)?;
+    assert!(toml_txt.contains("target = \"deploy@10.0.0.42:2222\""));
+    assert!(toml_txt.contains("identity_file = \"~/.ssh/id_lab\""));
+    assert!(toml_txt.contains("password_secret = \"ssh-lab-pw\""));
+    assert!(!toml_txt.contains(&synth_pw));
+
+    let audit_txt = std::fs::read_to_string(tmp.path().join("malo").join("audit.jsonl"))?;
+    assert!(!audit_txt.contains(&synth_pw));
+
+    let show = run_malo(&cfg, &["ssh", "host", "show", "lab-pw"])?;
+    assert_eq!(show.status.code(), Some(0), "{}", stderr_str(&show));
+    assert!(stdout_str(&show).contains("coffre Malo (ssh-lab-pw)"));
+    assert!(!stdout_str(&show).contains(&synth_pw));
+
+    let vault_list = run_malo(&cfg, &["vault", "list"])?;
+    assert_eq!(vault_list.status.code(), Some(0));
+    assert!(stdout_str(&vault_list).contains("ssh-lab-pw"));
+    assert!(!stdout_str(&vault_list).contains(&synth_pw));
+
+    // Duplicate alias with `--password-stdin` MUST fail without leaving an orphaned secret.
+    let mut dup_child = Command::new(malo_bin())
+        .arg("--config")
+        .arg(&cfg)
+        .args([
+            "ssh",
+            "host",
+            "add",
+            "--alias",
+            "lab-pw",
+            "--env",
+            "dev",
+            "--host",
+            "10.0.0.99",
+            "--password-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = dup_child.stdin.take() {
+        stdin.write_all(b"other_synth_pw\n")?;
+    }
+    let dup_out = dup_child.wait_with_output()?;
+    assert_eq!(dup_out.status.code(), Some(2));
+
+    // Clearing the secret reference updates `malo.toml` cleanly.
+    let clr = run_malo(
+        &cfg,
+        &["ssh", "host", "edit", "lab-pw", "--clear-password-secret"],
+    )?;
+    assert_eq!(clr.status.code(), Some(0), "{}", stderr_str(&clr));
+    let toml_after = std::fs::read_to_string(&cfg)?;
+    assert!(!toml_after.contains("password_secret"));
+
+    // Hidden askpass helper refuses host-key prompts immediately (fail-closed).
+    let askpass_deny = Command::new(malo_bin())
+        .args([
+            "__internal-ssh-askpass",
+            "Are you sure you want to continue connecting (yes/no)?",
+        ])
+        .output()?;
+    assert_eq!(askpass_deny.status.code(), Some(1));
+    assert_eq!(askpass_deny.stdout, [] as [u8; 0]);
+    Ok(())
+}

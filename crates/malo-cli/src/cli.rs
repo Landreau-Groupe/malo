@@ -85,6 +85,13 @@ pub enum Command {
     Gui,
     /// Ouvre un pop-up compact fail-closed (`--stdio-approval`, `--stdio-secret-prompt`, `--stdio-ssh-host-prompt`, `--demo-secret`, `--demo-ssh-host`).
     Popup(PopupArgs),
+    /// Helper interne invoqué par OpenSSH via `SSH_ASKPASS` (aucun secret en argv ni en env).
+    #[command(name = "__internal-ssh-askpass", hide = true)]
+    InternalSshAskpass {
+        /// Invite texte transmise par OpenSSH.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        prompt: Vec<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -185,8 +192,17 @@ pub enum SshHostAction {
         #[arg(long, value_enum)]
         env: EnvArg,
         /// Cible OpenSSH au format `[user@]hôte[:port]` ou `[user@][ipv6][:port]`.
+        #[arg(long, conflicts_with_all = ["user", "host", "port"])]
+        target: Option<String>,
+        /// Nom d'utilisateur SSH (alternative structurée à `--target`).
         #[arg(long)]
-        target: String,
+        user: Option<String>,
+        /// Adresse IP, nom d'hôte ou IPv6 SSH (alternative structurée à `--target`).
+        #[arg(long)]
+        host: Option<String>,
+        /// Port SSH `1..=65535` (défaut `22`, alternative structurée à `--target`).
+        #[arg(long)]
+        port: Option<String>,
         /// Tags séparés par des virgules (ex. `web,staging`).
         #[arg(short = 't', long, default_value = "")]
         tags: String,
@@ -199,6 +215,12 @@ pub enum SshHostAction {
         /// Chemin de clé privée spécifique (`-i`).
         #[arg(short = 'i', long)]
         identity: Option<String>,
+        /// Nom d'un secret existant dans `malo vault` contenant le mot de passe SSH.
+        #[arg(long, conflicts_with = "password_stdin")]
+        password_secret: Option<String>,
+        /// Lit le mot de passe SSH depuis `stdin` (chiffré dans `malo vault`, jamais en argv).
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Liste les hôtes SSH configurés (filtrable par tag `-t`).
     #[command(visible_alias = "ls")]
@@ -240,6 +262,15 @@ pub enum SshHostAction {
         /// Supprime l'`IdentityFile` configuré.
         #[arg(long, conflicts_with = "identity")]
         clear_identity: bool,
+        /// Nom d'un secret existant dans `malo vault` pour le mot de passe SSH.
+        #[arg(long, conflicts_with_all = ["clear_password_secret", "password_stdin"])]
+        password_secret: Option<String>,
+        /// Supprime la référence au mot de passe SSH stocké dans le coffre.
+        #[arg(long, conflicts_with = "password_stdin")]
+        clear_password_secret: bool,
+        /// Lit un nouveau mot de passe SSH depuis `stdin` (chiffré dans `malo vault`).
+        #[arg(long)]
+        password_stdin: bool,
         /// Renomme l'alias de l'hôte.
         #[arg(long)]
         rename: Option<String>,

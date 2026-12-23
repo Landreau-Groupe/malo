@@ -3,8 +3,9 @@ use std::process::Command;
 
 use malo_core::audit::{AuditCategory, AuditDecision, AuditRisk};
 use malo_core::config::{
-    Environment, MAX_CONFIG_FILE_BYTES, SshHost, validate_ssh_alias, validate_ssh_identity_file,
-    validate_ssh_jump_host, validate_ssh_tag, validate_ssh_target,
+    Environment, MAX_CONFIG_FILE_BYTES, SshHost, default_ssh_password_secret_name,
+    validate_ssh_alias, validate_ssh_identity_file, validate_ssh_jump_host, validate_ssh_tag,
+    validate_ssh_target,
 };
 use malo_core::error::{MaloError, Result};
 use malo_core::ipc_proto::{
@@ -102,29 +103,98 @@ pub fn run_host_show(ctx: &AppContext, alias_or_prefix: &str) -> Result<i32> {
     if let Some(ref id_file) = host.identity_file {
         println!("Clé (-i)    : {}", strip_unsafe_display_chars(id_file));
     }
+    if let Some(ref sec_name) = host.password_secret {
+        println!(
+            "Mot de passe: coffre Malo ({})",
+            strip_unsafe_display_chars(sec_name)
+        );
+    }
     println!("Commande    : ssh {}", argv.join(" "));
     Ok(EXIT_OK)
 }
 
+pub enum PasswordEdit<'a> {
+    Keep,
+    Clear,
+    Secret(&'a str),
+    FromStdin,
+}
+
+pub struct HostEditParams<'a> {
+    pub alias: &'a str,
+    pub env: Option<EnvArg>,
+    pub target: Option<&'a str>,
+    pub tags: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub jump: Option<&'a str>,
+    pub clear_jump: bool,
+    pub identity: Option<&'a str>,
+    pub clear_identity: bool,
+    pub password: PasswordEdit<'a>,
+    pub rename: Option<&'a str>,
+}
+
+fn resolve_password_edit(
+    ctx: &AppContext,
+    updated: &mut SshHost,
+    password: &PasswordEdit<'_>,
+) -> Result<(Option<String>, Option<zeroize::Zeroizing<String>>)> {
+    match password {
+        PasswordEdit::Keep => Ok((None, None)),
+        PasswordEdit::Clear => {
+            updated.password_secret = None;
+            Ok((None, None))
+        }
+        PasswordEdit::Secret(sec) => {
+            malo_core::vault::validate_secret_name(sec)?;
+            let vault = malo_os::vault_fs::load_vault_strict(&ctx.paths.vault_file)?;
+            if vault.find(sec).is_none() {
+                return Err(MaloError::Vault(format!(
+                    "secret mot de passe SSH introuvable dans le coffre : '{}'",
+                    strip_unsafe_display_chars(sec)
+                )));
+            }
+            updated.password_secret = Some((*sec).to_owned());
+            Ok((None, None))
+        }
+        PasswordEdit::FromStdin => {
+            let pwd = malo_os::vault_fs::read_secret_from_stdin(true)?;
+            let sec_name = default_ssh_password_secret_name(&updated.alias)?;
+            updated.password_secret = Some(sec_name.clone());
+            Ok((Some(sec_name), Some(pwd)))
+        }
+    }
+}
+
+fn rewrite_jump_aliases(hosts: &mut [SshHost], old_alias: &str, new_alias: &str) {
+    if old_alias == new_alias {
+        return;
+    }
+    for h in hosts {
+        if let Some(ref mut j) = h.jump_host {
+            let rewritten: Vec<String> = j
+                .split(',')
+                .map(|hop| {
+                    let t = hop.trim();
+                    if t == old_alias {
+                        new_alias.to_owned()
+                    } else {
+                        t.to_owned()
+                    }
+                })
+                .collect();
+            *j = rewritten.join(",");
+        }
+    }
+}
+
 #[allow(
-    clippy::too_many_arguments,
     clippy::print_stdout,
     clippy::print_stderr,
     reason = "édition complète des attributs d'un hôte SSH"
 )]
-pub fn run_host_edit(
-    ctx: &mut AppContext,
-    alias: &str,
-    env: Option<EnvArg>,
-    target: Option<&str>,
-    tags: Option<&str>,
-    description: Option<&str>,
-    jump: Option<&str>,
-    clear_jump: bool,
-    identity: Option<&str>,
-    clear_identity: bool,
-    rename: Option<&str>,
-) -> Result<i32> {
+pub fn run_host_edit(ctx: &mut AppContext, params: &HostEditParams<'_>) -> Result<i32> {
+    let alias = params.alias;
     let Some(pos) = ctx.config.ssh.hosts.iter().position(|h| h.alias == alias) else {
         return Err(MaloError::Config(format!(
             "hôte SSH introuvable : '{}'",
@@ -135,7 +205,7 @@ pub fn run_host_edit(
         return Err(MaloError::Config("index hôte SSH invalide".to_owned()));
     };
     let mut updated = prev.clone();
-    if let Some(new_name) = rename {
+    if let Some(new_name) = params.rename {
         validate_ssh_alias(new_name)?;
         if new_name != alias && ctx.config.ssh.hosts.iter().any(|h| h.alias == new_name) {
             return Err(MaloError::Config(format!(
@@ -145,53 +215,49 @@ pub fn run_host_edit(
         }
         new_name.clone_into(&mut updated.alias);
     }
-    if let Some(e) = env {
+    if let Some(e) = params.env {
         updated.environment = env_from_arg(e);
     }
-    if let Some(t) = target {
+    if let Some(t) = params.target {
         validate_ssh_target(t)?;
         t.clone_into(&mut updated.target);
     }
-    if let Some(raw_tags) = tags {
+    if let Some(raw_tags) = params.tags {
         updated.tags = parse_tags_csv(raw_tags)?;
     }
-    if let Some(desc) = description {
+    if let Some(desc) = params.description {
         updated.description = sanitize_log_field(desc, 256);
     }
-    if clear_jump {
+    if params.clear_jump {
         updated.jump_host = None;
-    } else if let Some(j) = jump {
+    } else if let Some(j) = params.jump {
         validate_ssh_jump_host(j)?;
         updated.jump_host = Some(j.trim().to_owned());
     }
-    if clear_identity {
+    if params.clear_identity {
         updated.identity_file = None;
-    } else if let Some(i) = identity {
+    } else if let Some(i) = params.identity {
         validate_ssh_identity_file(i)?;
         updated.identity_file = Some(i.trim().to_owned());
     }
+    let (store_secret_name, stdin_pwd) =
+        resolve_password_edit(ctx, &mut updated, &params.password)?;
 
     let prev_hosts = ctx.config.ssh.hosts.clone();
     if let Some(slot) = ctx.config.ssh.hosts.get_mut(pos) {
         *slot = updated.clone();
     }
-    if updated.alias != prev.alias {
-        for h in &mut ctx.config.ssh.hosts {
-            if let Some(ref mut j) = h.jump_host {
-                let rewritten: Vec<String> = j
-                    .split(',')
-                    .map(|hop| {
-                        let t = hop.trim();
-                        if t == prev.alias {
-                            updated.alias.clone()
-                        } else {
-                            t.to_owned()
-                        }
-                    })
-                    .collect();
-                *j = rewritten.join(",");
-            }
-        }
+    rewrite_jump_aliases(&mut ctx.config.ssh.hosts, &prev.alias, &updated.alias);
+    if let Err(err) = ctx.config.validate(ctx.flavor) {
+        ctx.config.ssh.hosts = prev_hosts;
+        return Err(err);
+    }
+    if let (Some(sec_name), Some(pwd)) = (store_secret_name.as_deref(), stdin_pwd.as_ref())
+        && let Err(err) =
+            crate::commands::vault::store_ssh_password_secret(ctx, sec_name, &updated.alias, pwd)
+    {
+        ctx.config.ssh.hosts = prev_hosts;
+        return Err(err);
     }
     let detail = format!(
         "modification hôte SSH '{}' -> '{}' [{}]",
@@ -502,8 +568,17 @@ pub fn run_connect(ctx: &AppContext, args: &SshConnectArgs) -> Result<i32> {
         "session interactive approuvée",
     )?;
     let bin = openssh_bin_path("/usr/bin/ssh", r"C:\Windows\System32\OpenSSH\ssh.exe");
-    let status = Command::new(&bin)
-        .args(&ssh_cmd)
+    let mut cmd = Command::new(&bin);
+    cmd.args(&ssh_cmd);
+    let _askpass = match host.password_secret.as_deref() {
+        Some(sec) => {
+            let guard = crate::commands::ssh_askpass::AskpassGuard::start_for_secret(ctx, sec)?;
+            guard.apply_to(&mut cmd);
+            Some(guard)
+        }
+        None => None,
+    };
+    let status = cmd
         .status()
         .map_err(|err| MaloError::io("lancement OpenSSH interactif", err))?;
     Ok(status.code().unwrap_or(EXIT_ALERT))
@@ -561,16 +636,22 @@ pub fn run_ping(ctx: &AppContext, args: &SshPingArgs) -> Result<i32> {
                 return Ok(EXIT_ALERT);
             }
         };
-        probes.push((h.alias.clone(), h.environment, h.target.clone(), probe_cmd));
+        probes.push(PingProbe {
+            alias: h.alias.clone(),
+            env: h.environment,
+            target: h.target.clone(),
+            probe_cmd,
+            password_secret: h.password_secret.clone(),
+        });
     }
     let summary_full: Vec<String> = probes
         .iter()
-        .map(|(a, env, t, _)| {
+        .map(|p| {
             format!(
                 "ping {} [{}] ({})",
-                strip_unsafe_display_chars(a),
-                env.as_str(),
-                strip_unsafe_display_chars(t)
+                strip_unsafe_display_chars(&p.alias),
+                p.env.as_str(),
+                strip_unsafe_display_chars(&p.target)
             )
         })
         .collect();
@@ -632,23 +713,50 @@ pub fn run_ping(ctx: &AppContext, args: &SshPingArgs) -> Result<i32> {
         AuditRisk::Low,
         "ping SSH approuvé",
     )?;
-    Ok(run_ping_probes_parallel(probes))
+    run_ping_probes_parallel(ctx, probes)
+}
+
+struct PingProbe {
+    alias: String,
+    env: Environment,
+    target: String,
+    probe_cmd: Vec<String>,
+    password_secret: Option<String>,
 }
 
 #[allow(clippy::print_stdout, reason = "sortie CLI `malo ssh ping`")]
-fn run_ping_probes_parallel(probes: Vec<(String, Environment, String, Vec<String>)>) -> i32 {
+fn run_ping_probes_parallel(ctx: &AppContext, probes: Vec<PingProbe>) -> Result<i32> {
     let bin = openssh_bin_path("/usr/bin/ssh", r"C:\Windows\System32\OpenSSH\ssh.exe");
-    let handles: Vec<_> = probes
+    let mut prepared = Vec::with_capacity(probes.len());
+    for p in probes {
+        let secret = match p.password_secret.as_deref() {
+            Some(sec) => Some(crate::commands::vault::load_decrypted_secret(ctx, sec)?),
+            None => None,
+        };
+        prepared.push((p.alias, p.env, p.target, p.probe_cmd, secret));
+    }
+    let handles: Vec<_> = prepared
         .into_iter()
-        .map(|(alias, env, target, probe_cmd)| {
+        .map(|(alias, env, target, probe_cmd, secret)| {
             let bin_c = bin.clone();
             std::thread::spawn(move || {
-                let ok = Command::new(&bin_c)
-                    .args(&probe_cmd)
+                let mut cmd = Command::new(&bin_c);
+                cmd.args(&probe_cmd)
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success());
+                    .stderr(std::process::Stdio::null());
+                let _askpass = match secret {
+                    Some(s) => {
+                        let Ok(guard) =
+                            crate::commands::ssh_askpass::AskpassGuard::start_with_secret(s)
+                        else {
+                            return (alias, env, target, false);
+                        };
+                        guard.apply_to(&mut cmd);
+                        Some(guard)
+                    }
+                    None => None,
+                };
+                let ok = cmd.status().is_ok_and(|s| s.success());
                 (alias, env, target, ok)
             })
         })
@@ -666,9 +774,11 @@ fn run_ping_probes_parallel(probes: Vec<(String, Environment, String, Vec<String
             if !ok {
                 all_ok = false;
             }
+        } else {
+            all_ok = false;
         }
     }
-    if all_ok { EXIT_OK } else { EXIT_ALERT }
+    Ok(if all_ok { EXIT_OK } else { EXIT_ALERT })
 }
 
 #[allow(
@@ -748,8 +858,24 @@ pub fn run_cp(ctx: &AppContext, args: &SshCpArgs) -> Result<i32> {
         &op.summary,
     )?;
     let bin = openssh_bin_path("/usr/bin/scp", r"C:\Windows\System32\OpenSSH\scp.exe");
-    let status = Command::new(&bin)
-        .args(&op.argv)
+    let mut cmd = Command::new(&bin);
+    cmd.args(&op.argv);
+    let _askpass = match ctx
+        .config
+        .ssh
+        .hosts
+        .iter()
+        .find(|h| h.alias == op.host_alias)
+        .and_then(|h| h.password_secret.as_deref())
+    {
+        Some(sec) => {
+            let guard = crate::commands::ssh_askpass::AskpassGuard::start_for_secret(ctx, sec)?;
+            guard.apply_to(&mut cmd);
+            Some(guard)
+        }
+        None => None,
+    };
+    let status = cmd
         .status()
         .map_err(|err| MaloError::io("lancement scp", err))?;
     Ok(status.code().unwrap_or(EXIT_ALERT))
@@ -839,8 +965,24 @@ pub fn run_tunnel(ctx: &AppContext, args: &SshTunnelArgs) -> Result<i32> {
         &format!("tunnel {} approuvé", op.forward_spec),
     )?;
     let bin = openssh_bin_path("/usr/bin/ssh", r"C:\Windows\System32\OpenSSH\ssh.exe");
-    let status = Command::new(&bin)
-        .args(&op.argv)
+    let mut cmd = Command::new(&bin);
+    cmd.args(&op.argv);
+    let _askpass = match ctx
+        .config
+        .ssh
+        .hosts
+        .iter()
+        .find(|h| h.alias == op.host_alias)
+        .and_then(|h| h.password_secret.as_deref())
+    {
+        Some(sec) => {
+            let guard = crate::commands::ssh_askpass::AskpassGuard::start_for_secret(ctx, sec)?;
+            guard.apply_to(&mut cmd);
+            Some(guard)
+        }
+        None => None,
+    };
+    let status = cmd
         .status()
         .map_err(|err| MaloError::io("lancement tunnel OpenSSH", err))?;
     Ok(status.code().unwrap_or(EXIT_ALERT))
@@ -933,8 +1075,17 @@ pub fn run_copy_id(ctx: &AppContext, args: &SshCopyIdArgs) -> Result<i32> {
         "/usr/bin/ssh-copy-id",
         r"C:\Windows\System32\OpenSSH\ssh-copy-id.exe",
     );
-    let status = Command::new(&bin)
-        .args(&copy_cmd)
+    let mut cmd = Command::new(&bin);
+    cmd.args(&copy_cmd);
+    let _askpass = match host.password_secret.as_deref() {
+        Some(sec) => {
+            let guard = crate::commands::ssh_askpass::AskpassGuard::start_for_secret(ctx, sec)?;
+            guard.apply_to(&mut cmd);
+            Some(guard)
+        }
+        None => None,
+    };
+    let status = cmd
         .status()
         .map_err(|err| MaloError::io("lancement ssh-copy-id", err))?;
     Ok(status.code().unwrap_or(EXIT_ALERT))

@@ -3,14 +3,17 @@ use std::io::Write;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use malo_core::config::{Environment, validate_ssh_target};
+use malo_core::config::{Environment, build_ssh_target_from_parts, validate_ssh_identity_file};
 use malo_core::error::{MaloError, Result};
 use malo_core::ipc_proto::{
     IPC_PROTOCOL_VERSION, IpcMessage, SshHostPromptDecision, SshHostPromptRequest,
     SshHostPromptResponse, encode_frame, validate_ssh_host_prompt_request,
 };
 use malo_core::sanitize::{strip_unsafe_display_chars, truncate_utf8};
+use malo_core::ssh_ops::split_ssh_target;
+use malo_core::vault::validate_secret_value;
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
+use zeroize::Zeroizing;
 
 use crate::SshHostPromptWindow;
 
@@ -60,8 +63,34 @@ fn make_deny_response(req: &SshHostPromptRequest, reason: &str) -> SshHostPrompt
         alias: req.alias.clone(),
         environment: req.suggested_env,
         target: String::new(),
+        identity_file: None,
+        ssh_password: String::new(),
         human_reason: truncate_utf8(&strip_unsafe_display_chars(reason), MAX_UI_REASON_BYTES),
     }
+}
+
+fn validate_structured_host_fields(
+    user: &str,
+    host: &str,
+    port: &str,
+    identity: &str,
+    password: &str,
+) -> std::result::Result<(String, Option<String>), String> {
+    let target = build_ssh_target_from_parts(user, host, port)
+        .map_err(|err| strip_unsafe_display_chars(&err.to_string()))?;
+    let id_trimmed = identity.trim();
+    let identity_file = if id_trimmed.is_empty() {
+        None
+    } else {
+        validate_ssh_identity_file(id_trimmed)
+            .map_err(|err| strip_unsafe_display_chars(&err.to_string()))?;
+        Some(id_trimmed.to_owned())
+    };
+    if !password.is_empty() {
+        validate_secret_value(password)
+            .map_err(|err| strip_unsafe_display_chars(&err.to_string()))?;
+    }
+    Ok((target, identity_file))
 }
 
 struct BuiltSshHostPopup {
@@ -112,8 +141,20 @@ where
 fn populate_window(win: &SshHostPromptWindow, req: &SshHostPromptRequest) {
     win.set_host_alias(req.alias.as_str().into());
     win.set_env_index(env_to_index(req.suggested_env));
-    win.set_target_input(req.suggested_target.as_str().into());
-    win.set_has_caller_suggested_target(!req.suggested_target.is_empty());
+    if req.suggested_target.is_empty() {
+        win.set_user_input("".into());
+        win.set_host_input("".into());
+        win.set_port_input("".into());
+        win.set_has_caller_suggested_target(false);
+    } else {
+        let (user_opt, host_part, port_opt) = split_ssh_target(&req.suggested_target);
+        win.set_user_input(user_opt.unwrap_or("").into());
+        win.set_host_input(host_part.into());
+        win.set_port_input(port_opt.unwrap_or("").into());
+        win.set_has_caller_suggested_target(true);
+    }
+    win.set_identity_input("".into());
+    win.set_password_input("".into());
     win.set_command_preview(req.command_preview.as_str().into());
     win.set_caller_meta(format!("PID {} · PPID {}", req.caller_pid, req.caller_ppid).into());
 
@@ -198,6 +239,8 @@ where
                     alias: alias.clone(),
                     environment: suggested_env,
                     target: String::new(),
+                    identity_file: None,
+                    ssh_password: String::new(),
                     human_reason: format!(
                         "délai expiré ({timeout_secs} s) : refus automatique (fail-closed)"
                     ),
@@ -223,26 +266,28 @@ where
     timer
 }
 
-fn wire_callbacks<F>(
+fn wire_validate_and_deny<F>(
     win: &SshHostPromptWindow,
     completed: &Rc<Cell<bool>>,
     on_complete: &Rc<F>,
-    allow_unlocked: &Rc<Cell<bool>>,
-    started_at: Instant,
     req: &SshHostPromptRequest,
 ) where
     F: Fn(SshHostPromptResponse) + 'static,
 {
-    let grace_dur = Duration::from_millis(ANTI_REFLEX_DELAY_MS);
-
     let weak_v = win.as_weak();
-    win.on_validate_target(move |val| {
+    win.on_validate_fields(move |user, host, port, identity, password| {
         if let Some(w) = weak_v.upgrade() {
-            let trimmed = val.trim();
-            if trimmed.is_empty() {
+            if host.trim().is_empty()
+                && user.trim().is_empty()
+                && port.trim().is_empty()
+                && identity.trim().is_empty()
+                && password.is_empty()
+            {
                 w.set_error_text("".into());
-            } else if let Err(err) = validate_ssh_target(trimmed) {
-                w.set_error_text(strip_unsafe_display_chars(&err.to_string()).into());
+            } else if let Err(msg) =
+                validate_structured_host_fields(&user, &host, &port, &identity, &password)
+            {
+                w.set_error_text(msg.into());
             } else {
                 w.set_error_text("".into());
             }
@@ -269,6 +314,8 @@ fn wire_callbacks<F>(
             alias: alias_d.clone(),
             environment: env_d,
             target: String::new(),
+            identity_file: None,
+            ssh_password: String::new(),
             human_reason: if clean.is_empty() {
                 "refusé par l'opérateur".to_owned()
             } else {
@@ -277,10 +324,25 @@ fn wire_callbacks<F>(
         };
         done_d.set(true);
         if let Some(w) = weak_d.upgrade() {
+            w.set_password_input("".into());
             let _ = w.hide();
         }
         cb_d(resp);
     });
+}
+
+fn wire_callbacks<F>(
+    win: &SshHostPromptWindow,
+    completed: &Rc<Cell<bool>>,
+    on_complete: &Rc<F>,
+    allow_unlocked: &Rc<Cell<bool>>,
+    started_at: Instant,
+    req: &SshHostPromptRequest,
+) where
+    F: Fn(SshHostPromptResponse) + 'static,
+{
+    let grace_dur = Duration::from_millis(ANTI_REFLEX_DELAY_MS);
+    wire_validate_and_deny(win, completed, on_complete, req);
 
     let weak_s = win.as_weak();
     let done_s = Rc::clone(completed);
@@ -289,33 +351,47 @@ fn wire_callbacks<F>(
     let id_s = req.id.clone();
     let nonce_s = req.nonce.clone();
     let alias_s = req.alias.clone();
-    win.on_decide_save_host(move |env_idx, raw_target| {
-        if done_s.get() || !unl_s.get() || started_at.elapsed() < grace_dur {
-            return;
-        }
-        let trimmed = raw_target.trim().to_owned();
-        if let Err(err) = validate_ssh_target(&trimmed) {
-            if let Some(w) = weak_s.upgrade() {
-                w.set_error_text(strip_unsafe_display_chars(&err.to_string()).into());
+    win.on_decide_save_host(
+        move |env_idx, raw_user, raw_host, raw_port, raw_identity, raw_password| {
+            if done_s.get() || !unl_s.get() || started_at.elapsed() < grace_dur {
+                return;
             }
-            return;
-        }
-        let resp = SshHostPromptResponse {
-            version: IPC_PROTOCOL_VERSION,
-            id: id_s.clone(),
-            nonce: nonce_s.clone(),
-            decision: SshHostPromptDecision::SaveHost,
-            alias: alias_s.clone(),
-            environment: index_to_env(env_idx),
-            target: trimmed,
-            human_reason: String::new(),
-        };
-        done_s.set(true);
-        if let Some(w) = weak_s.upgrade() {
-            let _ = w.hide();
-        }
-        cb_s(resp);
-    });
+            let pwd = Zeroizing::new(raw_password.to_string());
+            let (target, identity_file) = match validate_structured_host_fields(
+                &raw_user,
+                &raw_host,
+                &raw_port,
+                &raw_identity,
+                &pwd,
+            ) {
+                Ok(v) => v,
+                Err(msg) => {
+                    if let Some(w) = weak_s.upgrade() {
+                        w.set_error_text(msg.into());
+                    }
+                    return;
+                }
+            };
+            let resp = SshHostPromptResponse {
+                version: IPC_PROTOCOL_VERSION,
+                id: id_s.clone(),
+                nonce: nonce_s.clone(),
+                decision: SshHostPromptDecision::SaveHost,
+                alias: alias_s.clone(),
+                environment: index_to_env(env_idx),
+                target,
+                identity_file,
+                ssh_password: pwd.as_str().to_owned(),
+                human_reason: String::new(),
+            };
+            done_s.set(true);
+            if let Some(w) = weak_s.upgrade() {
+                w.set_password_input("".into());
+                let _ = w.hide();
+            }
+            cb_s(resp);
+        },
+    );
 
     wire_close_requested(win, completed, on_complete, req);
 }
@@ -344,6 +420,8 @@ fn wire_close_requested<F>(
                 alias: alias_c.clone(),
                 environment: env_c,
                 target: String::new(),
+                identity_file: None,
+                ssh_password: String::new(),
                 human_reason: "fenêtre fermée sans validation (fail-closed)".to_owned(),
             };
             done_c.set(true);
@@ -454,7 +532,9 @@ pub fn run_ssh_host_prompt_stdio(has_gui_session: bool) -> Result<()> {
         ));
     };
     let resp = run_ssh_host_prompt_request(&req, has_gui_session);
-    let frame = encode_frame(&IpcMessage::SshHostPromptResponse(Box::new(resp)))?;
+    let frame = Zeroizing::new(encode_frame(&IpcMessage::SshHostPromptResponse(Box::new(
+        resp,
+    )))?);
     let mut stdout = std::io::stdout().lock();
     stdout
         .write_all(&frame)

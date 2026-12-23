@@ -76,6 +76,9 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             Ok(EXIT_OK)
         }
         Command::Popup(args) => dispatch_popup(args),
+        Command::InternalSshAskpass { prompt } => {
+            Ok(commands::ssh_askpass::run_internal_ssh_askpass(prompt))
+        }
         Command::Init(args) => {
             let ctx = AppContext::load(cli.portable, cli.config.as_deref())?;
             commands::init_check::run_init(&ctx, args)

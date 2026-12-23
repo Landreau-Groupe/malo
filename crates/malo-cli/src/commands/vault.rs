@@ -120,6 +120,59 @@ pub fn run_vault(ctx: &AppContext, args: &VaultArgs) -> Result<i32> {
     }
 }
 
+/// Encrypts and stores a password secret in the Malo vault without exposing its value in logs/argv.
+pub(crate) fn store_ssh_password_secret(
+    ctx: &AppContext,
+    secret_name: &str,
+    alias: &str,
+    secret_value: &Zeroizing<String>,
+) -> Result<malo_core::vault::SecretMetadata> {
+    validate_secret_name(secret_name)?;
+    malo_core::vault::validate_secret_value(secret_value)?;
+    let key = load_or_create_vault_key(&ctx.paths.vault_key_file)?;
+    let nonce = malo_os::generate_random_bytes::<12>()?;
+    let desc = format!("Mot de passe SSH ({})", strip_unsafe_display_chars(alias));
+    let meta = mutate_vault_locked(&ctx.paths.vault_file, |vault| {
+        let meta = vault.upsert_secret(
+            &key,
+            &nonce,
+            secret_name,
+            SecretKind::Password,
+            None,
+            &desc,
+            secret_value,
+        )?;
+        Ok((meta, true))
+    })?;
+    ctx.append_audit(
+        AuditCategory::Vault,
+        "vault_set_ssh",
+        AuditDecision::Info,
+        &meta.name,
+        "ssh",
+        AuditRisk::Medium,
+        &format!(
+            "mot de passe SSH chiffré ({})",
+            strip_unsafe_display_chars(&meta.fingerprint)
+        ),
+    )?;
+    Ok(meta)
+}
+
+/// Decrypts an existing vault entry into a `Zeroizing<String>` solely for blind injection.
+pub(crate) fn load_decrypted_secret(ctx: &AppContext, name: &str) -> Result<Zeroizing<String>> {
+    validate_secret_name(name)?;
+    let key = load_or_create_vault_key(&ctx.paths.vault_key_file)?;
+    let vault = load_vault_strict(&ctx.paths.vault_file)?;
+    let entry = vault.find(name).ok_or_else(|| {
+        MaloError::Vault(format!(
+            "secret introuvable dans le coffre : '{}'",
+            strip_unsafe_display_chars(name)
+        ))
+    })?;
+    malo_core::vault::decrypt_secret(&key, entry)
+}
+
 #[allow(
     clippy::print_stdout,
     clippy::print_stderr,

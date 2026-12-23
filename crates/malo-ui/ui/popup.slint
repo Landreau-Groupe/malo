@@ -597,20 +597,26 @@ export component SshHostPromptWindow inherits Window {
     in-out property <bool> dark-mode: true;
     changed dark-mode => { Theme.dark-mode = root.dark-mode; }
     in-out property <int> env-index: 0;
-    in-out property <string> target-input: "";
+    in-out property <string> user-input: "";
+    in-out property <string> host-input: "";
+    in-out property <string> port-input: "";
+    in-out property <string> identity-input: "";
+    in-out property <string> password-input: "";
     in-out property <string> refusal-reason: "";
     in-out property <string> error-text: "";
 
     callback decide-deny(string);
-    callback decide-save-host(int, string);
-    callback validate-target(string);
+    // (env_index, user, host, port, identity_file, ssh_password)
+    callback decide-save-host(int, string, string, string, string, string);
+    // (user, host, port, identity_file, ssh_password)
+    callback validate-fields(string, string, string, string, string);
 
     title: "Malo — Enregistrement d'un hôte SSH";
     icon: @image-url("../assets/malo-icon-64.png");
-    preferred-width: 590px;
-    preferred-height: 650px;
-    min-width: 540px;
-    min-height: 600px;
+    preferred-width: 620px;
+    preferred-height: 710px;
+    min-width: 560px;
+    min-height: 660px;
     always-on-top: true;
     background: Theme.bg;
     forward-focus: ssh-deny-btn;
@@ -624,6 +630,7 @@ export component SshHostPromptWindow inherits Window {
     FocusScope {
         capture-key-pressed(event) => {
             if (event.text == Key.Escape) {
+                root.password-input = "";
                 root.decide-deny(root.refusal-reason);
                 return accept;
             }
@@ -631,8 +638,8 @@ export component SshHostPromptWindow inherits Window {
         }
 
         VerticalLayout {
-            padding: 22px;
-            spacing: 13px;
+            padding: 20px;
+            spacing: 12px;
 
             // Header SSH indigo
             HorizontalLayout {
@@ -713,16 +720,16 @@ export component SshHostPromptWindow inherits Window {
             // Carte contexte hôte
             TwCard {
                 vertical-stretch: 1;
-                min-height: 110px;
+                min-height: 92px;
                 ScrollView {
                     VerticalLayout {
                         width: parent.visible-width;
                         alignment: start;
-                        padding: 15px;
-                        spacing: 9px;
+                        padding: 13px;
+                        spacing: 8px;
 
                         Text {
-                            text: "Cet alias SSH n'est pas encore déclaré dans malo.toml. Vérifiez la cible avant de l'enregistrer ; aucune commande ne sera exécutée sans une approbation explicite distincte.";
+                            text: "Cet alias SSH n'est pas encore déclaré dans malo.toml. Vérifiez les paramètres avant de l'enregistrer ; aucune commande ne sera exécutée sans approbation distincte.";
                             color: Theme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -751,7 +758,7 @@ export component SshHostPromptWindow inherits Window {
                             border-width: 1px;
                             border-color: Theme.border-subtle;
                             VerticalLayout {
-                                padding: 11px;
+                                padding: 10px;
                                 alignment: start;
                                 spacing: 4px;
                                 Text {
@@ -784,7 +791,7 @@ export component SshHostPromptWindow inherits Window {
                 empty-hint: "Aucun motif fourni par l'appelant — vérifiez l'adresse de l'hôte avant de l'enregistrer.";
             }
 
-            // Environnement et cible SSH
+            // Environnement et formulaire structuré SSH
             VerticalLayout {
                 vertical-stretch: 0;
                 spacing: 8px;
@@ -806,13 +813,6 @@ export component SshHostPromptWindow inherits Window {
                     }
                 }
 
-                Text {
-                    text: "Cible SSH ([user@]hôte[:port] ou [user@][ipv6][:port])";
-                    color: Theme.text;
-                    font-size: 12.5px;
-                    font-weight: 600;
-                    height: 18px;
-                }
                 if root.has-caller-suggested-target: Text {
                     text: "Suggestion pré-remplie par l'appelant (non vérifiée) — contrôlez l'adresse avant validation.";
                     color: Theme.warning-fg;
@@ -820,16 +820,91 @@ export component SshHostPromptWindow inherits Window {
                     font-weight: 600;
                     wrap: word-wrap;
                 }
-                TwInput {
-                    text <=> root.target-input;
-                    placeholder: "Ex. deploy@dev.exemple.internal:2222";
-                    edited(val) => { root.validate-target(val); }
-                    accepted => {
-                        if (root.allow-enabled && root.target-input != "" && root.error-text == "") {
-                            root.decide-save-host(root.env-index, root.target-input);
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 2;
+                        spacing: 4px;
+                        Text { text: "Utilisateur"; color: Theme.text; font-size: 11.5px; font-weight: 600; }
+                        TwInput {
+                            text <=> root.user-input;
+                            placeholder: "ex. deploy";
+                            edited(val) => { root.validate-fields(val, root.host-input, root.port-input, root.identity-input, root.password-input); }
+                            accepted => {
+                                if (root.allow-enabled && root.host-input != "" && root.error-text == "") {
+                                    root.decide-save-host(root.env-index, root.user-input, root.host-input, root.port-input, root.identity-input, root.password-input);
+                                    root.password-input = "";
+                                }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 4;
+                        spacing: 4px;
+                        Text { text: "Adresse / Hôte"; color: Theme.text; font-size: 11.5px; font-weight: 600; }
+                        TwInput {
+                            text <=> root.host-input;
+                            placeholder: "ex. 10.0.0.9 ou dev.exemple.internal";
+                            edited(val) => { root.validate-fields(root.user-input, val, root.port-input, root.identity-input, root.password-input); }
+                            accepted => {
+                                if (root.allow-enabled && root.host-input != "" && root.error-text == "") {
+                                    root.decide-save-host(root.env-index, root.user-input, root.host-input, root.port-input, root.identity-input, root.password-input);
+                                    root.password-input = "";
+                                }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        width: 82px;
+                        spacing: 4px;
+                        Text { text: "Port"; color: Theme.text; font-size: 11.5px; font-weight: 600; }
+                        TwInput {
+                            text <=> root.port-input;
+                            placeholder: "22";
+                            edited(val) => { root.validate-fields(root.user-input, root.host-input, val, root.identity-input, root.password-input); }
+                            accepted => {
+                                if (root.allow-enabled && root.host-input != "" && root.error-text == "") {
+                                    root.decide-save-host(root.env-index, root.user-input, root.host-input, root.port-input, root.identity-input, root.password-input);
+                                    root.password-input = "";
+                                }
+                            }
                         }
                     }
                 }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        Text { text: "Clé SSH (-i, optionnel)"; color: Theme.text; font-size: 11.5px; font-weight: 600; }
+                        TwInput {
+                            text <=> root.identity-input;
+                            placeholder: "ex. ~/.ssh/id_ed25519";
+                            edited(val) => { root.validate-fields(root.user-input, root.host-input, root.port-input, val, root.password-input); }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        Text { text: "Mot de passe SSH (coffre, optionnel)"; color: Theme.text; font-size: 11.5px; font-weight: 600; }
+                        TwInput {
+                            text <=> root.password-input;
+                            input-type: password;
+                            placeholder: "Chiffré dans le coffre Malo";
+                            edited(val) => { root.validate-fields(root.user-input, root.host-input, root.port-input, root.identity-input, val); }
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Le mot de passe éventuel est chiffré dans le coffre Malo (jamais dans malo.toml, ni lisible par l'agent, ni passé dans argv).";
+                    color: Theme.cyan-fg;
+                    font-size: 10.5px;
+                    wrap: word-wrap;
+                }
+
                 if root.error-text != "": Text {
                     text: root.error-text;
                     color: Theme.danger-fg;
@@ -847,20 +922,26 @@ export component SshHostPromptWindow inherits Window {
 
                 PrimaryButton {
                     text: "Enregistrer l'hôte";
-                    enabled: root.allow-enabled && root.target-input != "" && root.error-text == "";
-                    clicked => { root.decide-save-host(root.env-index, root.target-input); }
+                    enabled: root.allow-enabled && root.host-input != "" && root.error-text == "";
+                    clicked => {
+                        root.decide-save-host(root.env-index, root.user-input, root.host-input, root.port-input, root.identity-input, root.password-input);
+                        root.password-input = "";
+                    }
                 }
                 ssh-deny-btn := DangerButton {
                     text: "Refuser (défaut)";
                     emphasized: true;
-                    clicked => { root.decide-deny(root.refusal-reason); }
+                    clicked => {
+                        root.password-input = "";
+                        root.decide-deny(root.refusal-reason);
+                    }
                 }
             }
 
             // Motif de refus optionnel
             VerticalLayout {
                 vertical-stretch: 0;
-                spacing: 6px;
+                spacing: 5px;
                 Text {
                     text: "Motif de refus (optionnel) · Échap pour refuser";
                     color: Theme.text-muted;
@@ -871,7 +952,10 @@ export component SshHostPromptWindow inherits Window {
                     text <=> root.refusal-reason;
                     placeholder: "Ex. serveur non reconnu ou accès interdit";
                     key-hint: "Esc";
-                    accepted => { root.decide-deny(root.refusal-reason); }
+                    accepted => {
+                        root.password-input = "";
+                        root.decide-deny(root.refusal-reason);
+                    }
                 }
             }
         }

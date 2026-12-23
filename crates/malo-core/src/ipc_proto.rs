@@ -185,18 +185,66 @@ pub struct SshHostPromptRequest {
     pub timeout_seconds: u64,
 }
 
-/// Response returned exclusively over anonymous inherited stdout pipe for SSH host registration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Response returned exclusively over anonymous inherited stdout pipe for SSH host registration;
+/// wipes `ssh_password` on Drop and redacts `nonce` and `ssh_password` in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct SshHostPromptResponse {
+    #[zeroize(skip)]
     pub version: u32,
+    #[zeroize(skip)]
     pub id: String,
+    #[zeroize(skip)]
     pub nonce: String,
+    #[zeroize(skip)]
     pub decision: SshHostPromptDecision,
+    #[zeroize(skip)]
     pub alias: String,
+    #[zeroize(skip)]
     pub environment: Environment,
+    #[zeroize(skip)]
     pub target: String,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
+    /// Optional SSH password sent ONLY over the anonymous inherited pipe to be encrypted
+    /// immediately in the Malo vault (NEVER written to `malo.toml`, logs, or argv).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssh_password: String,
+    #[zeroize(skip)]
     pub human_reason: String,
+}
+
+impl std::fmt::Debug for SshHostPromptResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshHostPromptResponse")
+            .field("version", &self.version)
+            .field("id", &crate::sanitize::strip_unsafe_display_chars(&self.id))
+            .field("nonce", &"<redacted>")
+            .field("decision", &self.decision)
+            .field(
+                "alias",
+                &crate::sanitize::strip_unsafe_display_chars(&self.alias),
+            )
+            .field("environment", &self.environment)
+            .field(
+                "target",
+                &crate::sanitize::strip_unsafe_display_chars(&self.target),
+            )
+            .field(
+                "identity_file",
+                &self
+                    .identity_file
+                    .as_deref()
+                    .map(crate::sanitize::strip_unsafe_display_chars),
+            )
+            .field("ssh_password", &"<redacted>")
+            .field(
+                "human_reason",
+                &crate::sanitize::strip_unsafe_display_chars(&self.human_reason),
+            )
+            .finish()
+    }
 }
 
 impl SshHostPromptResponse {
@@ -501,14 +549,26 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
                 ));
             }
             if resp.decision == SshHostPromptDecision::Deny {
-                if !resp.target.is_empty() {
+                if !resp.target.is_empty()
+                    || resp.identity_file.is_some()
+                    || !resp.ssh_password.is_empty()
+                {
                     return Err(MaloError::Ipc(
-                        "target non vide interdit sur décision Deny".to_owned(),
+                        "champs target/identity_file/ssh_password non vides interdits sur décision Deny"
+                            .to_owned(),
                     ));
                 }
             } else {
                 validate_ssh_alias(&resp.alias).map_err(|err| MaloError::Ipc(err.to_string()))?;
                 validate_ssh_target(&resp.target).map_err(|err| MaloError::Ipc(err.to_string()))?;
+                if let Some(ref id_file) = resp.identity_file {
+                    crate::config::validate_ssh_identity_file(id_file)
+                        .map_err(|err| MaloError::Ipc(err.to_string()))?;
+                }
+                if !resp.ssh_password.is_empty() {
+                    validate_secret_value(&resp.ssh_password)
+                        .map_err(|err| MaloError::Ipc(err.to_string()))?;
+                }
             }
             Ok(())
         }
@@ -847,6 +907,7 @@ mod tests {
         let decoded = decode_payload(frame.get(4..).unwrap_or(&[]))?;
         assert!(matches!(decoded, IpcMessage::SshHostPromptRequest(_)));
 
+        let synth_pw = ["synth_pw_", "DebugRedacted"].concat();
         let resp = SshHostPromptResponse {
             version: IPC_PROTOCOL_VERSION,
             id: "ssh-host-1".to_owned(),
@@ -855,9 +916,15 @@ mod tests {
             alias: "dev-api".to_owned(),
             environment: Environment::Dev,
             target: "deploy@dev.example.invalid:2222".to_owned(),
+            identity_file: Some("~/.ssh/id_ed25519".to_owned()),
+            ssh_password: synth_pw.clone(),
             human_reason: String::new(),
         };
         assert!(resp.matches_request(&req));
+        let dbg = format!("{resp:?}");
+        assert!(!dbg.contains(&synth_pw));
+        assert!(!dbg.contains(VALID_NONCE));
+        assert!(dbg.contains("<redacted>"));
         assert!(
             IpcMessage::SshHostPromptResponse(Box::new(resp.clone())).is_forbidden_on_fs_socket()
         );

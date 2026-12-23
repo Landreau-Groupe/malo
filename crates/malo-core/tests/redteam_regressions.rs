@@ -221,6 +221,7 @@ fn redteam_sshm_scp_tunnel_copy_id_and_import_hardening() -> TestResult {
         description: String::new(),
         jump_host: Some("dev".to_owned()),
         identity_file: None,
+        password_secret: None,
     });
     let app = resolve_host_exact_or_prefix(&cfg, "app")?;
     let cid = build_copy_id_argv(&cfg, app)?;

@@ -29,6 +29,7 @@ export struct HostRow {
     alias: string,
     environment: string,
     target: string,
+    auth-label: string,
 }
 
 export struct SecretRow {
@@ -63,6 +64,7 @@ export component MaloMainWindow inherits Window {
     in-out property <int> current-page: 0;
     changed current-page => {
         root.new-secret-value = "";
+        root.new-host-password = "";
     }
     in-out property <bool> dark-mode: true;
     changed dark-mode => {
@@ -98,7 +100,11 @@ export component MaloMainWindow inherits Window {
     in property <[HostRow]> ssh-hosts: [];
     in-out property <string> new-host-alias: "";
     in-out property <int> new-host-env-index: 0;
-    in-out property <string> new-host-target: "";
+    in-out property <string> new-host-user: "";
+    in-out property <string> new-host-addr: "";
+    in-out property <string> new-host-port: "";
+    in-out property <string> new-host-identity: "";
+    in-out property <string> new-host-password: "";
     in-out property <string> sim-host-alias: "";
     in-out property <string> sim-command: "";
     in property <string> sim-result: "";
@@ -136,7 +142,8 @@ export component MaloMainWindow inherits Window {
     callback add-guard-rule(string, string, bool, bool);
     callback remove-guard-rule(string, int);
     callback test-guard-rule(string, bool);
-    callback add-ssh-host(string, string, string);
+    // (alias, env, user, host, port, identity_file, ssh_password)
+    callback add-ssh-host(string, string, string, string, string, string, string);
     callback remove-ssh-host(int);
     callback simulate-ssh(string, string);
     callback trigger-ssh-host-prompt-demo();
@@ -801,48 +808,73 @@ export component MaloMainWindow inherits Window {
                 TwCard {
                     VerticalLayout {
                         padding: 14px;
-                        spacing: 10px;
+                        spacing: 9px;
                         Text { text: "DÉCLARER UN HÔTE SSH"; color: Theme.text-muted; font-size: 11px; font-weight: 600; }
                         HorizontalLayout {
                             spacing: 8px;
                             TwInput {
                                 text <=> root.new-host-alias;
                                 placeholder: "Alias (ex. dev-api)";
-                                horizontal-stretch: 1;
-                                accepted => {
-                                    if (root.new-host-alias != "" && root.new-host-target != "") {
-                                        root.add-ssh-host(
-                                            root.new-host-alias,
-                                            root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
-                                            root.new-host-target
-                                        );
-                                    }
-                                }
+                                horizontal-stretch: 2;
                             }
                             TwSegmented3 { opt0: "dev"; opt1: "staging"; opt2: "prod"; current-index <=> root.new-host-env-index; }
                             TwInput {
-                                text <=> root.new-host-target;
-                                placeholder: "user@host.example.invalid";
+                                text <=> root.new-host-user;
+                                placeholder: "Utilisateur";
+                                horizontal-stretch: 2;
+                            }
+                            TwInput {
+                                text <=> root.new-host-addr;
+                                placeholder: "Hôte / IP (ex. 10.0.0.9)";
+                                horizontal-stretch: 3;
+                            }
+                            TwInput {
+                                text <=> root.new-host-port;
+                                placeholder: "Port (22)";
+                                width: 82px;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            TwInput {
+                                text <=> root.new-host-identity;
+                                placeholder: "Clé SSH (-i, optionnel, ex. ~/.ssh/id_ed25519)";
+                                horizontal-stretch: 2;
+                            }
+                            TwInput {
+                                text <=> root.new-host-password;
+                                input-type: password;
+                                placeholder: "Mot de passe SSH (optionnel, chiffré dans le coffre)";
                                 horizontal-stretch: 2;
                                 accepted => {
-                                    if (root.new-host-alias != "" && root.new-host-target != "") {
+                                    if (root.new-host-alias != "" && root.new-host-addr != "") {
                                         root.add-ssh-host(
                                             root.new-host-alias,
                                             root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
-                                            root.new-host-target
+                                            root.new-host-user,
+                                            root.new-host-addr,
+                                            root.new-host-port,
+                                            root.new-host-identity,
+                                            root.new-host-password
                                         );
+                                        root.new-host-password = "";
                                     }
                                 }
                             }
                             PrimaryButton {
                                 text: "Ajouter";
-                                enabled: root.new-host-alias != "" && root.new-host-target != "";
+                                enabled: root.new-host-alias != "" && root.new-host-addr != "";
                                 clicked => {
                                     root.add-ssh-host(
                                         root.new-host-alias,
                                         root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
-                                        root.new-host-target
+                                        root.new-host-user,
+                                        root.new-host-addr,
+                                        root.new-host-port,
+                                        root.new-host-identity,
+                                        root.new-host-password
                                     );
+                                    root.new-host-password = "";
                                 }
                             }
                         }
@@ -905,6 +937,15 @@ export component MaloMainWindow inherits Window {
                                         }
                                         Text { text: host.alias; color: Theme.text; font-size: 13px; font-weight: 600; horizontal-stretch: 1; min-width: 130px; overflow: elide; vertical-alignment: center; }
                                         Text { text: host.target; color: Theme.text-muted; font-size: 12.5px; horizontal-stretch: 2; overflow: elide; vertical-alignment: center; }
+                                        if host.auth-label != "": VerticalLayout {
+                                            alignment: center;
+                                            TwBadge {
+                                                text: host.auth-label;
+                                                fg: Theme.cyan-fg;
+                                                bg: Theme.cyan-bg;
+                                                stroke: Theme.cyan-border;
+                                            }
+                                        }
                                         VerticalLayout {
                                             alignment: center;
                                             SecondaryButton { text: "Retirer"; compact: true; clicked => { root.remove-ssh-host(host.index); } }
@@ -937,7 +978,7 @@ export component MaloMainWindow inherits Window {
                             }
                             TwInput {
                                 text <=> root.sim-command;
-                                placeholder: "Ex. uptime ou echo id | base64 -d | bash";
+                                placeholder: "Ex. uptime ou commande distante à tester";
                                 horizontal-stretch: 3;
                                 accepted => {
                                     if (root.sim-host-alias != "" && root.sim-command != "") {

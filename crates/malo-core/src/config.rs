@@ -217,6 +217,9 @@ pub struct SshHost {
     pub jump_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_file: Option<String>,
+    /// Vault entry name holding an optional encrypted SSH password (NEVER plaintext!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_secret: Option<String>,
 }
 
 impl SshHost {
@@ -230,6 +233,7 @@ impl SshHost {
             description: String::new(),
             jump_host: None,
             identity_file: None,
+            password_secret: None,
         }
     }
 }
@@ -606,6 +610,14 @@ impl MaloConfig {
             if let Some(ref id_file) = host.identity_file {
                 validate_ssh_identity_file(id_file)?;
             }
+            if let Some(ref sec_name) = host.password_secret {
+                crate::vault::validate_secret_name(sec_name).map_err(|err| {
+                    MaloError::Config(format!(
+                        "nom de secret mot de passe SSH invalide sur '{}' : {err}",
+                        strip_unsafe_display_chars(&host.alias)
+                    ))
+                })?;
+            }
             if !seen_aliases.insert(host.alias.as_str()) {
                 return Err(MaloError::Config(format!(
                     "alias SSH dupliqué : '{}'",
@@ -850,6 +862,72 @@ fn validate_jump_dfs<'a>(
     Ok(())
 }
 
+/// Builds and validates a canonical `[user@]hôte[:port]` SSH target from separate UI/CLI fields.
+/// Omits `:22` when `port` is empty or `"22"`, and brackets bare IPv6 addresses when a port is set.
+///
+/// # Errors
+/// Returns an error if `user`, `host`, `port`, or the assembled target is invalid.
+pub fn build_ssh_target_from_parts(user: &str, host: &str, port: &str) -> Result<String> {
+    let u = user.trim();
+    let h_raw = host.trim();
+    let p = port.trim();
+    if h_raw.is_empty() {
+        return Err(MaloError::Config("adresse / hôte SSH requis".to_owned()));
+    }
+    if h_raw.contains('@') {
+        return Err(MaloError::Config(
+            "saisissez le nom d'utilisateur dans le champ dédié (pas de '@' dans l'hôte)"
+                .to_owned(),
+        ));
+    }
+    let clean_host = h_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(h_raw);
+    if !p.is_empty() && (p.parse::<u16>().is_err() || p == "0" || p.starts_with('0')) {
+        return Err(MaloError::Config(format!(
+            "port SSH invalide '{}' : entier 1..=65535 attendu",
+            strip_unsafe_display_chars(p)
+        )));
+    }
+    let needs_port = !p.is_empty() && p != "22";
+    let host_part = if clean_host.contains(':') {
+        if needs_port {
+            format!("[{clean_host}]:{p}")
+        } else {
+            format!("[{clean_host}]")
+        }
+    } else if needs_port {
+        format!("{clean_host}:{p}")
+    } else {
+        clean_host.to_owned()
+    };
+    let assembled = if u.is_empty() {
+        host_part
+    } else {
+        format!("{u}@{host_part}")
+    };
+    validate_ssh_target(&assembled)?;
+    Ok(assembled)
+}
+
+/// Returns the canonical vault entry name for an SSH host password (`ssh-<alias>`, max 64 bytes).
+///
+/// # Errors
+/// Returns an error if `alias` is invalid.
+pub fn default_ssh_password_secret_name(alias: &str) -> Result<String> {
+    validate_ssh_alias(alias)?;
+    let mut name = format!("ssh-{alias}");
+    if name.len() > crate::vault::MAX_SECRET_NAME_BYTES {
+        name.truncate(crate::vault::MAX_SECRET_NAME_BYTES);
+        while name.ends_with(['.', '-']) {
+            let _ = name.pop();
+        }
+    }
+    crate::vault::validate_secret_name(&name)?;
+    Ok(name)
+}
+
 /// Validates an SSH host target (`[user@]host[:port]` or `[user@][ipv6][:port]`).
 ///
 /// # Errors
@@ -1001,6 +1079,34 @@ killswitch_path = "/etc/hosts"
         assert!(validate_ssh_target("a@b@c").is_err());
         assert!(validate_ssh_target("user@dev.example.invalid:2222").is_ok());
         assert!(validate_ssh_target("user@[::1]:22").is_ok());
+    }
+
+    #[test]
+    fn builds_structured_ssh_targets_and_password_secret_names() {
+        assert_eq!(
+            build_ssh_target_from_parts("deploy", "10.0.0.9", "2222").ok(),
+            Some("deploy@10.0.0.9:2222".to_owned())
+        );
+        assert_eq!(
+            build_ssh_target_from_parts("deploy", "dev.example.invalid", "22").ok(),
+            Some("deploy@dev.example.invalid".to_owned())
+        );
+        assert_eq!(
+            build_ssh_target_from_parts("", "::1", "2222").ok(),
+            Some("[::1]:2222".to_owned())
+        );
+        assert_eq!(
+            build_ssh_target_from_parts("ops", "[::1]", "").ok(),
+            Some("ops@[::1]".to_owned())
+        );
+        assert!(build_ssh_target_from_parts("ops", "", "22").is_err());
+        assert!(build_ssh_target_from_parts("", "ops@host", "22").is_err());
+        assert!(build_ssh_target_from_parts("ops", "host", "0").is_err());
+        assert!(build_ssh_target_from_parts("ops", "host", "70000").is_err());
+        assert_eq!(
+            default_ssh_password_secret_name("dev-api").ok(),
+            Some("ssh-dev-api".to_owned())
+        );
     }
 
     #[test]

@@ -163,6 +163,8 @@ pub fn validate_anonymous_ssh_host_prompt_reply(
         alias: request.alias.clone(),
         environment: request.suggested_env,
         target: String::new(),
+        identity_file: None,
+        ssh_password: String::new(),
         human_reason: reason.to_owned(),
     };
 
@@ -182,11 +184,19 @@ pub fn validate_anonymous_ssh_host_prompt_reply(
     match resp.decision {
         SshHostPromptDecision::Deny => *resp,
         SshHostPromptDecision::SaveHost => {
+            let id_ok = resp
+                .identity_file
+                .as_deref()
+                .is_none_or(|p| malo_core::config::validate_ssh_identity_file(p).is_ok());
+            let pw_ok = resp.ssh_password.is_empty()
+                || malo_core::vault::validate_secret_value(&resp.ssh_password).is_ok();
             if resp.alias != request.alias
                 || malo_core::config::validate_ssh_alias(&resp.alias).is_err()
                 || malo_core::config::validate_ssh_target(&resp.target).is_err()
+                || !id_ok
+                || !pw_ok
             {
-                deny("alias ou cible SSH invalide refusé (fail-closed)")
+                deny("alias, cible, clé ou mot de passe SSH invalide refusé (fail-closed)")
             } else {
                 *resp
             }
@@ -909,6 +919,8 @@ mod tests {
             alias: "dev-api".to_owned(),
             environment: malo_core::Environment::Staging,
             target: "alice@staging.example.invalid:2222".to_owned(),
+            identity_file: None,
+            ssh_password: String::new(),
             human_reason: String::new(),
         }));
         let ok_frame = encode_frame(&ok)?;
@@ -934,6 +946,8 @@ mod tests {
                 alias: "other-host".to_owned(),
                 environment: malo_core::Environment::Dev,
                 target: "alice@dev.example.invalid".to_owned(),
+                identity_file: None,
+                ssh_password: String::new(),
                 human_reason: String::new(),
             },
         )))?;
