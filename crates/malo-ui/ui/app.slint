@@ -150,6 +150,9 @@ export component MaloMainWindow inherits Window {
     in property <string> level-preview-text: "";
     in-out property <string> timeout-input: "120";
     in-out property <bool> notify-before-popup: true;
+    in-out property <bool> allow-prod-approved: false;
+    in-out property <bool> allow-sudo-approved: false;
+    in-out property <string> sudo-secret-input: "";
 
     // Callbacks wired to Rust controller
     callback add-guard-rule(string, string, bool, bool);
@@ -175,6 +178,9 @@ export component MaloMainWindow inherits Window {
     callback apply-level(int);
     callback save-timeout(string);
     callback toggle-notify-before-popup(bool);
+    callback toggle-allow-prod-approved(bool);
+    callback toggle-allow-sudo-approved(bool);
+    callback save-sudo-secret-name(string);
     in property <bool> show-wsl-titlebar: false;
     callback wsl-drag-window();
     callback wsl-minimize-window();
@@ -1604,8 +1610,12 @@ export component MaloMainWindow inherits Window {
             }
 
             // PAGE 6 — PARAMÈTRES & NIVEAUX DE SÉCURITÉ
-            if root.current-page == 6: VerticalLayout {
-                spacing: 14px;
+            if root.current-page == 6: ScrollView {
+                VerticalLayout {
+                    width: parent.visible-width;
+                    alignment: start;
+                    spacing: 14px;
+                    padding-right: 4px;
 
                 PageHeader {
                     icon-name: "settings";
@@ -1731,19 +1741,71 @@ export component MaloMainWindow inherits Window {
                 }
 
                 TwCard {
-                    vertical-stretch: 1;
-                    ScrollView {
+                    min-height: 150px;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        Text { text: "APERÇU DES CHANGEMENTS"; color: Theme.text-muted; font-size: 11px; font-weight: 600; }
+                        Text {
+                            text: root.level-preview-text;
+                            color: Theme.text-secondary;
+                            font-size: 12.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                TwCard {
+                    border-color: (root.allow-prod-approved || root.allow-sudo-approved) ? Theme.danger-border : Theme.border-subtle;
+                    VerticalLayout {
+                        padding: 0px;
+                        spacing: 0px;
+                        Rectangle {
+                            height: 3px;
+                            background: (root.allow-prod-approved || root.allow-sudo-approved)
+                                ? @linear-gradient(90deg, #B91C1C 0%, #EF4444 100%)
+                                : Theme.border-subtle;
+                        }
                         VerticalLayout {
-                            width: parent.visible-width;
-                            alignment: start;
                             padding: 14px;
-                            spacing: 8px;
-                            Text { text: "APERÇU DES CHANGEMENTS"; color: Theme.text-muted; font-size: 11px; font-weight: 600; }
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout { alignment: center; MaloIcon { name: "shield-alert"; size: 17px; tint: (root.allow-prod-approved || root.allow-sudo-approved) ? Theme.danger-fg : Theme.text-muted; } }
+                                Text { text: "Opérations critiques (opt-in, désactivées par défaut)"; color: Theme.text; font-size: 13px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                TwBadge {
+                                    text: (root.allow-prod-approved || root.allow-sudo-approved) ? "Fenêtre rouge · 0 TTL" : "Bloquées";
+                                    fg: (root.allow-prod-approved || root.allow-sudo-approved) ? Theme.danger-fg : Theme.text-secondary;
+                                    bg: (root.allow-prod-approved || root.allow-sudo-approved) ? Theme.danger-bg : Theme.surface-muted;
+                                    stroke: (root.allow-prod-approved || root.allow-sudo-approved) ? Theme.danger-border : Theme.border-subtle;
+                                }
+                            }
                             Text {
-                                text: root.level-preview-text;
-                                color: Theme.text-secondary;
-                                font-size: 12.5px;
+                                text: "Chaque demande critique déclenche une alerte rouge avec minuteur doublé (120 à 600 s), case de confirmation obligatoire et autorisation unique sans cache.";
+                                color: Theme.text-muted;
+                                font-size: 12px;
                                 wrap: word-wrap;
+                            }
+                            TwSwitch {
+                                label: "Autoriser SSH PROD sur fenêtre critique (allow_prod_approved)";
+                                checked <=> root.allow-prod-approved;
+                                toggled(val) => { root.toggle-allow-prod-approved(val); }
+                            }
+                            TwSwitch {
+                                label: "Autoriser `malo sudo exec` local via coffre (allow_sudo_approved)";
+                                checked <=> root.allow-sudo-approved;
+                                toggled(val) => { root.toggle-allow-sudo-approved(val); }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: "Secret coffre sudo (nom uniquement)"; color: Theme.text; font-size: 12.5px; vertical-alignment: center; }
+                                TwInput {
+                                    text <=> root.sudo-secret-input;
+                                    placeholder: "ex. sudo-local";
+                                    horizontal-stretch: 1;
+                                    accepted => { root.save-sudo-secret-name(root.sudo-secret-input); }
+                                }
+                                PrimaryButton { text: "Enregistrer"; compact: true; clicked => { root.save-sudo-secret-name(root.sudo-secret-input); } }
                             }
                         }
                     }
@@ -1777,6 +1839,7 @@ export component MaloMainWindow inherits Window {
                             Rectangle { horizontal-stretch: 1; background: transparent; }
                         }
                     }
+                }
                 }
             }
             }

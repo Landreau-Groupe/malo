@@ -13,11 +13,13 @@ pub mod policy;
 pub mod sanitize;
 pub mod ssh;
 pub mod ssh_ops;
+pub mod sudo;
 pub mod time;
 pub mod vault;
 
 pub use config::{
     AccessKind, DirRule, Environment, FileRule, GuardConfig, MaloConfig, SshConfig, SshHost,
+    SudoConfig,
 };
 pub use error::{MaloError, Result};
 pub use levels::{LevelPreview, SecurityLevel, preview_transition};

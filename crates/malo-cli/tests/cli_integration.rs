@@ -2188,3 +2188,138 @@ fn structured_ssh_host_and_encrypted_password_never_leak() -> TestResult {
     assert_eq!(askpass_deny.stdout, [] as [u8; 0]);
     Ok(())
 }
+
+fn seed_critical_opt_in_config(cfg: &Path) -> TestResult {
+    set_vault_secret_via_stdin(cfg, "sudo-lab", "synth_sudo_never_used_2026!")?;
+    let mut malo_cfg = malo_core::config::MaloConfig::default();
+    malo_cfg.sudo.allow_sudo_approved = true;
+    malo_cfg.sudo.password_secret = Some("sudo-lab".to_owned());
+    malo_cfg.ssh.allow_prod_approved = true;
+    malo_cfg.ssh.hosts.push(malo_core::config::SshHost::simple(
+        "prod-lab".to_owned(),
+        malo_core::Environment::Prod,
+        "prod.example.invalid".to_owned(),
+    ));
+    std::fs::write(cfg, malo_cfg.to_toml_string()?)?;
+    Ok(())
+}
+
+#[test]
+fn sudo_exec_disabled_by_default_and_blocks_shells_when_opted_in() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("malo").join("malo.toml");
+
+    let disabled = run_malo(
+        &cfg,
+        &[
+            "sudo",
+            "exec",
+            "-m",
+            "test",
+            "--",
+            "systemctl",
+            "status",
+            "malo-guard.service",
+        ],
+    )?;
+    assert_eq!(disabled.status.code(), Some(1), "{}", stderr_str(&disabled));
+    assert!(stderr_str(&disabled).contains("désactivé par défaut"));
+
+    seed_critical_opt_in_config(&cfg)?;
+
+    let dry = run_malo(
+        &cfg,
+        &[
+            "sudo",
+            "exec",
+            "-n",
+            "-m",
+            "redémarrage test",
+            "--",
+            "systemctl",
+            "restart",
+            "malo-guard.service",
+        ],
+    )?;
+    assert_eq!(dry.status.code(), Some(0), "{}", stderr_str(&dry));
+    let dry_out = stdout_str(&dry);
+    assert!(
+        dry_out.contains("zéro TTL") && dry_out.contains("timer doublé"),
+        "{dry_out}"
+    );
+
+    let blocked_shell = run_malo(
+        &cfg,
+        &[
+            "sudo", "exec", "-n", "-m", "shell", "--", "bash", "-c", "id",
+        ],
+    )?;
+    assert_eq!(blocked_shell.status.code(), Some(1));
+    Ok(())
+}
+
+#[test]
+fn critical_mock_decisions_and_prod_ssh_opt_in_behave_safely() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().join("malo").join("malo.toml");
+    seed_critical_opt_in_config(&cfg)?;
+
+    let mock_ok = run_malo(
+        &cfg,
+        &[
+            "sudo",
+            "exec",
+            "--mock-decision",
+            "allow",
+            "-m",
+            "test",
+            "--",
+            "ls",
+            "/var/lib/malo",
+        ],
+    )?;
+    assert_eq!(mock_ok.status.code(), Some(0), "{}", stderr_str(&mock_ok));
+    let mock_deny = run_malo(
+        &cfg,
+        &[
+            "sudo",
+            "exec",
+            "--mock-decision",
+            "deny",
+            "-m",
+            "test",
+            "--",
+            "ls",
+            "/var/lib/malo",
+        ],
+    )?;
+    assert_eq!(
+        mock_deny.status.code(),
+        Some(3),
+        "{}",
+        stderr_str(&mock_deny)
+    );
+    assert!(stderr_str(&mock_deny).contains("[DIRECTIVE AGENT IA]"));
+
+    let prod_dry = run_malo(
+        &cfg,
+        &[
+            "ssh",
+            "exec",
+            "--host",
+            "prod-lab",
+            "-n",
+            "-m",
+            "diagnostic prod",
+            "--",
+            "uptime",
+        ],
+    )?;
+    assert_eq!(prod_dry.status.code(), Some(0), "{}", stderr_str(&prod_dry));
+    assert!(
+        stdout_str(&prod_dry).contains("DANGEREUX"),
+        "{}",
+        stdout_str(&prod_dry)
+    );
+    Ok(())
+}

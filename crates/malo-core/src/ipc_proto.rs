@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{
     Environment, HARD_MAX_SSH_COMMANDS, HARD_MAX_SSH_TOTAL_CHARS, MAX_ALLOW_TTL_SECONDS,
-    MAX_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS, validate_ssh_alias, validate_ssh_target,
+    MAX_CRITICAL_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS, validate_ssh_alias,
+    validate_ssh_target,
 };
 use crate::error::{MaloError, Result};
 use crate::hex::{ct_eq_hex, is_valid_nonce_hex, is_valid_sha256_hex};
@@ -24,10 +25,23 @@ pub const MAX_JSON_DEPTH: usize = 8;
 pub enum ApprovalKind {
     FileAccess,
     SshExec,
+    /// Human-approved PROD SSH execution (opt-in `ssh.allow_prod_approved`, critical red UI,
+    /// doubled countdown, mandatory checkbox, strictly zero TTL).
+    ProdSshExec,
+    /// Human-approved local `sudo -A -k` execution (opt-in `sudo.allow_sudo_approved`, critical
+    /// red UI, doubled countdown, mandatory checkbox, strictly zero TTL, blind vault askpass).
+    SudoExec,
     /// Non-exec SSH operations (`connect`, `ping`, `cp`, `tunnel`, `copy-id`) whose summary lines
     /// may contain localized French labels or UTF-8 local filenames while still banning ANSI/bidi.
     SshOp,
     VaultExec,
+}
+
+impl ApprovalKind {
+    #[must_use]
+    pub const fn is_critical(self) -> bool {
+        matches!(self, Self::ProdSshExec | Self::SudoExec)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -592,9 +606,19 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
             "nonce CSPRNG invalide dans ApprovalRequest".to_owned(),
         ));
     }
-    if !(MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(&req.timeout_seconds) {
+    let max_timeout = if req.kind.is_critical() {
+        MAX_CRITICAL_TIMEOUT_SECONDS
+    } else {
+        MAX_TIMEOUT_SECONDS
+    };
+    if !(MIN_TIMEOUT_SECONDS..=max_timeout).contains(&req.timeout_seconds) {
         return Err(MaloError::Ipc(
             "timeout_seconds hors bornes dans ApprovalRequest".to_owned(),
+        ));
+    }
+    if req.kind.is_critical() && req.allow_ttl_seconds != 0 {
+        return Err(MaloError::Ipc(
+            "allow_ttl_seconds doit être 0 pour une action critique (PROD/SUDO)".to_owned(),
         ));
     }
     if req.allow_ttl_seconds > MAX_ALLOW_TTL_SECONDS {
@@ -604,11 +628,16 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
     }
     if matches!(
         req.kind,
-        ApprovalKind::SshExec | ApprovalKind::SshOp | ApprovalKind::VaultExec
+        ApprovalKind::SshExec
+            | ApprovalKind::ProdSshExec
+            | ApprovalKind::SudoExec
+            | ApprovalKind::SshOp
+            | ApprovalKind::VaultExec
     ) && req.commands.is_empty()
     {
         return Err(MaloError::Ipc(
-            "commands vide interdit dans ApprovalRequest pour une exécution SSH/Vault".to_owned(),
+            "commands vide interdit dans ApprovalRequest pour une exécution SSH/SUDO/Vault"
+                .to_owned(),
         ));
     }
     if req.commands.len() > HARD_MAX_SSH_COMMANDS {
@@ -636,12 +665,21 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
             ));
         }
     }
+    validate_approval_commands(req)
+}
+
+fn validate_approval_commands(req: &ApprovalRequest) -> Result<()> {
     let total_cmd_bytes: usize = req.commands.iter().map(String::len).sum();
-    if matches!(req.kind, ApprovalKind::SshExec | ApprovalKind::SshOp)
-        && total_cmd_bytes > HARD_MAX_SSH_TOTAL_CHARS
+    if matches!(
+        req.kind,
+        ApprovalKind::SshExec
+            | ApprovalKind::ProdSshExec
+            | ApprovalKind::SudoExec
+            | ApprovalKind::SshOp
+    ) && total_cmd_bytes > HARD_MAX_SSH_TOTAL_CHARS
     {
         return Err(MaloError::Ipc(
-            "longueur cumulée des commandes SSH dépassée dans ApprovalRequest".to_owned(),
+            "longueur cumulée des commandes SSH/SUDO dépassée dans ApprovalRequest".to_owned(),
         ));
     }
     if req.kind == ApprovalKind::VaultExec
@@ -663,9 +701,13 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
                     .to_owned(),
             ));
         }
-        if req.kind == ApprovalKind::SshExec && !crate::sanitize::is_strict_printable_ascii(cmd) {
+        if matches!(
+            req.kind,
+            ApprovalKind::SshExec | ApprovalKind::ProdSshExec | ApprovalKind::SudoExec
+        ) && !crate::sanitize::is_strict_printable_ascii(cmd)
+        {
             return Err(MaloError::Ipc(
-                "commande SSH non ASCII imprimable refusée dans ApprovalRequest".to_owned(),
+                "commande SSH/SUDO non ASCII imprimable refusée dans ApprovalRequest".to_owned(),
             ));
         }
     }
@@ -937,6 +979,48 @@ mod tests {
         let mut bad_target = req;
         bad_target.suggested_target = "-oProxyCommand=id".to_owned();
         assert!(validate_ssh_host_prompt_request(&bad_target).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn validates_critical_approval_requests_zero_ttl_and_doubled_timeout() -> TestResult {
+        for kind in [ApprovalKind::ProdSshExec, ApprovalKind::SudoExec] {
+            let ok_req = ApprovalRequest {
+                version: IPC_PROTOCOL_VERSION,
+                id: "crit-1".to_owned(),
+                nonce: VALID_NONCE.to_owned(),
+                kind,
+                target: "prod-or-sudo".to_owned(),
+                action: "exec".to_owned(),
+                risk: RiskLevel::Dangereux,
+                caller_pid: 42,
+                caller_ppid: 1,
+                caller_cmd_untrusted: "malo".to_owned(),
+                reason_unverified: "test critique".to_owned(),
+                timeout_seconds: MAX_CRITICAL_TIMEOUT_SECONDS,
+                allow_ttl_seconds: 0,
+                commands: vec!["systemctl status malo-guard.service".to_owned()],
+            };
+            assert!(ok_req.kind.is_critical());
+            let frame = encode_frame(&IpcMessage::ApprovalRequest(Box::new(ok_req.clone())))?;
+            assert!(decode_payload(frame.get(4..).unwrap_or(&[])).is_ok());
+
+            let mut with_ttl = ok_req.clone();
+            with_ttl.allow_ttl_seconds = 60;
+            assert!(validate_approval_request(&with_ttl).is_err());
+
+            let mut too_long = ok_req.clone();
+            too_long.timeout_seconds = MAX_CRITICAL_TIMEOUT_SECONDS + 1;
+            assert!(validate_approval_request(&too_long).is_err());
+
+            let mut empty_cmds = ok_req.clone();
+            empty_cmds.commands.clear();
+            assert!(validate_approval_request(&empty_cmds).is_err());
+
+            let mut non_ascii = ok_req;
+            non_ascii.commands = vec!["echo café".to_owned()];
+            assert!(validate_approval_request(&non_ascii).is_err());
+        }
         Ok(())
     }
 }

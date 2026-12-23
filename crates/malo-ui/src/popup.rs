@@ -106,7 +106,10 @@ where
     win.set_remaining_ratio(1.0);
     win.set_remaining_seconds(i32::try_from(timeout_secs).unwrap_or(30));
     win.set_allow_enabled(false);
-    win.set_can_allow_ttl(req.allow_ttl_seconds > 0);
+    let is_critical = req.kind.is_critical();
+    win.set_critical_mode(is_critical);
+    win.set_critical_ack(false);
+    win.set_can_allow_ttl(!is_critical && req.allow_ttl_seconds > 0);
     win.set_allow_ttl_label(format_ttl_label(req.allow_ttl_seconds).into());
 
     let completed = Rc::new(Cell::new(false));
@@ -220,22 +223,41 @@ fn populate_popup_window(win: &ApprovalPopupWindow, req: &ApprovalRequest) {
     let (title, kind_icon) = match req.kind {
         ApprovalKind::FileAccess => ("Accès fichier protégé", "folder"),
         ApprovalKind::SshExec => ("Exécution SSH distante", "ssh"),
+        ApprovalKind::ProdSshExec => ("ACTION CRITIQUE — PROD SSH", "shield-alert"),
+        ApprovalKind::SudoExec => ("ACTION CRITIQUE — SUDO LOCAL", "shield-alert"),
         ApprovalKind::SshOp => ("Opération SSH distante", "ssh"),
         ApprovalKind::VaultExec => ("Exécution aveugle avec secret", "vault"),
     };
     win.set_title_text(title.into());
     win.set_kind_icon(kind_icon.into());
+    if req.kind == ApprovalKind::ProdSshExec {
+        win.set_critical_warning(
+            "Exécution distante sur un serveur de PRODUCTION (minuteur doublé, autorisation unique uniquement, aucun TTL). Vérifiez chaque mot avant de cocher."
+                .into(),
+        );
+    } else if req.kind == ApprovalKind::SudoExec {
+        win.set_critical_warning(
+            "Élévation de privilèges locale via sudo -A -k (minuteur doublé, mot de passe injecté aveuglément depuis le coffre, aucun TTL). Vérifiez chaque mot avant de cocher."
+                .into(),
+        );
+    }
     // Authoritative fields were already validated free of ANSI/control/bidi chars.
     win.set_target_text(req.target.as_str().into());
     let human_action = match req.action.as_str() {
         "read" => "lecture",
         "write" => "écriture",
         "ssh_exec" => "exécution SSH",
+        "sudo_exec" => "sudo local",
         "injection_aveugle" => "injection aveugle",
         other => other,
     };
     win.set_action_text(human_action.into());
-    win.set_risk_label(req.risk.label_fr().into());
+    let risk_badge = match req.kind {
+        ApprovalKind::ProdSshExec => "PROD — CRITIQUE",
+        ApprovalKind::SudoExec => "SUDO — CRITIQUE",
+        _ => req.risk.label_fr(),
+    };
+    win.set_risk_label(risk_badge.into());
     win.set_caller_meta(format!("PID {} · PPID {}", req.caller_pid, req.caller_ppid).into());
 
     let cmd_clean = strip_unsafe_display_chars(&req.caller_cmd_untrusted);
@@ -398,8 +420,15 @@ fn wire_popup_callbacks<F>(
     let unlocked_once = Rc::clone(allow_unlocked);
     let id_once = req.id.clone();
     let nonce_once = req.nonce.clone();
+    let is_critical_once = req.kind.is_critical();
     win.on_decide_allow_once(move || {
         if done_once.get() || !unlocked_once.get() || started_at.elapsed() < grace_dur {
+            return;
+        }
+        let Some(w) = win_weak_once.upgrade() else {
+            return;
+        };
+        if is_critical_once && !w.get_critical_ack() {
             return;
         }
         let resp = ApprovalResponse {
@@ -410,9 +439,7 @@ fn wire_popup_callbacks<F>(
             human_reason: String::new(),
         };
         done_once.set(true);
-        if let Some(w) = win_weak_once.upgrade() {
-            let _ = w.hide();
-        }
+        let _ = w.hide();
         cb_once(resp);
     });
 
@@ -422,8 +449,14 @@ fn wire_popup_callbacks<F>(
     let unlocked_ttl = Rc::clone(allow_unlocked);
     let id_ttl = req.id.clone();
     let nonce_ttl = req.nonce.clone();
+    let is_critical_ttl = req.kind.is_critical();
     win.on_decide_allow_ttl(move || {
-        if done_ttl.get() || !unlocked_ttl.get() || !can_ttl || started_at.elapsed() < grace_dur {
+        if done_ttl.get()
+            || !unlocked_ttl.get()
+            || !can_ttl
+            || is_critical_ttl
+            || started_at.elapsed() < grace_dur
+        {
             return;
         }
         let resp = ApprovalResponse {

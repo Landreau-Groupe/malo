@@ -968,6 +968,40 @@ fn risk_to_audit(risk: malo_core::ssh::RiskLevel) -> AuditRisk {
     }
 }
 
+fn build_ssh_exec_approval_request(
+    prepared: &SshPreparedRequest,
+    id: String,
+    nonce: String,
+    is_prod_critical: bool,
+    timeout_secs: u64,
+) -> ApprovalRequest {
+    let self_info = malo_os::read_process_info(std::process::id());
+    ApprovalRequest {
+        version: IPC_PROTOCOL_VERSION,
+        id,
+        nonce,
+        kind: if is_prod_critical {
+            ApprovalKind::ProdSshExec
+        } else {
+            ApprovalKind::SshExec
+        },
+        target: prepared.host_alias.clone(),
+        action: format!("ssh [{}]", prepared.environment.as_str()),
+        risk: if is_prod_critical {
+            malo_core::ssh::RiskLevel::Dangereux
+        } else {
+            prepared.overall_risk
+        },
+        caller_pid: self_info.pid,
+        caller_ppid: self_info.ppid,
+        caller_cmd_untrusted: "malo ssh exec".to_owned(),
+        reason_unverified: prepared.reason_unverified.clone(),
+        timeout_seconds: timeout_secs,
+        allow_ttl_seconds: 0, // SSH executions are always one-shot approval.
+        commands: prepared.commands.iter().map(|c| c.raw.clone()).collect(),
+    }
+}
+
 fn request_human_approval(
     ctx: &AppContext,
     prepared: &SshPreparedRequest,
@@ -975,15 +1009,24 @@ fn request_human_approval(
     let nonce = malo_os::generate_nonce_hex()?;
     let short_nonce = nonce.get(..8).unwrap_or(&nonce);
     let id = format!("ssh-{short_nonce}-{}", malo_core::time::now_epoch_secs());
-    let self_info = malo_os::read_process_info(std::process::id());
-    let timeout_secs = ctx.config.guard.timeout_seconds;
+    let is_prod_critical = prepared.environment.is_prod() && ctx.config.ssh.allow_prod_approved;
+    let timeout_secs = if is_prod_critical {
+        malo_core::config::critical_approval_timeout(ctx.config.guard.timeout_seconds)
+    } else {
+        ctx.config.guard.timeout_seconds
+    };
+    let notif_title = if is_prod_critical {
+        "ACTION CRITIQUE — PROD"
+    } else {
+        "Demande SSH"
+    };
     let first_cmd = prepared.commands.first().map_or("", |c| c.raw.as_str());
     let notif_body = crate::context::notification_body_from_reason(
         &prepared.reason_unverified,
         format!("{} : {first_cmd}", prepared.host_alias),
     );
     if let Some(deny_reason) =
-        gate_with_system_notification(ctx, "Demande SSH", &notif_body, timeout_secs)
+        gate_with_system_notification(ctx, notif_title, &notif_body, timeout_secs)
     {
         return Ok(ApprovalResponse {
             version: IPC_PROTOCOL_VERSION,
@@ -993,22 +1036,7 @@ fn request_human_approval(
             human_reason: deny_reason,
         });
     }
-    let req = ApprovalRequest {
-        version: IPC_PROTOCOL_VERSION,
-        id,
-        nonce,
-        kind: ApprovalKind::SshExec,
-        target: prepared.host_alias.clone(),
-        action: format!("ssh [{}]", prepared.environment.as_str()),
-        risk: prepared.overall_risk,
-        caller_pid: self_info.pid,
-        caller_ppid: self_info.ppid,
-        caller_cmd_untrusted: "malo ssh exec".to_owned(),
-        reason_unverified: prepared.reason_unverified.clone(),
-        timeout_seconds: timeout_secs,
-        allow_ttl_seconds: 0, // SSH executions are always one-shot approval.
-        commands: prepared.commands.iter().map(|c| c.raw.clone()).collect(),
-    };
+    let req = build_ssh_exec_approval_request(prepared, id, nonce, is_prod_critical, timeout_secs);
 
     #[cfg(target_os = "linux")]
     {

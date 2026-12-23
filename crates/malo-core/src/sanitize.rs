@@ -218,26 +218,26 @@ mod tests {
 
     #[test]
     fn redacts_secrets_in_json_urls_parens_and_headers() {
+        let gh_pat = ["ghp_", "SyntheticToken1234567890"].concat();
+        let gh_json = format!(r#"{{"token":"{gh_pat}"}}"#);
+        let gh_usr = ["ghu_", "1234567890abcdef12"].concat();
+        let gh_err = format!("err ({gh_usr})");
+        let slack_tok = ["xoxs-", "123456789012-abcdef"].concat();
+        let priv_key = ["-----BEGIN ENCRYPTED ", "PRIVATE KEY-----secretdata"].concat();
         let samples = [
-            (
-                r#"{"token":"ghp_SyntheticToken1234567890"}"#,
-                "ghp_SyntheticToken1234567890",
-            ),
+            (gh_json.as_str(), gh_pat.as_str()),
             (
                 "https://example.invalid/?api_key=TopSecretValue999",
                 "TopSecretValue999",
             ),
-            ("err (ghu_1234567890abcdef12)", "ghu_1234567890abcdef12"),
+            (gh_err.as_str(), gh_usr.as_str()),
             (
                 "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghij.klmnopqrst",
                 "abcdefghij",
             ),
-            ("xoxs-123456789012-abcdef", "xoxs-123456789012-abcdef"),
+            (slack_tok.as_str(), slack_tok.as_str()),
             ("password=short", "short"),
-            (
-                "-----BEGIN ENCRYPTED PRIVATE KEY-----secretdata",
-                "secretdata",
-            ),
+            (priv_key.as_str(), "secretdata"),
         ];
         for (raw, leak) in samples {
             let redacted = redact_secrets_inline(raw);

@@ -69,6 +69,9 @@ export component ApprovalPopupWindow inherits Window {
     in property <bool> allow-enabled: false;
     in property <bool> can-allow-ttl: false;
     in property <string> allow-ttl-label: "Autoriser temporairement";
+    in property <bool> critical-mode: false;
+    in property <string> critical-warning: "OPÉRATION CRITIQUE — vérifiez chaque mot de la commande ci-dessous avant d'autoriser (autorisation unique, aucun TTL).";
+    in-out property <bool> critical-ack: false;
     in-out property <bool> dark-mode: true;
     changed dark-mode => { Theme.dark-mode = root.dark-mode; }
     in-out property <string> refusal-reason: "";
@@ -81,10 +84,10 @@ export component ApprovalPopupWindow inherits Window {
     callback decide-allow-once();
     callback decide-allow-ttl();
 
-    title: "Malo — Approbation requise";
+    title: root.critical-mode ? "Malo — ACTION CRITIQUE REQUISE" : "Malo — Approbation requise";
     icon: @image-url("../assets/malo-icon-64.png");
     preferred-width: 590px;
-    preferred-height: 540px;
+    preferred-height: root.critical-mode ? 620px : 540px;
     min-width: 540px;
     min-height: 500px;
     always-on-top: true;
@@ -108,8 +111,12 @@ export component ApprovalPopupWindow inherits Window {
 
         VerticalLayout {
             spacing: 0px;
+            if root.critical-mode: Rectangle {
+                height: 5px;
+                background: @linear-gradient(90deg, #B91C1C 0%, #EF4444 50%, #B91C1C 100%);
+            }
             if root.show-wsl-titlebar: WslTitleBar {
-                title: "Malo — Approbation requise";
+                title: root.critical-mode ? "Malo — ACTION CRITIQUE REQUISE" : "Malo — Approbation requise";
                 drag-window => { root.wsl-drag-window(); }
                 minimize-window => { root.wsl-minimize-window(); }
                 close-window => { root.wsl-close-window(); }
@@ -129,11 +136,11 @@ export component ApprovalPopupWindow inherits Window {
                         width: 42px;
                         height: 42px;
                         border-radius: 11px;
-                        background: root.risk-label == "DANGEREUX" ? Theme.danger-bg
+                        background: (root.critical-mode || root.risk-label == "DANGEREUX") ? Theme.danger-bg
                             : root.risk-label == "ÉCRITURE" ? Theme.warning-bg
                             : Theme.accent-bg;
                         border-width: 1px;
-                        border-color: root.risk-label == "DANGEREUX" ? Theme.danger-border
+                        border-color: (root.critical-mode || root.risk-label == "DANGEREUX") ? Theme.danger-border
                             : root.risk-label == "ÉCRITURE" ? Theme.warning-border
                             : Theme.accent-border;
                         MaloIcon {
@@ -141,7 +148,7 @@ export component ApprovalPopupWindow inherits Window {
                             y: 11px;
                             name: root.kind-icon;
                             size: 20px;
-                            tint: root.risk-label == "DANGEREUX" ? Theme.danger-fg
+                            tint: (root.critical-mode || root.risk-label == "DANGEREUX") ? Theme.danger-fg
                                 : root.risk-label == "ÉCRITURE" ? Theme.warning-fg
                                 : Theme.accent-fg;
                         }
@@ -167,13 +174,13 @@ export component ApprovalPopupWindow inherits Window {
                             alignment: center;
                             TwBadge {
                                 text: root.risk-label;
-                                fg: root.risk-label == "DANGEREUX" ? Theme.danger-fg
+                                fg: (root.critical-mode || root.risk-label == "DANGEREUX") ? Theme.danger-fg
                                     : root.risk-label == "ÉCRITURE" ? Theme.warning-fg
                                     : Theme.success-fg;
-                                bg: root.risk-label == "DANGEREUX" ? Theme.danger-bg
+                                bg: (root.critical-mode || root.risk-label == "DANGEREUX") ? Theme.danger-bg
                                     : root.risk-label == "ÉCRITURE" ? Theme.warning-bg
                                     : Theme.success-bg;
-                                stroke: root.risk-label == "DANGEREUX" ? Theme.danger-border
+                                stroke: (root.critical-mode || root.risk-label == "DANGEREUX") ? Theme.danger-border
                                     : root.risk-label == "ÉCRITURE" ? Theme.warning-border
                                     : Theme.success-border;
                             }
@@ -200,7 +207,7 @@ export component ApprovalPopupWindow inherits Window {
                     height: 5px;
                     width: parent.width * max(0.0, min(1.0, root.remaining-ratio));
                     border-radius: 2.5px;
-                    background: (root.remaining-seconds <= 5 || root.risk-label == "DANGEREUX")
+                    background: (root.remaining-seconds <= 5 || root.critical-mode || root.risk-label == "DANGEREUX")
                         ? @linear-gradient(90deg, #DC2626 0%, #FB7185 100%)
                         : root.risk-label == "ÉCRITURE"
                         ? @linear-gradient(90deg, #D97706 0%, #FBBF24 100%)
@@ -258,6 +265,29 @@ export component ApprovalPopupWindow inherits Window {
                 }
             }
 
+            if root.critical-mode: Rectangle {
+                border-radius: Theme.radius-md;
+                background: Theme.danger-bg;
+                border-width: 1.5px;
+                border-color: Theme.danger-solid;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 4px;
+                    Text {
+                        text: "ATTENTION — ACTION CRITIQUE IRRÉVERSIBLE OU PRIVILÉGIÉE";
+                        color: Theme.danger-fg;
+                        font-size: 11px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.critical-warning;
+                        color: Theme.text;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
             UnverifiedReasonBanner {
                 text: root.reason-unverified;
                 empty-hint: "Aucun motif fourni par l'appelant — vérifiez attentivement la cible et la commande avant d'autoriser.";
@@ -281,19 +311,61 @@ export component ApprovalPopupWindow inherits Window {
                 }
             }
 
+            if root.critical-mode: Rectangle {
+                border-radius: Theme.radius-md;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: root.critical-ack ? Theme.danger-solid : Theme.danger-border;
+                height: 38px;
+                TouchArea {
+                    clicked => { root.critical-ack = !root.critical-ack; }
+                }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            border-radius: 4px;
+                            background: root.critical-ack ? Theme.danger-solid : Theme.surface-well;
+                            border-width: 1.5px;
+                            border-color: root.critical-ack ? Theme.danger-solid : Theme.danger-border;
+                            if root.critical-ack: Rectangle {
+                                x: 4px;
+                                y: 4px;
+                                width: 10px;
+                                height: 10px;
+                                border-radius: 2px;
+                                background: #FFFFFF;
+                            }
+                        }
+                    }
+                    Text {
+                        text: "J'ai lu et vérifié la commande exacte ci-dessus";
+                        color: Theme.text;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
             // Pied d'action moderne
             HorizontalLayout {
                 spacing: 9px;
                 alignment: end;
 
-                if root.can-allow-ttl: SecondaryButton {
+                if root.can-allow-ttl && !root.critical-mode: SecondaryButton {
                     text: root.allow-ttl-label;
                     enabled: root.allow-enabled;
                     clicked => { root.decide-allow-ttl(); }
                 }
                 SecondaryButton {
                     text: "Autoriser une fois";
-                    enabled: root.allow-enabled;
+                    enabled: root.allow-enabled && (!root.critical-mode || root.critical-ack);
                     clicked => { root.decide-allow-once(); }
                 }
                 deny-btn := DangerButton {

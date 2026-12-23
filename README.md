@@ -97,20 +97,24 @@ sequenceDiagram
 - **Motif obligatoire pour les agents IA** : en exécution non interactive (sans TTY, hors `--dry-run` / `--mock-decision`), `--reason` / `-m "<pourquoi>"` est exigé avant tout pop-up.
 - **Analyse lexicale POSIX fail-closed exécutée avant tout pop-up** : bloque `base64`, `eval`, redirections, substitutions, pipelines vers interpréteurs, assignations `VAR=/path cmd`, builtins (`trap`, `export`, `enable`), transferts non encadrés (`sftp`, `ftp`, `telnet`), montages conteneurs sensibles (`docker -v /etc`), et options d'exécution (`find -exec`, `sed -e`, `tar -I`, `rg --pre`, `git -c`/`git config`, `docker --entrypoint`, etc.).
 - **Enregistrement interactif d'un hôte manquant** : si un alias SSH n'existe pas encore dans `malo.toml`, `malo ssh host request --alias <nom>` (ou automatiquement `malo ssh exec` sans `--no-prompt`, **après** validation des commandes) ouvre la fenêtre native `SshHostPromptWindow` permettant à l'opérateur de choisir l'environnement (`dev`/`staging`/`prod`) et de saisir/vérifier la cible avant enregistrement.
-- Plafond dur : 5 commandes atomiques, 1 000 caractères au total ; profil `prod` bloqué par défaut (liste blanche lecture seule explicite et optionnelle).
+- Plafond dur : 5 commandes atomiques, 1 000 caractères au total ; profil `prod` bloqué par défaut (liste blanche lecture seule `allow_prod_readonly`, ou opt-in explicite `allow_prod_approved = true` via fenêtre critique rouge à minuteur doublé `120..=600 s`, case obligatoire et zéro TTL).
 
-### 3. Protection fichiers et dossiers (`malo guard`)
+### 3. Élévation locale encadrée (`malo sudo exec`, opt-in désactivé par défaut)
 
-- Protège à la fois des **dossiers centralisés** (`protected_dirs`) et **17 globs de fichiers sensibles** préconfigurés partout sur le disque (`**/.env`, `**/site_config.json`, `**/.ssh/id_*`, `**/*.pem`, `**/*.key`, `**/vault.key`, `**/vault.enc.json`, etc.).
+- Désactivée par défaut (`[sudo] allow_sudo_approved = false`). Une fois explicitement activée avec un nom de secret coffre (`[sudo] password_secret = "sudo-local"`, via `malo.toml` ou `malo gui > Paramètres`), chaque appel `malo sudo exec -m "<motif>" -- <cmd>` passe par un pré-filtre fail-closed (shells, interpréteurs, éditeurs, élévations chaînées, `sudoers`/`shadow`/`.env`/clés/coffre et cibles destructrices bloqués), une notification et une **fenêtre critique rouge** (minuteur doublé `120..=600 s`, case de confirmation obligatoire, autorisation unique sans TTL), puis exécute `/usr/bin/sudo -A -k --` avec `SUDO_ASKPASS` aveugle (zéro secret dans les arguments, l'environnement ou les sorties).
+
+### 4. Protection fichiers et dossiers (`malo guard`)
+
+- Protège à la fois des **dossiers centralisés** (`protected_dirs`) et **18 globs de fichiers sensibles** préconfigurés partout sur le disque (`**/.env`, `**/site_config.json`, `**/.ssh/id_*`, `**/*.pem`, `**/*.key`, `**/vault.key`, `**/vault.enc.json`, `**/.git-credentials`, etc.).
 - Canonisation stricte des chemins (résolution symlinks, `..`, noms courts 8.3 Windows) avant évaluation.
 
-### 4. Gouvernance multi-agents et contrôle d'intégrité (`malo init` / `malo check`)
+### 5. Gouvernance multi-agents et contrôle d'intégrité (`malo init` / `malo check`)
 
 - Détecte la stack du projet (`Cargo.toml`, `package.json`, `pyproject.toml`, `hooks.py` Frappe, `go.mod`, Docker, `.github/workflows/`) sans IA.
 - Crée `.malo/rules.md` et synchronise `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/malo.mdc` et `.github/copilot-instructions.md` via des balises gérées (`<!-- malo:begin -->` / `<!-- malo:end -->`) sans écraser vos règles existantes.
 - Scelle les empreintes dans `.malo/manifest.sha256` ; `malo check` détecte toute altération, fuite de secret, obfuscation ou symlink sortant (`--staged`, `--format text|json|sarif`).
 
-### 5. Journal d'audit chaîné SHA-256 (`malo audit`)
+### 6. Journal d'audit chaîné SHA-256 (`malo audit`)
 
 - Journal JSONL append-only avec `entry_hash = SHA256(prev_hash || payload)`, verrouillage concurrent, rotation bornée, détection de troncature (`audit.head`) et export JSON/CSV protégé contre l'injection de formules.
 
@@ -122,7 +126,7 @@ sequenceDiagram
 |---|---|---|---|---|
 | **1** *(défaut)* | Portable | Utilisateur | Aucune modification système | Linux, WSL2, macOS, Windows |
 | **2** | Renforcé | Utilisateur *(opt-in)* | IPC local authentifié (`0` port TCP : socket Unix `SO_PEERCRED`/`getpeereid` ou Named Pipe Windows SDDL DACL), audit obligatoire, durcissement `0700`, hook Git `pre-commit` assisté | Linux, WSL2, macOS, Windows |
-| **3** | Bouclier Système | Élévation manuelle documentée | Interception temps réel `fanotify` (`FAN_OPEN_PERM`), règles lecture seule `root`, kill-switch figé `/run/malo/disable` | **Linux / WSL2 actif** ; macOS (`LaunchDaemon` modèle, `proc_pidinfo` natif, interception N3 planifiée) ; Windows (script ACL généré, primitives Win32 actives, broker N3 planifié) |
+| **3** | Bouclier Système *(surcouche OS au-dessus de 1/2)* | Élévation manuelle documentée | Interception temps réel `fanotify` (`FAN_OPEN_PERM` \| `FAN_MARK_FILESYSTEM`), règles lecture seule `root` dans `/etc/malo/malo.toml`, kill-switch figé `/run/malo/disable`. L'espace utilisateur (`ssh`, `vault`, `status`, `doctor`, `audit`) reste sur `~/.config/malo/malo.toml` (Niveaux 1/2). | **Linux / WSL2 actif** ; macOS (`LaunchDaemon` modèle, `proc_pidinfo` natif, interception N3 planifiée) ; Windows (script ACL généré, primitives Win32 actives, broker N3 planifié) |
 
 `malo` n'exécute jamais d'élévation automatique (`sudo`, UAC) ni téléchargement pipe-shell, `eval` ou commande PowerShell encodée. Les scripts Niveau 3 sont générés pour relecture humaine via `malo level script --os linux|macos|windows` (voir [`docs/INSTALL_LEVEL3.md`](docs/INSTALL_LEVEL3.md)).
 
@@ -228,22 +232,23 @@ Options globales : `--portable`, `--config <FICHIER>` *(interdit au Niveau 3)*, 
 | `malo ssh host <add\|list\|show\|edit\|remove\|request\|import\|export>` | Inventaire complet d'hôtes SSH (tags, `-J`, `-i`, import/export `~/.ssh/config`) et enregistrement à la demande | `--alias`, `--env`, `--target`, `-t`, `-d`, `-J`, `-i`, `--rename`, `--file`, `--reason` |
 | `malo ssh <exec\|connect\|ping\|cp\|tunnel\|copy-id\|log>` | Exécution multi-hôtes filtrée (`#tag,alias`), session, ping parallèle, `scp`, tunnel `127.0.0.1`, `ssh-copy-id` et journal SSH | `--host`, `-m`/`--reason`, `-t`, `--no-prompt`, `--dry-run`, `--mock-decision allow\|deny` |
 | `malo vault <set\|list\|remove\|request\|exec>` | Coffre chiffré, saisie à la demande et injection aveugle | `--kind`, `--env-var`, `--from-stdin`, `--secret <nom[=VAR]>`, `--no-prompt`, `--dry-run`, `--mock-decision` |
+| `malo sudo exec` | Exécution `sudo -A -k` locale encadrée (opt-in désactivé par défaut, fenêtre critique rouge, timer doublé, 0 TTL, `SUDO_ASKPASS` coffre) | `-m`/`--reason`, `-n`/`--dry-run`, `--mock-decision allow\|deny` |
 | `malo guard <status\|list\|check-config\|test-rule\|add-dir\|remove-dir\|add-file\|remove-file\|dry-run\|daemon>` | Règles fichiers/dossiers et démon IPC / `fanotify` | `--label`, `--allow-ttl`, `--max-requests` |
 | `malo audit <tail\|verify\|export>` | Consultation, vérification SHA-256 et export JSON/CSV | `-n`, `--format json\|csv`, `--output` |
-| `malo status` | Résumé rapide de l'état local | — |
+| `malo status` | Résumé rapide de l'état local (niveau utilisateur 1/2 + surcouche système Niveau 3) | — |
 | `malo level <show\|preview\|set\|script>` | Gestion des niveaux 1 / 2 et génération script Niveau 3 | `--os linux\|macos\|windows`, `--bin` |
 | `malo doctor` | Diagnostic environnement (permissions, `fanotify`, audit, coffre, GUI) | — |
 | `malo gui` | Lance l'interface graphique native Slint | — |
-| `malo popup` | Pop-up fail-closed ou pont stdio anonyme | `--stdio-approval`, `--stdio-secret-prompt`, `--stdio-ssh-host-prompt`, `--demo-secret`, `--demo-ssh-host` |
+| `malo popup` | Pop-up fail-closed ou pont stdio anonyme | `--stdio-approval`, `--stdio-approval-notify`, `--stdio-secret-prompt`, `--stdio-ssh-host-prompt`, `--demo-secret`, `--demo-ssh-host` |
 
 ### Codes retour
 
 | Code | Signification |
 |---|---|
 | `0` | Succès / aucune alerte / décision autorisée |
-| `1` | Alerte de sécurité (`check`, `audit verify`, `doctor`), règle protégée (`guard test-rule`) ou blocage pré-pop-up (`ssh`, `vault exec`) |
+| `1` | Alerte de sécurité (`check`, `audit verify`, `doctor`), règle protégée (`guard test-rule`) ou blocage pré-pop-up (`ssh`, `vault exec`, `sudo exec`) |
 | `2` | Erreur de configuration, d'arguments, de schéma, de permission ou d'environnement |
-| `3` | Refus explicite de l'opérateur humain ou délai dépassé (`ssh exec`, `vault exec`, `vault request`) |
+| `3` | Refus explicite de l'opérateur humain ou délai dépassé (`ssh exec`, `ssh host request`, `vault exec`, `vault request`, `sudo exec`) |
 
 ---
 
@@ -255,7 +260,7 @@ flowchart LR
     UI["malo-ui\nSlint logiciel + SVG\n#![deny(unsafe_code)] / #[forbid] manuscrit"]
     IPC["malo-ipc\nsocket Unix / Named Pipe\n#![forbid(unsafe_code)]"]
     OS["malo-os\nfanotify, fs_safe, vault_fs\nunsafe minimal // SAFETY:"]
-    CORE["malo-core\npolicy, ssh, vault, audit, init, check\n#![forbid(unsafe_code)]"]
+    CORE["malo-core\npolicy, ssh, sudo, vault, audit, init, check\n#![forbid(unsafe_code)]"]
 
     CLI --> UI
     CLI --> IPC

@@ -14,7 +14,16 @@ use crate::ssh::{RiskLevel, classify_command_risk, validate_single_command};
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MIN_TIMEOUT_SECONDS: u64 = 5;
 pub const MAX_TIMEOUT_SECONDS: u64 = 300;
+pub const MAX_CRITICAL_TIMEOUT_SECONDS: u64 = 600;
 pub const DEFAULT_APPROVAL_TIMEOUT_SECONDS: u64 = 120;
+
+/// Computes the doubled countdown timeout used by critical PROD / `sudo` pop-ups (`120..=600 s`).
+#[must_use]
+pub fn critical_approval_timeout(base_timeout_seconds: u64) -> u64 {
+    base_timeout_seconds
+        .saturating_mul(2)
+        .clamp(120, MAX_CRITICAL_TIMEOUT_SECONDS)
+}
 pub const DEFAULT_INPUT_PROMPT_TIMEOUT_SECONDS: u64 = 180;
 pub const MAX_ALLOW_TTL_SECONDS: u64 = 900;
 pub const HARD_MAX_SSH_COMMANDS: usize = 5;
@@ -109,6 +118,19 @@ pub struct MaloConfig {
     pub guard: GuardConfig,
     #[serde(default)]
     pub ssh: SshConfig,
+    #[serde(default)]
+    pub sudo: SudoConfig,
+}
+
+/// Opt-in configuration for local `malo sudo exec` via blind `SUDO_ASKPASS` (strictly disabled by default).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SudoConfig {
+    #[serde(default)]
+    pub allow_sudo_approved: bool,
+    /// Vault entry name holding the encrypted sudo password (NEVER plaintext!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +207,10 @@ pub struct SshConfig {
     pub max_total_chars: usize,
     #[serde(default)]
     pub allow_prod_readonly: bool,
+    /// Opt-in flag allowing filtered commands on `prod` hosts via the critical red alert window
+    /// (doubled countdown, mandatory acknowledgement checkbox, strictly zero TTL).
+    #[serde(default)]
+    pub allow_prod_approved: bool,
     #[serde(default = "default_prod_readonly_allowlist")]
     pub prod_readonly_allowlist: Vec<String>,
     #[serde(default)]
@@ -197,6 +223,7 @@ impl Default for SshConfig {
             max_commands: HARD_MAX_SSH_COMMANDS,
             max_total_chars: HARD_MAX_SSH_TOTAL_CHARS,
             allow_prod_readonly: false,
+            allow_prod_approved: false,
             prod_readonly_allowlist: default_prod_readonly_allowlist(),
             hosts: Vec::new(),
         }
@@ -245,6 +272,7 @@ impl Default for MaloConfig {
             security_level: SecurityLevel::Portable,
             guard: GuardConfig::default(),
             ssh: SshConfig::default(),
+            sudo: SudoConfig::default(),
         }
     }
 }
@@ -646,6 +674,10 @@ impl MaloConfig {
                     strip_unsafe_display_chars(allowed)
                 )));
             }
+        }
+        if let Some(ref sec_name) = self.sudo.password_secret {
+            crate::vault::validate_secret_name(sec_name)
+                .map_err(|err| MaloError::Config(format!("nom de secret sudo invalide : {err}")))?;
         }
         Ok(())
     }

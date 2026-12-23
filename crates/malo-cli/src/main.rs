@@ -95,6 +95,10 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let ctx = AppContext::load(cli.portable, cli.config.as_deref())?;
             commands::vault::run_vault(&ctx, args)
         }
+        Command::Sudo(args) => {
+            let ctx = AppContext::load(cli.portable, cli.config.as_deref())?;
+            commands::sudo::run_sudo(&ctx, args)
+        }
         Command::Guard(args) => {
             let mut ctx = if matches!(args.subcommand, crate::cli::GuardSubcommand::Daemon { .. }) {
                 AppContext::load_for_guard_daemon(cli.portable, cli.config.as_deref())?

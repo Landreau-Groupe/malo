@@ -340,26 +340,32 @@ pub fn evaluate_ssh_for_host(
     }
 
     if host.environment.is_prod() {
-        if !config.allow_prod_readonly {
+        // Every command executed against PROD is unconditionally classified as critical/dangerous
+        // and requires either `allow_prod_approved` (critical red popup, doubled timer, zero TTL)
+        // or the stricter legacy `allow_prod_readonly` + exact allowlist.
+        if config.allow_prod_approved {
+            overall_risk = RiskLevel::Dangereux;
+        } else if !config.allow_prod_readonly {
             return SshFilterOutcome::Blocked {
                 reason: format!(
                     "hôte '{}' en environnement PROD : bloqué par défaut",
                     strip_unsafe_display_chars(&host.alias)
                 ),
             };
-        }
-        for cmd in &numbered {
-            let exact_allowed = config
-                .prod_readonly_allowlist
-                .iter()
-                .any(|allowed| allowed == &cmd.raw);
-            if !exact_allowed || cmd.risk != RiskLevel::Lecture {
-                return SshFilterOutcome::Blocked {
-                    reason: format!(
-                        "commande #{} non autorisée sur PROD (liste blanche lecture seule stricte)",
-                        cmd.index
-                    ),
-                };
+        } else {
+            for cmd in &numbered {
+                let exact_allowed = config
+                    .prod_readonly_allowlist
+                    .iter()
+                    .any(|allowed| allowed == &cmd.raw);
+                if !exact_allowed || cmd.risk != RiskLevel::Lecture {
+                    return SshFilterOutcome::Blocked {
+                        reason: format!(
+                            "commande #{} non autorisée sur PROD (liste blanche lecture seule stricte)",
+                            cmd.index
+                        ),
+                    };
+                }
             }
         }
     }
@@ -2013,7 +2019,7 @@ pub fn suggest_ssh_alternatives_with_mode(
             push_unique_capped(
                 &mut out,
                 format!(
-                    "Si la lecture seule (`RiskLevel::Lecture`) sur PROD est nécessaire, l'opérateur peut activer `allow_prod_readonly = true` dans `malo.toml` (liste blanche actuelle : {allowed}) ou exécuter la commande manuellement."
+                    "Si la lecture seule (`RiskLevel::Lecture`) sur PROD est nécessaire, l'opérateur peut activer `allow_prod_readonly = true` (liste blanche actuelle : {allowed}). Pour une commande PROD ponctuelle sous fenêtre critique rouge (timer doublé, case de confirmation, zéro TTL), l'opérateur peut activer `allow_prod_approved = true` dans `[ssh]` de `malo.toml` (ou via `malo gui > Paramètres`)."
                 ),
             );
         }
@@ -2188,6 +2194,16 @@ mod tests {
             evaluate_ssh_request(&cfg, "prod", "status", &["uptime".to_owned()]),
             SshFilterOutcome::AllowedForApproval(_)
         ));
+
+        // Opt-in critical PROD approval unconditionally classifies commands as Dangereux.
+        let mut critical_cfg = dev_cfg();
+        critical_cfg.allow_prod_approved = true;
+        let critical_outcome =
+            evaluate_ssh_request(&critical_cfg, "prod", "restart", &["uptime".to_owned()]);
+        assert!(matches!(
+            critical_outcome,
+            SshFilterOutcome::AllowedForApproval(prep) if prep.overall_risk == RiskLevel::Dangereux
+        ));
     }
 
     #[test]
@@ -2233,6 +2249,7 @@ mod tests {
             &["uptime".to_owned()],
         );
         assert!(prod.iter().any(|s| s.contains("allow_prod_readonly")));
+        assert!(prod.iter().any(|s| s.contains("allow_prod_approved")));
 
         let meta = suggest_ssh_alternatives(
             &cfg,

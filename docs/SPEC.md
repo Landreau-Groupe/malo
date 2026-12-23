@@ -27,7 +27,7 @@
 | **R — Repudiation** | Contestation d'une lecture, écriture ou commande SSH | Journalisation UTC RFC 3339 chaînée SHA-256 (`seq`, acteur, cible, risque, décision, motif humain), verrouillée et synchronisée (`fsync`). | Si le disque est plein au Niveau 3, l'événement critique reste signalé sur `stderr` et en mémoire (`degraded_audit = true`). |
 | **I — Information Disclosure** | Fuite de secrets vers dépôt, logs ou sorties CI | Scanner `malo check` (aucune valeur brute de secret dans `text`/`json`/`sarif` : localisation, règle et empreinte SHA-256 tronquée uniquement) ; `malo guard` `read`/`write` ; assainissement des logs et erreurs. | Les fichiers lisibles via `/proc/<pid>/root`, `/proc/<pid>/fd/<n>`, `/proc/<pid>/environ`, `io_uring`, bind mounts ou hard links déjà créés hors chemin surveillé restent une limite connue documentée de `fanotify`. |
 | **D — Denial of Service** | Deadlock `fanotify`, saturation mémoire/FD/disque, avalanche SSH | Exclusions immuables OS + `(dev, ino)` binaire `malo` + PID démon/`popup` ; RAII `OwnedFd` sur `event.fd` ; kill-switch figé non configurable Niveau 3 ; plafond IPC 64 Kio + cap de connexions ; plafond SSH (5 commandes / 1 000 caractères) ; rotation d'audit. | `FAN_Q_OVERFLOW` arrive avec `fd == FAN_NOFD (-1)` (aucune réponse `FAN_DENY` possible) : déclenche alerte critique + mode dégradé documenté. |
-| **E — Elevation of Privilege** | Commandes obfusquées (`base64 -d \| sh`, `eval`, `-EncodedCommand`), écriture sur `prod` | Tokenizer lexical SSH POSIX fail-closed (ASCII strict, liste blanche de tokens sûrs, rejet de toute redirection/séparateur/substitution/pipe interpréteur), profil `prod` bloqué par défaut, règles Niveau 3 `root`/Admin lecture seule. | **Crash noyau `fanotify`** : en cas de mort brutale du démon (`SIGKILL`, OOM ou `panic = "abort"`), le noyau Linux libère les événements en attente en **fail-open** (limitation structurelle de `fanotify`). |
+| **E — Elevation of Privilege** | Commandes obfusquées (décodage encodé pipé vers un interpréteur, évaluation dynamique, drapeaux PowerShell encodés), écriture sur `prod` ou `sudo` abusif | Tokenizer lexical SSH POSIX fail-closed (ASCII strict, liste blanche de tokens sûrs, rejet de toute redirection/séparateur/substitution/pipe interpréteur), profil `prod` et `malo sudo exec` bloqués par défaut (opt-in explicite avec fenêtre critique rouge, minuteur doublé, case obligatoire et zéro TTL), règles Niveau 3 `root`/Admin lecture seule. | **Crash noyau `fanotify`** : en cas de mort brutale du démon (`SIGKILL`, OOM ou `panic = "abort"`), le noyau Linux libère les événements en attente en **fail-open** (limitation structurelle de `fanotify`). |
 
 ---
 
@@ -81,7 +81,7 @@ Note : `panic = "abort"` supprime l'unwinding (et les `Drop` sur panic) ; coupl�
 |---|---|---|---|---|
 | **1** *(défaut)* | Portable | Utilisateur | Aucune modification système | `init`, `check`, `ssh`, `guard test-rule/dry-run`, `audit`, `gui`, `doctor` |
 | **2** | Renforcé | Utilisateur (opt-in) | Socket IPC `0600` dans dossier `0700`, hook `pre-commit` assisté, `chmod 700` sur dossiers protégés utilisateur | Niveau 1 + démon IPC local, pop-ups instantanés, audit chaîné continu |
-| **3** | Bouclier Système | Élévation explicite documentée | Scripts manuels générés (`docs/INSTALL_LEVEL3.md` / `malo level script`, **jamais exécutés par `malo`**, zéro `curl \| sh`/`eval`/`-EncodedCommand`) | Niveau 2 + interception réelle `read`/`write` (`fanotify` `FAN_OPEN_PERM` Linux/WSL2, broker ACL NTFS Windows, broker + Touch ID macOS), règles lecture seule `root`/Admin, kill-switch OS figé |
+| **3** | Bouclier Système *(surcouche OS au-dessus des Niveaux 1 et 2)* | Élévation explicite documentée | Scripts manuels générés (`docs/INSTALL_LEVEL3.md` / `malo level script`, **jamais exécutés par `malo`**, zéro téléchargement pipé vers un shell, zéro évaluation dynamique, zéro PowerShell encodé) | Interception réelle `read`/`write` (`fanotify` `FAN_OPEN_PERM` \| `FAN_MARK_FILESYSTEM` Linux/WSL2, broker ACL NTFS Windows planifié, broker + Touch ID macOS planifié), règles lecture seule `root`/Admin dans `/etc/malo/malo.toml`, kill-switch OS figé. L'espace utilisateur (`ssh`, `vault`, `status`, `doctor`, `audit`) reste sur `~/.config/malo/malo.toml` (Niveaux 1/2) et affiche l'état de la surcouche Niveau 3 en lecture seule. |
 
 Si `security_level = 3` est demandé sans backend OS actif, `malo` refuse de démarrer (fail-closed, aucune rétrogradation silencieuse vers Niveau 1/2).
 
@@ -106,10 +106,10 @@ actions = ["read", "write"]
 strict = true            # Défaut true si omis ; désactive allow_ttl_seconds
 label = "Dossier sensible"
 
-# Par défaut, 17 règles `[[guard.protected_files]]` sont pré-chargées (et préservées
+# Par défaut, 18 règles `[[guard.protected_files]]` sont pré-chargées (et préservées
 # automatiquement par défaut même si `[guard]` est personnalisé) : `.env`, `.env.*`,
 # `site_config.json`, `**/.ssh/id_*`, `**/*.pem`, `**/*.key`, `**/vault.key`,
-# `**/vault.enc.json`, `**/.aws/credentials`, `**/.kube/config`, etc.
+# `**/vault.enc.json`, `**/.aws/credentials`, `**/.kube/config`, `**/.git-credentials`, etc.
 [[guard.protected_files]]
 glob = "**/.env"
 actions = ["read", "write"]
@@ -126,7 +126,12 @@ label = "Configuration site"
 max_commands = 5         # Plafond dur : 1..=5
 max_total_chars = 1000   # Plafond dur : 1..=1000
 allow_prod_readonly = false
+allow_prod_approved = false # Opt-in : autorise SSH PROD sur fenêtre critique rouge (timer doublé, case obligatoire, 0 TTL)
 prod_readonly_allowlist = ["uptime", "df -h", "uname -a"]
+
+[sudo]
+allow_sudo_approved = false # Opt-in : autorise `malo sudo exec` via fenêtre critique rouge (timer doublé, 0 TTL)
+# password_secret = "sudo-local" # Nom d'entrée coffre injecté aveuglément via SUDO_ASKPASS
 
 [[ssh.hosts]]
 alias = "dev-local"
@@ -143,7 +148,7 @@ Le champ `killswitch_path` n'est **jamais** configurable par `malo.toml` afin d'
 3. Ancrage des chemins relatifs de `protected_dirs` sur le répertoire parent de `malo.toml`.
 4. Canonisation stricte (`realpath` + repli lexical sûr résolvant l'ancêtre existant le plus profond pour bloquer symlink parent + `..`). Sous `fanotify`, résolution depuis `event.fd` (`/proc/self/fd/<fd>`) + `fstat` ; comme `event.fd` reflète les `event_f_flags` passés à `fanotify_init()` et non les drapeaux `open()` de l'appelant, tout événement `FAN_OPEN_PERM` est classé en fail-closed comme `AccessKind::Write`.
 5. **Exclusions immuables** (toujours fusionnées en interne, non surchargeables) :
-   - Linux : `(dev, ino)` du binaire `malo`, PID du démon et de ses enfants `malo popup`, `/usr/lib`, `/usr/lib64`, `/lib`, `/lib64`, `/usr/libexec`, `/usr/share`, `/etc/ld.so.cache`, `/etc/nsswitch.conf`, `/sys`, `/dev`, `/run/dbus`, socket Wayland/X11 du démon, et les chemins propres au démon (`audit.jsonl`, `malo.toml`, socket IPC). **Ne jamais poser `FAN_MARK_MOUNT` sur `procfs`** (la lecture de `/proc/self/fd/<fd>` par le démon reste couverte par l'exclusion de son propre PID).
+   - Linux : `(dev, ino)` du binaire `malo`, PID du démon et de ses enfants `malo popup`, `/usr/lib`, `/usr/lib64`, `/lib`, `/lib64`, `/usr/libexec`, `/usr/share`, `/etc/ld.so.cache`, `/etc/nsswitch.conf`, `/sys`, `/dev`, `/run/dbus`, socket Wayland/X11 du démon, et les chemins propres au démon (`audit.jsonl`, `malo.toml`, socket IPC). **Ne jamais poser `FAN_MARK_FILESYSTEM` sur `procfs`** (la lecture de `/proc/self/fd/<fd>` par le démon reste couverte par l'exclusion de son propre PID). Sous WSL2 uniquement, `/mnt/wslg/runtime-dir` est accepté après validation non-symlink et propriétaire `uid`/`root` (`CAP_DAC_READ_SEARCH` + `CAP_SYS_PTRACE` dans l'unité systemd).
    - macOS : `/System`, `/Library/Frameworks`, `/usr/lib`, `/dev`, binaire `malo`, PID démon/`popup`, runtime propre.
    - Windows : `C:\Windows`, `C:\Windows\System32`, binaire `malo`, PID démon/`popup`, runtime propre.
 6. **Kill-switch d'urgence (Niveau 3 uniquement, borné à `fanotify`)** — ne désactive **jamais** `malo ssh` ni `malo check` :
@@ -190,8 +195,9 @@ Avant tout affichage de pop-up (fail-closed) :
      - options dangereuses contextuelles : `printf` (si séquence `\x`/`\u`/`%b`), `find` (si `-exec`/`-execdir`/`-ok`/`-okdir`/`-delete`), `sed` (si drapeau ou commande `e`), `tar` (si `--checkpoint-action`).
    - *(Note : `docker exec` ou `cat source.txt` ne sont pas bloqués à tort car seul le token de commande initial ou après pipe est vérifié contre les noms interdits.)*
 5. Classification du risque : `LECTURE`, `ÉCRITURE`, `DANGEREUX` (maximum du lot). Toute commande `LECTURE` visant des secrets (`.ssh`, `.env`, `site_config.json`, `*.pem`, `*.key`, `env`, `printenv`, `/proc/*/environ`) est **promue `DANGEREUX`**.
-6. Politique `prod` : refus systématique par défaut ; autorisable uniquement si `allow_prod_readonly = true`, que chaque commande figure exactement dans `prod_readonly_allowlist`, est classée `LECTURE` (non promue `DANGEREUX`).
+6. Politique `prod` : refus systématique par défaut ; autorisable uniquement soit via `allow_prod_readonly = true` (commande exactement dans `prod_readonly_allowlist` et classée `LECTURE`), soit via l'opt-in explicite `allow_prod_approved = true` (`ApprovalKind::ProdSshExec` : risque promu `DANGEREUX`, fenêtre critique rouge, minuteur doublé `120..=600 s`, case de confirmation obligatoire et zéro TTL).
 7. Présentation pop-up : commandes brutes numérotées en premier plan ; motif de l'agent isolé dans un encart secondaire libellé *« Déclaration de l'appelant — non vérifiée »*.
+8. **`malo sudo exec` (opt-in désactivé par défaut)** : exige `[sudo] allow_sudo_approved = true` et `[sudo] password_secret` pointant vers un secret du coffre. Pré-filtre déterministe fail-closed (`malo-core::sudo`, rejet des shells, interpréteurs, éditeurs, élévations chaînées, `sudoers`/`shadow`/`.env`/clés/coffre et opérations destructrices `/`, `/home`, `/root`, `~`), notification + fenêtre critique rouge (`ApprovalKind::SudoExec`, minuteur doublé `120..=600 s`, case obligatoire, zéro TTL), audit SHA-256 obligatoire avant exécution, puis `/usr/bin/sudo -A -k --` avec `SUDO_ASKPASS` aveugle (`AskpassGuard`) et masquage des sorties (`scrub_secrets_from_bytes`).
 
 ---
 
@@ -223,9 +229,9 @@ Avant tout affichage de pop-up (fail-closed) :
 | Code | Signification |
 |---|---|
 | `0` | Succès / aucune alerte / décision autorisée |
-| `1` | Alerte de sécurité (`check`, `audit verify`), règle refusée (`guard test-rule`) ou blocage pré-pop-up (`ssh`) |
+| `1` | Alerte de sécurité (`check`, `audit verify`), règle protégée (`guard test-rule`) ou blocage pré-pop-up (`ssh`, `vault exec`, `sudo exec`) |
 | `2` | Erreur de configuration, d'arguments, de permission, de schéma ou d'environnement |
-| `3` | Refus explicite de l'opérateur humain (ou timeout) dans `malo ssh exec`, `malo vault exec` ou `malo vault request` |
+| `3` | Refus explicite de l'opérateur humain (ou timeout) dans `malo ssh exec`, `malo vault exec`, `malo vault request`, `malo ssh host request` ou `malo sudo exec` |
 
 ---
 
@@ -257,6 +263,6 @@ Avant tout affichage de pop-up (fail-closed) :
 - **Notifications système natives multi-OS (`crates/malo-os/src/notify.rs`, `#![forbid(unsafe_code)]`)** : avant d'ouvrir une fenêtre d'approbation/saisie lorsque `guard.notify_before_popup = true`, déclenche une notification système native signée **Malo** avec icône Malo et **zéro bouton interne** (WinRT `ToastNotification` + délégué pur CLR `MaloToastSink` + `HKCU` `Malo.Security` hors mode `--portable` sous Windows/WSL2 ; D-Bus `notify-send --app-name=Malo --action=default` + repli `< 0.8` sous Linux bureau ; `terminal-notifier` / `osascript` sous macOS) dont le clic ouvre la fenêtre Malo.
 - **7 vues câblées à `malo-core`** : Accueil, Protection Fichiers & Dossiers, Garde SSH, Coffre Secrets, Gouvernance Dépôts, Journal d'Audit, Paramètres & Niveaux.
 - **`malo popup`** :
-  - `ApprovalPopupWindow` : compact, centré, toujours au premier plan, focus clavier initial sur **Refuser**, délai de grâce anti-validation réflexe (`500 ms`) avant activation d'Autoriser, barre de compte à rebours, `reason_unverified` isolé, motif optionnel de refus, refus automatique sans session graphique.
+  - `ApprovalPopupWindow` (`--stdio-approval`, `--stdio-approval-notify`) : compact, centré, toujours au premier plan, focus clavier initial sur **Refuser**, délai de grâce anti-validation réflexe (`500 ms`) avant activation d'Autoriser, barre de compte à rebours, `reason_unverified` isolé, motif optionnel de refus, refus automatique sans session graphique. Pour les actions critiques (`ProdSshExec` et `SudoExec`), déclenche le thème d'alerte rouge (bandeau supérieur rouge, avertissement explicite, minuteur doublé `120..=600 s`, case de confirmation obligatoire et zéro TTL).
   - `SecretPromptWindow` (`--stdio-secret-prompt` / `--demo-secret`) : champ masqué (`input-type: password`, fond sombre natif en mode sombre, collage natif Wayland `wl_data_device`), focus initial dans le champ masqué avec `Échap` refusant immédiatement, délai anti-réflexe `500 ms`, validation en direct, ordre Tab vers les boutons d'action avant le motif de refus, effacement systématique du champ et des timers à la fermeture (`Drop`).
   - `SshHostPromptWindow` (`--stdio-ssh-host-prompt` / `--demo-ssh-host`) : enregistrement interactif d'un hôte SSH absent (`malo ssh host request` ou automatiquement depuis `malo ssh exec` après pré-validation anti-obfuscation des commandes), sélecteur d'environnement (`dev`/`staging`/`prod`) avec avertissement explicite en `prod`, validation en direct de la cible SSH, avertissement lorsque la cible est pré-remplie par l'appelant, focus initial sur **Refuser** et délai anti-réflexe `500 ms`.

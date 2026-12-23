@@ -417,6 +417,17 @@ impl UiState {
             portable: self.paths.portable,
             timeout_str: self.config.guard.timeout_seconds.to_string(),
             notify_before_popup: self.config.guard.notify_before_popup,
+            critical: CriticalSettingsSnapshot {
+                allow_prod_approved: self.config.ssh.allow_prod_approved,
+                allow_sudo_approved: self.config.sudo.allow_sudo_approved,
+                sudo_secret_name: self
+                    .config
+                    .sudo
+                    .password_secret
+                    .as_deref()
+                    .map(strip_unsafe_display_chars)
+                    .unwrap_or_default(),
+            },
             rules_count: i32::try_from(rules_count).unwrap_or(0),
             vault_count,
             rule_rows,
@@ -435,6 +446,12 @@ impl UiState {
     }
 }
 
+struct CriticalSettingsSnapshot {
+    allow_prod_approved: bool,
+    allow_sudo_approved: bool,
+    sudo_secret_name: String,
+}
+
 struct ViewSnapshot {
     security_level: i32,
     level_label: &'static str,
@@ -442,6 +459,7 @@ struct ViewSnapshot {
     portable: bool,
     timeout_str: String,
     notify_before_popup: bool,
+    critical: CriticalSettingsSnapshot,
     rules_count: i32,
     vault_count: i32,
     rule_rows: Vec<RuleRow>,
@@ -471,6 +489,9 @@ fn apply_snapshot(ui: &MaloMainWindow, snap: ViewSnapshot) {
     );
     ui.set_timeout_input(snap.timeout_str.into());
     ui.set_notify_before_popup(snap.notify_before_popup);
+    ui.set_allow_prod_approved(snap.critical.allow_prod_approved);
+    ui.set_allow_sudo_approved(snap.critical.allow_sudo_approved);
+    ui.set_sudo_secret_input(snap.critical.sudo_secret_name.into());
     ui.set_rules_count(snap.rules_count);
     ui.set_vault_count(snap.vault_count);
     ui.set_guard_rules(ModelRc::new(VecModel::from(snap.rule_rows)));
@@ -1714,7 +1735,152 @@ fn wire_settings_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
     wire_settings_level_callbacks(ui, state);
     wire_settings_timeout_callback(ui, state);
     wire_settings_notify_callback(ui, state);
+    wire_settings_critical_callbacks(ui, state);
     wire_settings_popup_callback(ui, state);
+}
+
+fn wire_settings_critical_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    wire_settings_prod_approved_callback(ui, state);
+    wire_settings_sudo_approved_callback(ui, state);
+    wire_settings_sudo_secret_callback(ui, state);
+}
+
+fn wire_settings_prod_approved_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_toggle_allow_prod_approved(move |enabled| {
+        let (msg, snap) = {
+            let mut s = st.borrow_mut();
+            let prev = s.config.ssh.allow_prod_approved;
+            let prev_level = s.config.security_level;
+            s.config.ssh.allow_prod_approved = enabled;
+            let detail = format!("ssh.allow_prod_approved {prev} -> {enabled}");
+            let msg = match s.save_config(
+                AuditCategory::Ssh,
+                "prod_approved_toggle",
+                &detail,
+                prev_level,
+            ) {
+                Ok(None) if enabled => {
+                    "SSH PROD activé sur fenêtre critique rouge (timer doublé, case obligatoire, 0 TTL)."
+                        .to_owned()
+                }
+                Ok(None) => "SSH PROD rebloqué par défaut.".to_owned(),
+                Ok(Some(warn)) => format!("Paramètre PROD mis à jour — ALERTE {warn}"),
+                Err(err) => {
+                    s.config.ssh.allow_prod_approved = prev;
+                    format!("Refus : {}", safe_err(&err))
+                }
+            };
+            (msg, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(msg.into());
+            apply_snapshot(&w, snap);
+        }
+    });
+}
+
+fn wire_settings_sudo_approved_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_toggle_allow_sudo_approved(move |enabled| {
+        let (msg, snap) = {
+            let mut s = st.borrow_mut();
+            let prev = s.config.sudo.allow_sudo_approved;
+            let prev_level = s.config.security_level;
+            s.config.sudo.allow_sudo_approved = enabled;
+            let detail = format!("sudo.allow_sudo_approved {prev} -> {enabled}");
+            let missing_secret = s
+                .config
+                .sudo
+                .password_secret
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty());
+            let msg = match s.save_config(
+                AuditCategory::System,
+                "sudo_approved_toggle",
+                &detail,
+                prev_level,
+            ) {
+                Ok(None) if enabled && missing_secret => {
+                    "`malo sudo exec` activé — renseignez aussi le nom du secret coffre sudo ci-dessous.".to_owned()
+                }
+                Ok(None) if enabled => {
+                    "`malo sudo exec` activé sur fenêtre critique rouge (timer doublé, 0 TTL, askpass coffre)."
+                        .to_owned()
+                }
+                Ok(None) => "`malo sudo exec` désactivé (rebloqué par défaut).".to_owned(),
+                Ok(Some(warn)) => format!("Paramètre sudo mis à jour — ALERTE {warn}"),
+                Err(err) => {
+                    s.config.sudo.allow_sudo_approved = prev;
+                    format!("Refus : {}", safe_err(&err))
+                }
+            };
+            (msg, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(msg.into());
+            apply_snapshot(&w, snap);
+        }
+    });
+}
+
+fn wire_settings_sudo_secret_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_save_sudo_secret_name(move |raw| {
+        let trimmed = raw.trim().to_owned();
+        let next = if trimmed.is_empty() {
+            None
+        } else {
+            if let Err(err) = malo_core::vault::validate_secret_name(&trimmed) {
+                if let Some(w) = weak.upgrade() {
+                    w.set_status_banner(
+                        format!("Nom de secret invalide : {}", safe_err(&err)).into(),
+                    );
+                }
+                return;
+            }
+            Some(trimmed.clone())
+        };
+        let (msg, snap) = {
+            let mut s = st.borrow_mut();
+            let prev = s.config.sudo.password_secret.clone();
+            let prev_level = s.config.security_level;
+            s.config.sudo.password_secret = next;
+            let detail = format!(
+                "sudo.password_secret -> {}",
+                if trimmed.is_empty() {
+                    "<aucun>"
+                } else {
+                    &trimmed
+                }
+            );
+            let msg = match s.save_config(
+                AuditCategory::System,
+                "sudo_secret_name_change",
+                &detail,
+                prev_level,
+            ) {
+                Ok(None) if trimmed.is_empty() => "Secret coffre sudo effacé.".to_owned(),
+                Ok(None) => format!(
+                    "Secret coffre sudo configuré : '{}' (créez-le dans Coffre Secrets s'il n'existe pas).",
+                    strip_unsafe_display_chars(&trimmed)
+                ),
+                Ok(Some(warn)) => format!("Secret sudo mis à jour — ALERTE {warn}"),
+                Err(err) => {
+                    s.config.sudo.password_secret = prev;
+                    format!("Refus : {}", safe_err(&err))
+                }
+            };
+            (msg, s.build_snapshot())
+        };
+        if let Some(w) = weak.upgrade() {
+            w.set_status_banner(msg.into());
+            apply_snapshot(&w, snap);
+        }
+    });
 }
 
 fn wire_settings_level_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {

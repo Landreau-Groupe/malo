@@ -14,6 +14,7 @@ Guide express pour agents IA (autonome en un seul appel) :
        malo ssh cp|tunnel|ping|connect ... -m \"<pourquoi>\"
        malo vault exec --secret <nom>[=<VAR>] -m \"<pourquoi>\" -- <cmd>
        malo vault request --name <nom> -m \"<pourquoi>\"
+       malo sudo exec -m \"<pourquoi>\" -- <cmd>   (opt-in désactivé par défaut ; fenêtre critique rouge, 0 TTL)
        malo check --staged
 
   3. Ressource manquante (hôte SSH ou secret absent) :
@@ -26,7 +27,7 @@ Guide express pour agents IA (autonome en un seul appel) :
 
 Codes retour :
   0  Succès ou action autorisée
-  1  Bloqué par un filtre déterministe ou alerte de sécurité (`check`, `ssh`, `vault`, `guard`)
+  1  Bloqué par un filtre déterministe ou alerte de sécurité (`check`, `ssh`, `vault`, `sudo`, `guard`)
   2  Erreur de configuration, d'arguments ou d'environnement
   3  Refus humain explicite, notification/fenêtre ignorée ou délai expiré
 
@@ -71,6 +72,8 @@ pub enum Command {
     Ssh(SshArgs),
     /// Coffre chiffré (mots de passe, clés API, tokens) avec injection aveugle et saisie à la demande.
     Vault(VaultArgs),
+    /// Exécution `sudo -A -k` locale encadrée (opt-in, désactivée par défaut, fenêtre critique).
+    Sudo(SudoArgs),
     /// Protection des dossiers centralisés et fichiers dispersés (règles, testeur, démon local).
     Guard(GuardArgs),
     /// Consultation, vérification cryptographique et export du journal d'audit chaîné SHA-256.
@@ -83,7 +86,7 @@ pub enum Command {
     Doctor,
     /// Ouvre l'interface graphique native Slint (initialisation paresseuse).
     Gui,
-    /// Ouvre un pop-up compact fail-closed (`--stdio-approval`, `--stdio-secret-prompt`, `--stdio-ssh-host-prompt`, `--demo-secret`, `--demo-ssh-host`).
+    /// Ouvre un pop-up compact fail-closed (`--stdio-approval`, `--stdio-approval-notify`, `--stdio-secret-prompt`, `--stdio-ssh-host-prompt`, `--demo-secret`, `--demo-ssh-host`).
     Popup(PopupArgs),
     /// Helper interne invoqué par OpenSSH via `SSH_ASKPASS` (aucun secret en argv ni en env).
     #[command(name = "__internal-ssh-askpass", hide = true)]
@@ -439,6 +442,34 @@ pub struct SshCopyIdArgs {
 pub enum MockDecision {
     Allow,
     Deny,
+}
+
+#[derive(Debug, Args)]
+pub struct SudoArgs {
+    #[command(subcommand)]
+    pub subcommand: SudoSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SudoSubcommand {
+    /// Exécute une commande via `sudo -A -k` après filtre déterministe, notif et fenêtre critique (timer doublé, sans TTL).
+    Exec(SudoExecArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SudoExecArgs {
+    /// Motif déclaré par l'appelant (obligatoire hors terminal interactif).
+    #[arg(short = 'm', long, default_value = "")]
+    pub reason: String,
+    /// Prévisualise la commande et le filtre sans notification ni exécution.
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
+    /// Décision simulée pour tests automatisés (`allow` n'exécute jamais `sudo`).
+    #[arg(long, value_enum)]
+    pub mock_decision: Option<MockDecision>,
+    /// Commande et arguments à exécuter via `sudo -A -k -- <cmd> [args...]`.
+    #[arg(last = true, required = true)]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Args)]

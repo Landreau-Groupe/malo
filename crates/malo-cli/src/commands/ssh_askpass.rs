@@ -192,6 +192,14 @@ impl AskpassGuard {
             cmd.env("DISPLAY", "malo:0");
         }
     }
+
+    /// Configures `cmd` to invoke this temporary blind askpass wrapper via `sudo -A -k`.
+    #[cfg(unix)]
+    pub fn apply_to_sudo(&self, cmd: &mut Command) {
+        cmd.env("SUDO_ASKPASS", &self.script_path)
+            .env(ASKPASS_ENV_SOCK, &self.endpoint)
+            .env(ASKPASS_ENV_TOKEN, self.token.as_str());
+    }
 }
 
 impl Drop for AskpassGuard {
