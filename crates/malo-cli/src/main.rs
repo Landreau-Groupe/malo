@@ -96,7 +96,11 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             commands::vault::run_vault(&ctx, args)
         }
         Command::Guard(args) => {
-            let mut ctx = AppContext::load(cli.portable, cli.config.as_deref())?;
+            let mut ctx = if matches!(args.subcommand, crate::cli::GuardSubcommand::Daemon { .. }) {
+                AppContext::load_for_guard_daemon(cli.portable, cli.config.as_deref())?
+            } else {
+                AppContext::load(cli.portable, cli.config.as_deref())?
+            };
             commands::guard::run_guard(&mut ctx, args)
         }
         Command::Audit(args) => {

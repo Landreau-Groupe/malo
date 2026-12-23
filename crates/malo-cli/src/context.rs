@@ -269,25 +269,17 @@ fn resolve_config_override_paths(cfg_path: &Path) -> Result<(AppPaths, PathBuf)>
     ))
 }
 
-/// Resolves validated `AppPaths` for `malo gui` without aborting on malformed user TOML, so the
-/// dashboard's read-only alert mode (`controller::wire_main_window`) stays reachable while still
-/// enforcing Level 3 precedence and full `--config` symlink/ancestor security checks.
+/// Resolves validated `AppPaths` for `malo gui` in user space (Levels 1 & 2, personal SSH hosts
+/// and vault) without aborting on malformed user TOML, while preserving `--config` symlink/ancestor
+/// security checks. System Level 3 runs independently as an overlay above user space and is probed
+/// read-only via `malo_ipc::inspect_system_shield()`.
 ///
 /// # Errors
-/// Returns an error if Level 3 checks, symlink checks, or shared-dir rules fail.
+/// Returns an error if symlink checks, `--portable`/`--config` exclusivity, or shared-dir rules fail.
 pub fn resolve_paths_for_gui(
     portable_flag: bool,
     config_override: Option<&Path>,
 ) -> Result<AppPaths> {
-    if let Some((sys_paths, _)) = system_level3_is_active()? {
-        if portable_flag || config_override.is_some() {
-            return Err(MaloError::Config(format!(
-                "le mode portable et --config sont interdits lorsqu'un déploiement Niveau 3 système est actif ({})",
-                safe_disp(&sys_paths.config_file)
-            )));
-        }
-        return Ok(sys_paths);
-    }
     if let Some(cfg_path) = config_override {
         if portable_flag {
             return Err(MaloError::Config(
@@ -300,26 +292,17 @@ pub fn resolve_paths_for_gui(
     resolve_app_paths(portable_flag, SecurityLevel::Portable)
 }
 
-/// Resolves validated `AppPaths` and optional already-parsed `MaloConfig` (single read).
-/// Always checks immutable Level 3 system config first so `--portable` / `--config` can never
-/// downgrade or bypass a host-level `SystemShield` deployment.
+/// Resolves validated **user-space** `AppPaths` and optional already-parsed `MaloConfig` (Levels 1
+/// & 2, personal SSH hosts, personal vault, user audit). A host-wide `/etc/malo/malo.toml` Level 3
+/// shield operates strictly as an OS-level overlay above Levels 1 & 2 and never hides the user's
+/// SSH hosts or vault. User configs declaring `security_level = 3` are still strictly refused.
 ///
 /// # Errors
-/// Returns an error if path validation, symlink checks, Level 3 enforcement, or TOML parsing fails.
+/// Returns an error if path validation, symlink checks, Level 3 misuse, or TOML parsing fails.
 pub fn resolve_paths(
     portable_flag: bool,
     config_override: Option<&Path>,
 ) -> Result<(AppPaths, Option<MaloConfig>)> {
-    if let Some((sys_paths, sys_cfg)) = system_level3_is_active()? {
-        if portable_flag || config_override.is_some() {
-            return Err(MaloError::Config(format!(
-                "le mode portable et --config sont interdits lorsqu'un déploiement Niveau 3 système est actif ({})",
-                safe_disp(&sys_paths.config_file)
-            )));
-        }
-        return Ok((sys_paths, Some(sys_cfg)));
-    }
-
     if let Some(cfg_path) = config_override {
         if portable_flag {
             return Err(MaloError::Config(
@@ -354,14 +337,63 @@ pub fn resolve_paths(
     Ok((initial, loaded_cfg))
 }
 
+/// Resolves paths specifically for `malo guard daemon`: if `/etc/malo/malo.toml` declares
+/// `security_level = 3`, strictly locks onto immutable system paths and forbids `--portable` and
+/// `--config` so the OS `fanotify` daemon can never be downgraded or redirected.
+///
+/// # Errors
+/// Returns an error if Level 3 checks fail or `--portable`/`--config` are supplied under Level 3.
+pub fn resolve_paths_for_guard_daemon(
+    portable_flag: bool,
+    config_override: Option<&Path>,
+) -> Result<(AppPaths, Option<MaloConfig>)> {
+    if let Some((sys_paths, sys_cfg)) = system_level3_is_active()? {
+        if portable_flag || config_override.is_some() {
+            return Err(MaloError::Config(format!(
+                "le mode portable et --config sont interdits pour le démon Niveau 3 système ({})",
+                safe_disp(&sys_paths.config_file)
+            )));
+        }
+        return Ok((sys_paths, Some(sys_cfg)));
+    }
+    resolve_paths(portable_flag, config_override)
+}
+
+/// Loads the optional immutable system Level 3 config read-only (`Ok(None)` when absent or
+/// unreadable by non-root; never weakens daemon enforcement).
+#[must_use]
+pub fn load_active_system_level3_config() -> Option<(AppPaths, MaloConfig)> {
+    system_level3_is_active().ok().flatten()
+}
+
 impl AppContext {
-    /// Loads `AppPaths` and strictly validates `malo.toml` in a single read pass.
+    /// Loads `AppPaths` and strictly validates user-space `malo.toml` in a single read pass.
     /// Defaults to `MaloConfig::default()` ONLY when the config file does not exist (`NotFound`).
     ///
     /// # Errors
     /// Returns an error if the config is a symlink, insecure, unreadable, or invalid TOML.
     pub fn load(portable_flag: bool, config_override: Option<&Path>) -> Result<Self> {
         let (paths, loaded_cfg) = resolve_paths(portable_flag, config_override)?;
+        let flavor = OsPathFlavor::current();
+        let config = loaded_cfg.unwrap_or_default();
+        Ok(Self {
+            paths,
+            config,
+            flavor,
+            config_override: config_override.map(Path::to_path_buf),
+        })
+    }
+
+    /// Loads `AppContext` specifically for `malo guard daemon` (locks onto `/etc/malo/malo.toml`
+    /// and forbids `--portable`/`--config` whenever a Level 3 system deployment is active).
+    ///
+    /// # Errors
+    /// Returns an error if Level 3 enforcement, symlink checks, or TOML parsing fails.
+    pub fn load_for_guard_daemon(
+        portable_flag: bool,
+        config_override: Option<&Path>,
+    ) -> Result<Self> {
+        let (paths, loaded_cfg) = resolve_paths_for_guard_daemon(portable_flag, config_override)?;
         let flavor = OsPathFlavor::current();
         let config = loaded_cfg.unwrap_or_default();
         Ok(Self {

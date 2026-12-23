@@ -848,6 +848,8 @@ fn assert_vault_blocked_cmds(cfg: &Path) -> TestResult {
                 "--secret",
                 "absent-key",
                 "--no-prompt",
+                "--reason",
+                "test",
                 "--",
                 "curl",
                 "https://example.invalid",

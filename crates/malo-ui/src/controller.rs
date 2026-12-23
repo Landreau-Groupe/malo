@@ -408,10 +408,12 @@ impl UiState {
         let vault_count = i32::try_from(secret_rows.len()).unwrap_or(0);
 
         let mascot_state = self.mascot_state();
+        let system_shield = malo_ipc::inspect_system_shield();
 
         ViewSnapshot {
             security_level: i32::from(level.as_u8()),
             level_label: level.label_fr(),
+            system_shield,
             portable: self.paths.portable,
             timeout_str: self.config.guard.timeout_seconds.to_string(),
             notify_before_popup: self.config.guard.notify_before_popup,
@@ -436,6 +438,7 @@ impl UiState {
 struct ViewSnapshot {
     security_level: i32,
     level_label: &'static str,
+    system_shield: malo_ipc::SystemShieldOverview,
     portable: bool,
     timeout_str: String,
     notify_before_popup: bool,
@@ -454,6 +457,10 @@ struct ViewSnapshot {
 fn apply_snapshot(ui: &MaloMainWindow, snap: ViewSnapshot) {
     ui.set_security_level(snap.security_level);
     ui.set_level_label(snap.level_label.into());
+    ui.set_system_shield_state(snap.system_shield.kind.state_key().into());
+    ui.set_system_shield_badge(snap.system_shield.kind.badge_fr().into());
+    ui.set_system_shield_summary(snap.system_shield.summary.into());
+    ui.set_system_shield_detail(snap.system_shield.detail.into());
     ui.set_mode_label(
         if snap.portable {
             "Stockage local (portable)"

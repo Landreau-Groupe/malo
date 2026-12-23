@@ -38,8 +38,30 @@ fn run_list(ctx: &AppContext) -> Result<i32> {
     if !ctx.config.guard.enabled {
         println!("ATTENTION : guard.enabled = false dans la configuration active.");
     }
+    if let Some((sys_paths, sys_cfg)) = crate::context::load_active_system_level3_config() {
+        println!(
+            "Couche système Niveau 3 ({}) : {} dossier(s), {} glob(s) (en lecture seule, prioritaire sur l'OS) :",
+            safe_disp(&sys_paths.config_file),
+            sys_cfg.guard.protected_dirs.len(),
+            sys_cfg.guard.protected_files.len()
+        );
+        for d in &sys_cfg.guard.protected_dirs {
+            println!(
+                "  [système N3 | dossier | {}] {}",
+                if d.strict { "strict" } else { "TTL" },
+                strip_unsafe_display_chars(&d.path)
+            );
+        }
+        for f in &sys_cfg.guard.protected_files {
+            println!(
+                "  [système N3 | glob    | {}] {}",
+                if f.strict { "strict" } else { "TTL" },
+                strip_unsafe_display_chars(&f.glob)
+            );
+        }
+    }
     println!(
-        "Règles de protection ({} dossier(s), {} glob(s), {} exclusion(s)) :",
+        "Règles utilisateur ({} dossier(s), {} glob(s), {} exclusion(s)) :",
         ctx.config.guard.protected_dirs.len(),
         ctx.config.guard.protected_files.len(),
         ctx.config.guard.exclusions.len()
@@ -99,10 +121,16 @@ fn run_status(ctx: &AppContext) -> Result<i32> {
         malo_ipc::DaemonProbe::Inaccessible => "inaccessible (droits root requis)",
         malo_ipc::DaemonProbe::Stopped => "arrêté",
     };
+    let sys_shield = malo_ipc::inspect_system_shield();
     println!(
-        "Niveau actif : {} ({})",
+        "Niveau utilisateur : {} ({})",
         ctx.config.security_level.as_u8(),
         ctx.config.security_level.label_fr()
+    );
+    println!(
+        "Bouclier système (Niveau 3, au-dessus de 1/2) : [{}] {}",
+        sys_shield.kind.badge_fr(),
+        strip_unsafe_display_chars(&sys_shield.summary)
     );
     println!(
         "Garde activé : {} · timeout : {} s · TTL max : {} s",
@@ -144,11 +172,25 @@ fn run_check_config(ctx: &AppContext) -> Result<i32> {
 #[allow(clippy::print_stdout, reason = "sortie CLI de `malo guard test-rule`")]
 fn run_test_rule(ctx: &AppContext, path: &std::path::Path, action: AccessArg) -> Result<i32> {
     crate::context::require_existing_config_override(ctx)?;
-    let policy = GuardPolicy::compile(&ctx.config, &ctx.paths.config_dir, &[], ctx.flavor)?;
     let kind = match action {
         AccessArg::Read => AccessKind::Read,
         AccessArg::Write => AccessKind::Write,
     };
+    if let Some((sys_paths, sys_cfg)) = crate::context::load_active_system_level3_config() {
+        let sys_policy = GuardPolicy::compile(&sys_cfg, &sys_paths.config_dir, &[], ctx.flavor)?;
+        if let PolicyDecision::Protected {
+            rule_label, strict, ..
+        } = sys_policy.evaluate(path, kind)
+        {
+            println!(
+                "PROTÉGÉ [SYSTÈME Niveau 3] ({}) · règle : {}",
+                if strict { "strict" } else { "TTL" },
+                strip_unsafe_display_chars(&rule_label)
+            );
+            return Ok(EXIT_ALERT);
+        }
+    }
+    let policy = GuardPolicy::compile(&ctx.config, &ctx.paths.config_dir, &[], ctx.flavor)?;
     match policy.evaluate(path, kind) {
         PolicyDecision::Protected {
             rule_label, strict, ..

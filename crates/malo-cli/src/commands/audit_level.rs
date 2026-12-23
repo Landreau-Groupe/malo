@@ -398,10 +398,16 @@ pub fn run_status(ctx: &AppContext) -> Result<i32> {
         },
         safe_disp(&ctx.paths.config_file)
     );
+    let sys_shield = malo_ipc::inspect_system_shield();
     println!(
-        "Niveau actif : {} ({})",
+        "Niveau utilisateur : {} ({})",
         ctx.config.security_level.as_u8(),
         ctx.config.security_level.label_fr()
+    );
+    println!(
+        "Bouclier système (Niveau 3, au-dessus de 1/2) : [{}] {}",
+        sys_shield.kind.badge_fr(),
+        strip_unsafe_display_chars(&sys_shield.summary)
     );
     println!(
         "Règles : {} dossier(s), {} glob(s), {} hôte(s) SSH",

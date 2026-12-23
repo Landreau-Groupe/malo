@@ -88,6 +88,17 @@ pub fn run_doctor(ctx: &AppContext) -> i32 {
     };
     println!("  [{daemon_tag}] Démon IPC local : {daemon_txt}");
 
+    let sys_shield = malo_ipc::inspect_system_shield();
+    println!(
+        "  [{}] Bouclier système (Niveau 3, au-dessus de 1/2) : [{}] {}",
+        if sys_shield.kind == malo_ipc::SystemShieldStatusKind::Invalid {
+            "ALERTE"
+        } else {
+            "INFO"
+        },
+        sys_shield.kind.badge_fr(),
+        strip_unsafe_display_chars(&sys_shield.summary)
+    );
     warnings = warnings.saturating_add(check_killswitch_and_audit(ctx));
     warnings = warnings.saturating_add(check_config_and_cwd_permissions(ctx));
     warnings = warnings.saturating_add(check_vault_health(ctx));

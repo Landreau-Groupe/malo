@@ -478,6 +478,238 @@ pub fn probe_daemon(socket_path: &Path) -> DaemonProbe {
     }
 }
 
+/// High-level status of the optional OS-wide Level 3 (`SystemShield`) overlay that applies
+/// above user-space Levels 1 & 2 directly at kernel/OS level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemShieldStatusKind {
+    Inactive,
+    Active,
+    ConfiguredStopped,
+    Restricted,
+    Invalid,
+}
+
+impl SystemShieldStatusKind {
+    #[must_use]
+    pub const fn state_key(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Active => "active",
+            Self::ConfiguredStopped => "stopped",
+            Self::Restricted => "restricted",
+            Self::Invalid => "invalid",
+        }
+    }
+
+    #[must_use]
+    pub const fn badge_fr(self) -> &'static str {
+        match self {
+            Self::Inactive => "Inactif",
+            Self::Active => "Actif",
+            Self::ConfiguredStopped => "Configuré",
+            Self::Restricted => "Restreint",
+            Self::Invalid => "Erreur",
+        }
+    }
+}
+
+/// Read-only snapshot of the independent OS-wide Level 3 shield overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemShieldOverview {
+    pub kind: SystemShieldStatusKind,
+    pub config_path: String,
+    pub dirs_count: usize,
+    pub files_count: usize,
+    pub killswitch_label: String,
+    pub summary: String,
+    pub detail: String,
+}
+
+fn killswitch_summary_fr(ks: &malo_os::KillswitchStatus) -> String {
+    match ks {
+        malo_os::KillswitchStatus::Inactive => "inactif".to_owned(),
+        malo_os::KillswitchStatus::Active { .. } => "ACTIF (protection suspendue)".to_owned(),
+        malo_os::KillswitchStatus::Restricted { .. } => "réservé à root".to_owned(),
+        malo_os::KillswitchStatus::TamperedOrInvalid { .. } => "suspect (ignoré)".to_owned(),
+    }
+}
+
+fn make_shield_overview(
+    kind: SystemShieldStatusKind,
+    config_path: String,
+    dirs_count: usize,
+    files_count: usize,
+    ks_label: String,
+    summary: String,
+    detail: String,
+) -> SystemShieldOverview {
+    SystemShieldOverview {
+        kind,
+        config_path,
+        dirs_count,
+        files_count,
+        killswitch_label: ks_label,
+        summary,
+        detail,
+    }
+}
+
+fn read_system_shield_config(
+    cfg_file: &Path,
+    cfg_path: &str,
+    ks_label: &str,
+) -> std::result::Result<malo_core::config::MaloConfig, SystemShieldOverview> {
+    use malo_core::config::{MAX_CONFIG_FILE_BYTES, MaloConfig};
+    use malo_core::sanitize::strip_unsafe_display_chars;
+
+    let fail = |kind, summary: String, detail: String| {
+        Err(make_shield_overview(
+            kind,
+            cfg_path.to_owned(),
+            0,
+            0,
+            ks_label.to_owned(),
+            summary,
+            detail,
+        ))
+    };
+    let meta = match std::fs::symlink_metadata(cfg_file) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return fail(
+                SystemShieldStatusKind::Inactive,
+                "Inactif — aucun bouclier système configuré".to_owned(),
+                format!(
+                    "S'applique au-dessus des Niveaux 1 et 2 directement sur le système ({cfg_path} absent). Générez le script via `malo level script --os linux`."
+                ),
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return fail(
+                SystemShieldStatusKind::Restricted,
+                "Présent (accès réservé à l'administrateur)".to_owned(),
+                format!(
+                    "{cfg_path} est présent mais illisible sans droits root. Vos hôtes SSH et votre coffre restent dans votre espace utilisateur."
+                ),
+            );
+        }
+        Err(err) => {
+            return fail(
+                SystemShieldStatusKind::Invalid,
+                "Erreur de lecture de la configuration système".to_owned(),
+                format!(
+                    "{cfg_path} : {}",
+                    strip_unsafe_display_chars(&err.to_string())
+                ),
+            );
+        }
+        Ok(m) => m,
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return fail(
+            SystemShieldStatusKind::Invalid,
+            "Configuration système invalide (symlink ou non-régulier)".to_owned(),
+            format!("{cfg_path} doit être un fichier régulier détenu par root."),
+        );
+    }
+    if let Err(err) = malo_os::fs_safe::validate_secure_regular_file(cfg_file) {
+        return fail(
+            SystemShieldStatusKind::Invalid,
+            "Permissions système invalides".to_owned(),
+            format!(
+                "{cfg_path} : {}",
+                strip_unsafe_display_chars(&err.to_string())
+            ),
+        );
+    }
+    malo_os::fs_safe::read_regular_bounded(cfg_file, MAX_CONFIG_FILE_BYTES)
+        .and_then(|raw| MaloConfig::from_toml_str(&raw))
+        .map_err(|err| {
+            make_shield_overview(
+                SystemShieldStatusKind::Invalid,
+                cfg_path.to_owned(),
+                0,
+                0,
+                ks_label.to_owned(),
+                "Configuration système illisible ou invalide".to_owned(),
+                format!(
+                    "{cfg_path} : {}",
+                    strip_unsafe_display_chars(&err.to_string())
+                ),
+            )
+        })
+}
+
+/// Probes the immutable Level 3 system deployment read-only without affecting user-space
+/// Levels 1 & 2, personal SSH hosts, or the personal encrypted vault.
+#[must_use]
+pub fn inspect_system_shield() -> SystemShieldOverview {
+    use malo_core::levels::SecurityLevel;
+    use malo_core::sanitize::strip_unsafe_display_chars;
+
+    let ks_label = killswitch_summary_fr(&malo_os::check_killswitch_level3());
+    let Ok(sys_paths) = malo_os::resolve_level3_system_paths() else {
+        return make_shield_overview(
+            SystemShieldStatusKind::Inactive,
+            String::new(),
+            0,
+            0,
+            ks_label,
+            "Non disponible sur cette plateforme".to_owned(),
+            "Les Niveaux 1 et 2 fonctionnent normalement dans votre espace utilisateur.".to_owned(),
+        );
+    };
+    let cfg_path = strip_unsafe_display_chars(&sys_paths.config_file.display().to_string());
+    let cfg = match read_system_shield_config(&sys_paths.config_file, &cfg_path, &ks_label) {
+        Ok(c) => c,
+        Err(overview) => return overview,
+    };
+    if cfg.security_level != SecurityLevel::SystemShield {
+        return make_shield_overview(
+            SystemShieldStatusKind::Inactive,
+            cfg_path.clone(),
+            0,
+            0,
+            ks_label,
+            "Inactif — security_level != 3 dans la config système".to_owned(),
+            format!("{cfg_path} est présent mais n'active pas le Bouclier Système (Niveau 3)."),
+        );
+    }
+    let dirs_count = cfg.guard.protected_dirs.len();
+    let files_count = cfg.guard.protected_files.len();
+    let (kind, summary, detail) = match probe_daemon(&sys_paths.socket_file) {
+        DaemonProbe::Running => (
+            SystemShieldStatusKind::Active,
+            format!("Actif au-dessus de 1/2 — {dirs_count} dossier(s), {files_count} glob(s)"),
+            format!(
+                "Démon système actif ({cfg_path}, kill-switch : {ks_label}). S'applique directement sur l'OS ; vos hôtes SSH et votre coffre restent dans votre espace utilisateur."
+            ),
+        ),
+        DaemonProbe::Inaccessible => (
+            SystemShieldStatusKind::Active,
+            format!("Actif (socket root) — {dirs_count} dossier(s), {files_count} glob(s)"),
+            format!(
+                "Configuré dans {cfg_path} (kill-switch : {ks_label}). Socket démon réservé à root ; s'applique directement sur l'OS au-dessus des Niveaux 1 et 2. Vos hôtes SSH et votre coffre restent accessibles."
+            ),
+        ),
+        DaemonProbe::Stopped => (
+            SystemShieldStatusKind::ConfiguredStopped,
+            format!("Configuré mais démon arrêté — {dirs_count} dossier(s), {files_count} glob(s)"),
+            format!(
+                "{cfg_path} déclare le Niveau 3 (kill-switch : {ks_label}), mais le démon système n'est pas joignable (vérifiez `systemctl status malo-guard.service`)."
+            ),
+        ),
+    };
+    make_shield_overview(
+        kind,
+        cfg_path,
+        dirs_count,
+        files_count,
+        ks_label,
+        summary,
+        detail,
+    )
+}
+
 /// Checks if a local IPC daemon responds to `Ping` without opening any TCP port.
 #[cfg(unix)]
 #[must_use]
