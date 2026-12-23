@@ -129,12 +129,36 @@ impl AskpassGuard {
             write_windows_askpass_wrapper(&script_path, &exe_utf8)?;
             let pipe_hint = temp_dir.path().join("ap.pipe");
             let pipe_name = malo_os::windows::resolve_named_pipe_path(&pipe_hint)?;
-            let server = malo_os::windows::WindowsNamedPipeServer::bind(&pipe_name)?;
+            let pipe_bg = pipe_name.clone();
             let stop_bg = Arc::clone(&stop);
             let tok_bg = token.clone();
+            // Bind inside the worker thread so `WindowsNamedPipeServer` (`HANDLE` is `!Send`)
+            // never crosses thread boundaries; wait synchronously for bind confirmation.
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
             let worker = std::thread::spawn(move || {
-                serve_windows_askpass(server, &tok_bg, &secret_arc, &stop_bg);
+                match malo_os::windows::WindowsNamedPipeServer::bind(&pipe_bg) {
+                    Ok(server) => {
+                        let _ = ready_tx.send(Ok(()));
+                        serve_windows_askpass(&server, &tok_bg, &secret_arc, &stop_bg);
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                    }
+                }
             });
+            match ready_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let _ = worker.join();
+                    return Err(err);
+                }
+                Err(_) => {
+                    let _ = worker.join();
+                    return Err(MaloError::Ipc(
+                        "thread askpass Windows interrompu avant bind".to_owned(),
+                    ));
+                }
+            }
             Ok(Self {
                 _temp_dir: temp_dir,
                 script_path,
@@ -337,7 +361,7 @@ fn serve_unix_askpass(
 
 #[cfg(windows)]
 fn serve_windows_askpass(
-    server: malo_os::windows::WindowsNamedPipeServer,
+    server: &malo_os::windows::WindowsNamedPipeServer,
     expected_token: &Zeroizing<String>,
     secret: &Arc<Zeroizing<String>>,
     stop: &Arc<AtomicBool>,
