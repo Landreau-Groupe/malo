@@ -90,13 +90,20 @@ where
     F: Fn(ApprovalResponse) + 'static,
 {
     let win = ApprovalPopupWindow::new().map_err(|err| format!("échec init Slint : {err}"))?;
+    let is_critical = req.kind.is_critical();
     #[cfg(target_os = "linux")]
     if malo_os::linux::detect_wsl2() {
-        const TITLE: &str = "Malo — Approbation requise";
+        let title: &'static str = if is_critical {
+            "Malo — ACTION CRITIQUE REQUISE"
+        } else {
+            "Malo — Approbation requise"
+        };
         win.set_show_wsl_titlebar(true);
-        win.on_wsl_drag_window(|| crate::wayland_fallback::drag_window_by_title(TITLE));
-        win.on_wsl_minimize_window(|| crate::wayland_fallback::minimize_window_by_title(TITLE));
-        win.on_wsl_close_window(|| crate::wayland_fallback::close_window_by_title(TITLE));
+        win.on_wsl_drag_window(move || crate::wayland_fallback::drag_window_by_title(title));
+        win.on_wsl_minimize_window(move || {
+            crate::wayland_fallback::minimize_window_by_title(title);
+        });
+        win.on_wsl_close_window(move || crate::wayland_fallback::close_window_by_title(title));
     }
     populate_popup_window(&win, req);
 
@@ -106,7 +113,6 @@ where
     win.set_remaining_ratio(1.0);
     win.set_remaining_seconds(i32::try_from(timeout_secs).unwrap_or(30));
     win.set_allow_enabled(false);
-    let is_critical = req.kind.is_critical();
     win.set_critical_mode(is_critical);
     win.set_critical_ack(false);
     win.set_can_allow_ttl(!is_critical && req.allow_ttl_seconds > 0);
