@@ -130,6 +130,7 @@ if (-not $portable) {
 
 $t = [System.Security.SecurityElement]::Escape($env:MALO_NOTIF_TITLE)
 $b = [System.Security.SecurityElement]::Escape($env:MALO_NOTIF_BODY)
+if ([string]::IsNullOrWhiteSpace($t)) { $t = 'Malo' }
 $xmlStr = '<toast duration="long"><visual><binding template="ToastGeneric"><text>' + $t + '</text><text>' + $b + '</text></binding></visual></toast>'
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
 $xml.LoadXml($xmlStr)
@@ -294,11 +295,11 @@ fn build_clean_wslenv(inherited: Option<&str>) -> String {
         })
         .collect();
     parts.extend([
-        "MALO_NOTIF_TITLE/u",
-        "MALO_NOTIF_BODY/u",
-        "MALO_NOTIF_TIMEOUT/u",
-        "MALO_NOTIF_PORTABLE/u",
-        "MALO_NOTIF_ICON/u",
+        "MALO_NOTIF_TITLE/w",
+        "MALO_NOTIF_BODY/w",
+        "MALO_NOTIF_TIMEOUT/w",
+        "MALO_NOTIF_PORTABLE/w",
+        "MALO_NOTIF_ICON/w",
     ]);
     parts.join(":")
 }
@@ -622,11 +623,16 @@ mod tests {
             assert!(!WINDOWS_TOAST_PS_SCRIPT.contains("<actions>"));
             assert!(!WINDOWS_TOAST_PS_SCRIPT.contains("<action "));
             assert!(!WINDOWS_TOAST_PS_SCRIPT.contains("<image "));
-            let cleaned_wsl = build_clean_wslenv(Some("FOO/u:MALO_NOTIF_PORTABLE/w:BAR"));
+            // `/w` exports WSL -> Win32 (NOT `/u`, which is Win32 -> WSL only!).
+            let cleaned_wsl = build_clean_wslenv(Some("FOO/u:MALO_NOTIF_PORTABLE/u:BAR"));
             assert!(cleaned_wsl.contains("FOO/u"));
             assert!(cleaned_wsl.contains("BAR"));
-            assert!(!cleaned_wsl.contains("MALO_NOTIF_PORTABLE/w"));
-            assert!(cleaned_wsl.contains("MALO_NOTIF_PORTABLE/u"));
+            assert!(!cleaned_wsl.contains("MALO_NOTIF_PORTABLE/u"));
+            assert!(cleaned_wsl.contains("MALO_NOTIF_PORTABLE/w"));
+            assert!(cleaned_wsl.contains("MALO_NOTIF_TITLE/w"));
+            assert!(cleaned_wsl.contains("MALO_NOTIF_BODY/w"));
+            assert!(cleaned_wsl.contains("MALO_NOTIF_TIMEOUT/w"));
+            assert!(cleaned_wsl.contains("MALO_NOTIF_ICON/w"));
             assert_eq!(
                 parse_windows_toast_result("noise\r\nCLICKED\r\n"),
                 SystemNotifyOutcome::Clicked
