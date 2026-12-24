@@ -167,7 +167,17 @@ EOF
             iconutil -c icns "$TMP_ICONSET" -o "${APP_BUNDLE}/Contents/Resources/Malo.icns"
             rm -rf "$(dirname "$TMP_ICONSET")"
         fi
-        cat > "${APP_BUNDLE}/Contents/Info.plist" <<'EOF'
+        # Version lue dynamiquement depuis le manifeste workspace (jamais codée en dur) ;
+        # en mode archive GitHub Release (sans Cargo.toml), repli sur `malo --version`.
+        MALO_VERSION=""
+        if [ -f "${REPO_ROOT}/Cargo.toml" ]; then
+            MALO_VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "${REPO_ROOT}/Cargo.toml" | head -n 1)"
+        fi
+        if [ -z "$MALO_VERSION" ]; then
+            MALO_VERSION="$("$TARGET_BIN" --version 2>/dev/null | awk '{print $NF}')"
+        fi
+        [ -n "$MALO_VERSION" ] || MALO_VERSION="0.0.0"
+        cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -187,9 +197,9 @@ EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${MALO_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>0.1.0</string>
+  <string>${MALO_VERSION}</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>

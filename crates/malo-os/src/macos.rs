@@ -23,11 +23,13 @@ pub fn is_root() -> bool {
 
 #[must_use]
 pub fn has_gui_session() -> bool {
-    // Conservative check avoiding false positives in LaunchDaemons/cron/SSH sessions.
-    std::env::var_os("__CF_USER_TEXT_ENCODING").is_some_and(|v| !v.is_empty())
-        && std::env::var_os("SSH_TTY").is_none()
-        && std::env::var_os("SSH_CONNECTION").is_none()
-        && std::env::var_os("SSH_CLIENT").is_none()
+    // Conservative check avoiding false positives in LaunchDaemons/cron/SSH sessions:
+    // Aqua sessions expose `__CF_USER_TEXT_ENCODING`, SSH sessions must never be treated as GUI.
+    let text_encoding = std::env::var("__CF_USER_TEXT_ENCODING").ok();
+    let ssh_present = std::env::var_os("SSH_TTY").is_some()
+        || std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_CLIENT").is_some();
+    malo_core::paths::macos_has_gui_session(text_encoding.as_deref(), ssh_present)
 }
 
 /// Inspects peer UID/GID on macOS Unix domain sockets via `getpeereid`.

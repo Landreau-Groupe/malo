@@ -224,11 +224,9 @@ fn ensure_notification_icon_file(state_dir: &Path) -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn linux_path_to_windows_wslpath(path: &Path) -> Option<String> {
-    let wslpath = Path::new("/usr/bin/wslpath");
-    if !wslpath.is_file() {
-        return None;
-    }
-    let out = Command::new(wslpath)
+    // Trusted-system resolution only (`/usr/bin`, `/bin`, `/usr/local/bin`), never user `PATH`.
+    let wslpath = crate::resolve_trusted_system_binary("wslpath")?;
+    let out = Command::new(&wslpath)
         .arg("-w")
         .arg(path)
         .stdin(Stdio::null())
@@ -384,17 +382,13 @@ fn run_linux_desktop_notification(
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
         return SystemNotifyOutcome::Unavailable;
     }
-    let Some(notify_bin) = ["/usr/bin/notify-send", "/usr/local/bin/notify-send"]
-        .into_iter()
-        .map(Path::new)
-        .find(|p| p.is_file())
-    else {
+    let Some(notify_bin) = crate::resolve_trusted_system_binary("notify-send") else {
         return SystemNotifyOutcome::Unavailable;
     };
     let safe_body = escape_pango_markup(body);
     let expire_ms = timeout_secs.saturating_mul(1_000).min(300_000);
     let started = Instant::now();
-    let mut cmd = Command::new(notify_bin);
+    let mut cmd = Command::new(&notify_bin);
     cmd.arg("--app-name=Malo");
     if let Some(ico) = icon_path {
         cmd.arg("--icon").arg(ico);
@@ -426,7 +420,7 @@ fn run_linux_desktop_notification(
     if !status.success() {
         // Older `libnotify` (< 0.8) rejects `--wait`/`--action`: emit a basic non-blocking
         // notification with Malo branding and return `Unavailable` so the window opens directly.
-        let mut fallback = Command::new(notify_bin);
+        let mut fallback = Command::new(&notify_bin);
         fallback.arg("--app-name=Malo");
         if let Some(ico) = icon_path {
             fallback.arg("--icon").arg(ico);
@@ -469,17 +463,12 @@ fn run_macos_notification(
 ) -> SystemNotifyOutcome {
     // Prefer `terminal-notifier` if installed (supports native click-wait, Malo bundle sender,
     // custom app icon, and zero buttons inside the notification).
-    if let Some(tn_bin) = [
-        "/opt/homebrew/bin/terminal-notifier",
-        "/usr/local/bin/terminal-notifier",
-    ]
-    .into_iter()
-    .map(Path::new)
-    .find(|p| p.is_file())
-    {
+    // Trusted-system resolution includes `/opt/homebrew/bin` (Apple Silicon) and
+    // `/usr/local/bin` (Intel Homebrew / Framework installs) after `/usr/bin`.
+    if let Some(tn_bin) = crate::resolve_trusted_system_binary("terminal-notifier") {
         let escaped_title = escape_terminal_notifier_arg(title);
         let escaped_body = escape_terminal_notifier_arg(body);
-        let mut cmd = Command::new(tn_bin);
+        let mut cmd = Command::new(&tn_bin);
         cmd.args([
             "-title",
             &escaped_title,
@@ -517,22 +506,23 @@ fn run_macos_notification(
     }
 
     // Built-in macOS Notification Center alert via osascript (zero buttons, zero third-party deps).
-    if let Ok(child) = Command::new("/usr/bin/osascript")
-        .args([
-            "-e",
-            "on run argv",
-            "-e",
-            "display notification (item 2 of argv) with title (item 1 of argv)",
-            "-e",
-            "end run",
-            "--",
-            title,
-            body,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    if let Some(osascript) = crate::resolve_trusted_system_binary("osascript")
+        && let Ok(child) = Command::new(&osascript)
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                title,
+                body,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
     {
         let _ = wait_child_output_bounded(child, Duration::from_secs(5));
     }
@@ -557,9 +547,9 @@ pub fn wait_system_notification_before_popup(
     {
         let icon = ensure_notification_icon_file(state_dir);
         let icon_str = icon.as_deref().and_then(Path::to_str);
-        let ps = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let ps = crate::windows_powershell_path();
         run_windows_toast_via_powershell(
-            ps,
+            &ps,
             &safe_title,
             &safe_body,
             safe_timeout,
@@ -574,6 +564,8 @@ pub fn wait_system_notification_before_popup(
         let icon = ensure_notification_icon_file(state_dir);
         if crate::linux::detect_wsl2() {
             let icon_win = icon.as_deref().and_then(linux_path_to_windows_wslpath);
+            // WSL2 interop mount: Windows system drive is exposed at `/mnt/c` by default;
+            // `run_windows_toast_via_powershell` re-checks `is_file()` before spawning (fail-closed).
             let ps = Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
             return run_windows_toast_via_powershell(
                 ps,

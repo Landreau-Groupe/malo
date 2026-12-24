@@ -62,8 +62,12 @@ pub fn is_root() -> bool {
 
 #[must_use]
 pub fn has_gui_session() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+    // Wayland (incl. WSLg) sets WAYLAND_DISPLAY; X11/XWayland sets DISPLAY. SSH without either
+    // variable remains headless (fail-closed pop-ups), while an explicitly forwarded DISPLAY
+    // over SSH still counts as a usable GUI session (existing behavior preserved).
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let display = std::env::var("DISPLAY").ok();
+    malo_core::paths::linux_has_gui_session(wayland.as_deref(), display.as_deref())
 }
 
 fn can_dlopen_soname(soname: &std::ffi::CStr) -> bool {

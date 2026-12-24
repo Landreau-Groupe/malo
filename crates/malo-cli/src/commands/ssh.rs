@@ -1258,12 +1258,9 @@ fn execute_approved_ssh(
     password_secret: Option<&str>,
 ) -> Result<i32> {
     use std::io::Write;
-    #[cfg(unix)]
-    let ssh_bin = std::path::PathBuf::from("/usr/bin/ssh");
-    #[cfg(windows)]
-    let ssh_bin = std::path::PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe");
-    #[cfg(not(any(unix, windows)))]
-    let ssh_bin = std::path::PathBuf::from("ssh");
+    // Trusted-system resolution only (never user `PATH`): /usr/bin|/bin|/usr/local/bin
+    // (+ /opt/homebrew/bin on macOS), or %SystemRoot%\System32\OpenSSH on Windows.
+    let ssh_bin = ssh_extra::require_openssh_binary("ssh")?;
 
     let mut cmd = Command::new(&ssh_bin);
     cmd.args(exec_argv).arg(remote_batch);

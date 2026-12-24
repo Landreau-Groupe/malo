@@ -16,9 +16,10 @@ pub fn run_doctor(ctx: &AppContext) -> i32 {
 
     println!("malo doctor — diagnostic déterministe");
     println!(
-        "  [OK] Plateforme : {}{}",
+        "  [OK] Plateforme : {}{} ({})",
         platform.os_name,
-        if platform.is_wsl2 { " (WSL2)" } else { "" }
+        if platform.is_wsl2 { " (WSL2)" } else { "" },
+        std::env::consts::ARCH
     );
     println!(
         "  [OK] Élévation : {}",
@@ -99,12 +100,157 @@ pub fn run_doctor(ctx: &AppContext) -> i32 {
         sys_shield.kind.badge_fr(),
         strip_unsafe_display_chars(&sys_shield.summary)
     );
+    warnings = warnings.saturating_add(check_system_binaries(ctx));
     warnings = warnings.saturating_add(check_killswitch_and_audit(ctx));
     warnings = warnings.saturating_add(check_config_and_cwd_permissions(ctx));
     warnings = warnings.saturating_add(check_vault_health(ctx));
 
     println!("Diagnostic terminé : {warnings} alerte(s).");
     if warnings == 0 { EXIT_OK } else { EXIT_ALERT }
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "sortie CLI déterministe de `malo doctor` (binaires système multi-OS)"
+)]
+fn check_system_binaries(ctx: &AppContext) -> usize {
+    let mut warnings = 0_usize;
+    let platform = malo_os::current_platform_info();
+    let flavor = platform.flavor;
+    let trusted_dirs = malo_os::trusted_system_binary_dirs_display();
+
+    // OpenSSH (ssh/scp/ssh-copy-id): trusted system directories only, never user PATH.
+    // Linux/macOS: /usr/bin, /bin, /usr/local/bin (+ /opt/homebrew/bin on macOS).
+    // Windows: %SystemRoot%\System32\OpenSSH then %SystemRoot%\System32 (validated root).
+    for name in ["ssh", "scp", "ssh-copy-id"] {
+        if let Some(bin) = malo_os::resolve_trusted_system_binary(name) {
+            println!(
+                "  [OK] OpenSSH `{name}` : {}",
+                strip_unsafe_display_chars(&bin.display().to_string())
+            );
+        } else {
+            warnings = warnings.saturating_add(1);
+            println!(
+                "  [ALERTE] OpenSSH `{name}` introuvable (répertoires de confiance : {}) : {}",
+                strip_unsafe_display_chars(&trusted_dirs),
+                super::ssh_extra::openssh_install_hint(flavor)
+            );
+        }
+    }
+
+    // `sudo` is Unix-only: `malo sudo exec` resolves it from trusted directories on
+    // Linux/macOS/WSL2; on Windows elevation goes through native UAC instead.
+    #[cfg(unix)]
+    if let Some(bin) = malo_os::resolve_trusted_system_binary("sudo") {
+        println!(
+            "  [OK] `sudo` (système, `sudo exec` Unix) : {}",
+            strip_unsafe_display_chars(&bin.display().to_string())
+        );
+    } else {
+        warnings = warnings.saturating_add(1);
+        println!(
+            "  [ALERTE] `sudo` introuvable (répertoires de confiance : {}) : installez `sudo` pour `malo sudo exec` (Unix uniquement)",
+            strip_unsafe_display_chars(&trusted_dirs)
+        );
+    }
+    #[cfg(not(unix))]
+    println!(
+        "  [INFO] `sudo exec` : réservé aux systèmes Unix (Linux/macOS/WSL2) ; sous Windows, utilisez l'élévation UAC native"
+    );
+
+    check_notify_backend(flavor, platform.is_wsl2);
+
+    // Level 2 (user daemon/storage) vs Level 3 (immutable system overlay, read-only here):
+    // doctor resolves the system overlay paths for display without ever writing to them.
+    match malo_os::resolve_level3_system_paths() {
+        Ok(sys_paths) => println!(
+            "  [INFO] Surcouche système Niveau 3 (lecture seule) : {} — niveau actif {} ({})",
+            strip_unsafe_display_chars(&sys_paths.config_dir.display().to_string()),
+            ctx.config.security_level.as_u8(),
+            ctx.config.security_level.label_fr()
+        ),
+        Err(err) => println!(
+            "  [INFO] Surcouche système Niveau 3 : indisponible sur cette plateforme ({})",
+            strip_unsafe_display_chars(&err.to_string())
+        ),
+    }
+    warnings
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "sortie CLI déterministe de `malo doctor` (backend de notification)"
+)]
+fn check_notify_backend(flavor: malo_core::paths::OsPathFlavor, is_wsl2: bool) {
+    use malo_core::paths::OsPathFlavor;
+
+    // Notification backend (diagnostic INFO only: notifications are best-effort and
+    // always fall back to opening the Malo window directly when unavailable).
+    match flavor {
+        OsPathFlavor::Windows => {
+            let ps = malo_os::windows_powershell_path();
+            if ps.is_file() {
+                println!(
+                    "  [OK] Notifications Windows : toast via PowerShell système ({})",
+                    strip_unsafe_display_chars(&ps.display().to_string())
+                );
+            } else {
+                println!(
+                    "  [INFO] Notifications Windows : PowerShell système absent ({}) — repli fenêtre directe",
+                    strip_unsafe_display_chars(&ps.display().to_string())
+                );
+            }
+        }
+        OsPathFlavor::Linux if is_wsl2 => {
+            let ps = std::path::Path::new(
+                "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+            );
+            if ps.is_file() {
+                println!(
+                    "  [OK] Notifications WSL2 : toast Windows via interop (/mnt/c/…) ; fenêtres via WSLg/Wayland"
+                );
+            } else {
+                println!(
+                    "  [INFO] Notifications WSL2 : PowerShell Windows introuvable sous /mnt/c — repli fenêtre directe"
+                );
+            }
+        }
+        OsPathFlavor::Linux => match malo_os::resolve_trusted_system_binary("notify-send") {
+            Some(bin) => println!(
+                "  [OK] Notifications Linux : notify-send (D-Bus) : {}",
+                strip_unsafe_display_chars(&bin.display().to_string())
+            ),
+            None => println!(
+                "  [INFO] Notifications Linux : `notify-send` absent — repli fenêtre directe (installez `libnotify-bin`)"
+            ),
+        },
+        OsPathFlavor::MacOs => {
+            if std::path::Path::new("/opt/homebrew/bin").is_dir() {
+                println!(
+                    "  [OK] Homebrew détecté (/opt/homebrew/bin) : préfixe de confiance macOS inclus dans la résolution"
+                );
+            } else {
+                println!(
+                    "  [INFO] Homebrew : /opt/homebrew/bin absent (client OpenSSH système /usr/bin utilisé)"
+                );
+            }
+            if let Some(bin) = malo_os::resolve_trusted_system_binary("terminal-notifier") {
+                println!(
+                    "  [OK] Notifications macOS : terminal-notifier : {}",
+                    strip_unsafe_display_chars(&bin.display().to_string())
+                );
+            } else if let Some(bin) = malo_os::resolve_trusted_system_binary("osascript") {
+                println!(
+                    "  [OK] Notifications macOS : osascript (repli système) : {}",
+                    strip_unsafe_display_chars(&bin.display().to_string())
+                );
+            } else {
+                println!(
+                    "  [INFO] Notifications macOS : terminal-notifier/osascript absents — repli fenêtre directe"
+                );
+            }
+        }
+    }
 }
 
 #[allow(

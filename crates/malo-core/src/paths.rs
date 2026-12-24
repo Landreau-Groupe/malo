@@ -594,6 +594,214 @@ pub fn is_subpath_normalized(cand_norm: &str, root_norm: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Validates a Windows system-root environment value (`%ProgramData%`, `%SystemRoot%`) against a
+/// strict single-component shape (`<lecteur>:\<expected>`, case-insensitive).
+///
+/// Fail-closed: absent, UNC/verbatim/device, drive-relative, ADS-bearing, over-long, multi-component
+/// or unexpected values fall back to `C:\<expected>`. A user-controlled environment variable can
+/// therefore never redirect Level 3 (or trusted system binaries) outside the canonical system
+/// directory shape; downstream owner/reparse checks on Windows remain mandatory (defense in depth).
+fn validated_windows_root_dir(raw: Option<&str>, expected: &str) -> String {
+    let fallback = format!(r"C:\{expected}");
+    let Some(raw) = raw else {
+        return fallback;
+    };
+    let slash_norm = raw.replace('\\', "/");
+    if slash_norm.starts_with("//") {
+        return fallback;
+    }
+    if validate_path_str(raw, OsPathFlavor::Windows).is_err() {
+        return fallback;
+    }
+    let normalized = lexical_normalize_str(raw, OsPathFlavor::Windows);
+    let mut parts = normalized.split('/');
+    let (Some(drive), Some(last), None) = (parts.next(), parts.next(), parts.next()) else {
+        return fallback;
+    };
+    if drive.len() != 2
+        || !drive.ends_with(':')
+        || !drive
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        || !last.eq_ignore_ascii_case(expected)
+    {
+        return fallback;
+    }
+    format!("{drive}\\{expected}")
+}
+
+/// Resolves the Level 3 Windows root (`%ProgramData%`) with strict validation/fallback.
+///
+/// Only `<lecteur>:\ProgramData` is accepted; any other value (missing, relative, UNC, verbatim,
+/// `..\` traversal, ADS, extra components) falls back to `C:\ProgramData`.
+#[must_use]
+pub fn windows_program_data_root(program_data: Option<&str>) -> PathBuf {
+    PathBuf::from(validated_windows_root_dir(program_data, "ProgramData"))
+}
+
+/// Resolves the Windows system root (`%SystemRoot%`) with strict validation/fallback.
+///
+/// Only `<lecteur>:\Windows` is accepted; any other value falls back to `C:\Windows`.
+#[must_use]
+pub fn windows_system_root(system_root: Option<&str>) -> PathBuf {
+    PathBuf::from(validated_windows_root_dir(system_root, "Windows"))
+}
+
+/// `%ProgramData%\Malo` Level 3 base directory, resolved safely (see [`windows_program_data_root`]).
+#[must_use]
+pub fn windows_level3_base_dir(program_data: Option<&str>) -> PathBuf {
+    PathBuf::from(format!(
+        "{}\\Malo",
+        validated_windows_root_dir(program_data, "ProgramData")
+    ))
+}
+
+/// `%ProgramData%\Malo\disable` Level 3 kill-switch path, resolved safely.
+#[must_use]
+pub fn windows_level3_killswitch_path(program_data: Option<&str>) -> PathBuf {
+    PathBuf::from(format!(
+        "{}\\Malo\\disable",
+        validated_windows_root_dir(program_data, "ProgramData")
+    ))
+}
+
+/// `%SystemRoot%\System32` directory, resolved safely (see [`windows_system_root`]).
+#[must_use]
+pub fn windows_system32_dir(system_root: Option<&str>) -> PathBuf {
+    PathBuf::from(format!(
+        "{}\\System32",
+        validated_windows_root_dir(system_root, "Windows")
+    ))
+}
+
+/// `%SystemRoot%\System32\OpenSSH` directory (client OpenSSH livré avec Windows 10/11).
+#[must_use]
+pub fn windows_openssh_dir(system_root: Option<&str>) -> PathBuf {
+    PathBuf::from(format!(
+        "{}\\System32\\OpenSSH",
+        validated_windows_root_dir(system_root, "Windows")
+    ))
+}
+
+/// `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` path (toasts Windows/WSL2).
+#[must_use]
+pub fn windows_powershell_path(system_root: Option<&str>) -> PathBuf {
+    PathBuf::from(format!(
+        "{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        validated_windows_root_dir(system_root, "Windows")
+    ))
+}
+
+fn is_valid_bare_bin_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['.', '-'])
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Trusted system directories scanned for external binaries (`ssh`, `scp`, `ssh-copy-id`, `sudo`,
+/// `notify-send`, …), in priority order. Never derived from user-controlled `PATH`/`$HOME`.
+///
+/// - Linux: `/usr/bin`, `/bin`, `/usr/local/bin`
+/// - macOS: `/usr/bin`, `/bin`, `/usr/local/bin`, `/opt/homebrew/bin`
+/// - Windows: `%SystemRoot%\System32\OpenSSH`, then `%SystemRoot%\System32` (system root validated)
+#[must_use]
+pub fn trusted_system_bin_dirs(flavor: OsPathFlavor, system_root: Option<&str>) -> Vec<PathBuf> {
+    match flavor {
+        OsPathFlavor::Linux => ["/usr/bin", "/bin", "/usr/local/bin"]
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+        OsPathFlavor::MacOs => ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+        OsPathFlavor::Windows => vec![
+            windows_openssh_dir(system_root),
+            windows_system32_dir(system_root),
+        ],
+    }
+}
+
+/// Candidate absolute paths for a bare binary `file_name` under [`trusted_system_bin_dirs`].
+/// Returns an empty list for names containing separators or other unsafe characters.
+/// On Windows the `.exe` suffix is appended when missing.
+#[must_use]
+pub fn trusted_system_bin_candidates(
+    flavor: OsPathFlavor,
+    file_name: &str,
+    system_root: Option<&str>,
+) -> Vec<PathBuf> {
+    if !is_valid_bare_bin_name(file_name) {
+        return Vec::new();
+    }
+    let dirs = trusted_system_bin_dirs(flavor, system_root);
+    match flavor {
+        OsPathFlavor::Windows => {
+            let exe = if file_name.to_ascii_lowercase().ends_with(".exe") {
+                file_name.to_owned()
+            } else {
+                format!("{file_name}.exe")
+            };
+            dirs.iter()
+                .map(|dir| PathBuf::from(format!("{}\\{exe}", dir.display())))
+                .collect()
+        }
+        OsPathFlavor::Linux | OsPathFlavor::MacOs => {
+            dirs.iter().map(|dir| dir.join(file_name)).collect()
+        }
+    }
+}
+
+/// Resolves the first trusted-system candidate for `file_name` accepted by `exists`.
+/// Pure (host-independent) so Windows/macOS resolution is unit-testable on any OS via [`OsPathFlavor`].
+#[must_use]
+pub fn resolve_trusted_system_bin(
+    flavor: OsPathFlavor,
+    file_name: &str,
+    system_root: Option<&str>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    trusted_system_bin_candidates(flavor, file_name, system_root)
+        .into_iter()
+        .find(|candidate| exists(candidate))
+}
+
+/// Windows GUI-session heuristic: a non-`Services` interactive `SESSIONNAME`
+/// (`Console`, `RDP-Tcp#…`) outside any SSH session.
+#[must_use]
+pub fn windows_has_gui_session(session_name: Option<&str>, ssh_present: bool) -> bool {
+    if ssh_present {
+        return false;
+    }
+    match session_name {
+        Some(value) => {
+            let trimmed = value.trim();
+            !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Services")
+        }
+        None => false,
+    }
+}
+
+/// macOS GUI-session heuristic: Aqua sessions expose a non-empty `__CF_USER_TEXT_ENCODING`,
+/// unlike LaunchDaemons/cron/SSH sessions.
+#[must_use]
+pub fn macos_has_gui_session(user_text_encoding: Option<&str>, ssh_present: bool) -> bool {
+    !ssh_present && user_text_encoding.is_some_and(|value| !value.trim().is_empty())
+}
+
+/// Linux GUI-session heuristic: a non-empty `WAYLAND_DISPLAY` or `DISPLAY`.
+#[must_use]
+pub fn linux_has_gui_session(wayland_display: Option<&str>, display: Option<&str>) -> bool {
+    [wayland_display, display]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.trim().is_empty())
+}
+
 /// Validates an XDG environment directory path (must be absolute and outside temp dirs after normalization).
 ///
 /// # Errors
@@ -774,5 +982,172 @@ mod tests {
             "/media/usb drive/.ENV",
             sample
         ));
+    }
+
+    #[test]
+    fn windows_program_data_root_strict_validation_and_fallback() {
+        // Valid canonical shapes (any drive letter, either separator/casing) are accepted.
+        assert_eq!(
+            windows_program_data_root(Some(r"C:\ProgramData")),
+            PathBuf::from(r"C:\ProgramData")
+        );
+        assert_eq!(
+            windows_program_data_root(Some("d:/programdata/")),
+            PathBuf::from(r"d:\ProgramData")
+        );
+        assert_eq!(
+            windows_level3_killswitch_path(Some(r"D:\ProgramData")),
+            PathBuf::from(r"D:\ProgramData\Malo\disable")
+        );
+        // Anything else falls back fail-closed to C:\ProgramData (no user-env redirection).
+        for bad in [
+            None,
+            Some(""),
+            Some("relative"),
+            Some(r"ProgramData"),
+            Some(r"C:ProgramData"),
+            Some(r"C:\ProgramData\Malo"),
+            Some(r"C:\ProgramData\..\evil"),
+            Some(r"C:\Users\alice\AppData\Local"),
+            Some(r"\\server\share\ProgramData"),
+            Some(r"\\?\C:\ProgramData"),
+            Some(r"C:\ProgramData::$DATA"),
+            Some(r"1:\ProgramData"),
+            Some("/ProgramData"),
+        ] {
+            assert_eq!(
+                windows_program_data_root(bad),
+                PathBuf::from(r"C:\ProgramData"),
+                "repli attendu pour {bad:?}"
+            );
+        }
+        assert_eq!(
+            windows_level3_base_dir(Some(r"E:\evil")),
+            PathBuf::from(r"C:\ProgramData\Malo")
+        );
+    }
+
+    #[test]
+    fn windows_system_root_and_openssh_dirs_strict_validation() {
+        assert_eq!(
+            windows_openssh_dir(Some(r"C:\Windows")),
+            PathBuf::from(r"C:\Windows\System32\OpenSSH")
+        );
+        assert_eq!(
+            windows_openssh_dir(Some("f:/WINDOWS")),
+            PathBuf::from(r"f:\Windows\System32\OpenSSH")
+        );
+        for bad in [
+            None,
+            Some(r"C:\Windows\System32"),
+            Some(r"C:\Win"),
+            Some(r"\\?\C:\Windows"),
+            Some(r"C:\Windows::$DATA"),
+        ] {
+            assert_eq!(
+                windows_openssh_dir(bad),
+                PathBuf::from(r"C:\Windows\System32\OpenSSH"),
+                "repli attendu pour {bad:?}"
+            );
+        }
+        assert_eq!(
+            windows_powershell_path(None),
+            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        );
+    }
+
+    #[test]
+    fn trusted_bin_candidates_per_os_flavor() {
+        // Linux: /usr/bin first, then /bin, then /usr/local/bin.
+        assert_eq!(
+            trusted_system_bin_candidates(OsPathFlavor::Linux, "ssh", None),
+            vec![
+                PathBuf::from("/usr/bin/ssh"),
+                PathBuf::from("/bin/ssh"),
+                PathBuf::from("/usr/local/bin/ssh"),
+            ]
+        );
+        // macOS: additionally Homebrew prefix (Apple Silicon + Intel /usr/local).
+        let mac = trusted_system_bin_candidates(OsPathFlavor::MacOs, "ssh-copy-id", None);
+        assert_eq!(mac.first(), Some(&PathBuf::from("/usr/bin/ssh-copy-id")));
+        assert!(mac.contains(&PathBuf::from("/opt/homebrew/bin/ssh-copy-id")));
+        assert!(mac.contains(&PathBuf::from("/usr/local/bin/ssh-copy-id")));
+        // Windows: OpenSSH under the validated %SystemRoot% first, .exe appended.
+        assert_eq!(
+            trusted_system_bin_candidates(OsPathFlavor::Windows, "scp", Some(r"D:\Windows")),
+            vec![
+                PathBuf::from(r"D:\Windows\System32\OpenSSH\scp.exe"),
+                PathBuf::from(r"D:\Windows\System32\scp.exe"),
+            ]
+        );
+        assert_eq!(
+            trusted_system_bin_candidates(OsPathFlavor::Windows, "ssh.exe", None).first(),
+            Some(&PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe"))
+        );
+        // Unsafe bare names never produce candidates (no separators / traversal / option injection).
+        for bad in [
+            "", "../ssh", "a/b", r"a\b", "-rf", ".ssh", "ssh;id", "ssh exe",
+        ] {
+            assert_eq!(
+                trusted_system_bin_candidates(OsPathFlavor::Linux, bad, None),
+                Vec::<PathBuf>::new(),
+                "nom refuse attendu : {bad:?}"
+            );
+            assert_eq!(
+                trusted_system_bin_candidates(OsPathFlavor::Windows, bad, None),
+                Vec::<PathBuf>::new(),
+                "nom refuse attendu (Windows) : {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_trusted_system_bin_uses_priority_and_predicate() {
+        let only_homebrew = |p: &Path| p == Path::new("/opt/homebrew/bin/ssh");
+        assert_eq!(
+            resolve_trusted_system_bin(OsPathFlavor::MacOs, "ssh", None, &only_homebrew),
+            Some(PathBuf::from("/opt/homebrew/bin/ssh"))
+        );
+        let openssh_only = |p: &Path| p == Path::new(r"C:\Windows\System32\OpenSSH\ssh.exe");
+        assert_eq!(
+            resolve_trusted_system_bin(
+                OsPathFlavor::Windows,
+                "ssh",
+                Some(r"C:\attacker\evil"),
+                &openssh_only
+            ),
+            Some(PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe"))
+        );
+        let never = |_: &Path| false;
+        assert_eq!(
+            resolve_trusted_system_bin(OsPathFlavor::Linux, "ssh", None, &never),
+            None
+        );
+        assert_eq!(
+            resolve_trusted_system_bin(OsPathFlavor::Linux, "../ssh", None, &never),
+            None
+        );
+    }
+
+    #[test]
+    fn gui_session_classifiers_per_os() {
+        assert!(windows_has_gui_session(Some("Console"), false));
+        assert!(windows_has_gui_session(Some("RDP-Tcp#0"), false));
+        assert!(!windows_has_gui_session(Some("Services"), false));
+        assert!(!windows_has_gui_session(Some(" services "), false));
+        assert!(!windows_has_gui_session(Some(""), false));
+        assert!(!windows_has_gui_session(None, false));
+        assert!(!windows_has_gui_session(Some("Console"), true));
+
+        assert!(macos_has_gui_session(Some("0x1F6:0:0"), false));
+        assert!(!macos_has_gui_session(Some(""), false));
+        assert!(!macos_has_gui_session(None, false));
+        assert!(!macos_has_gui_session(Some("0x1F6:0:0"), true));
+
+        assert!(linux_has_gui_session(Some("wayland-0"), None));
+        assert!(linux_has_gui_session(None, Some(":0")));
+        assert!(linux_has_gui_session(Some(""), Some(":1")));
+        assert!(!linux_has_gui_session(None, None));
+        assert!(!linux_has_gui_session(Some(""), Some("  ")));
     }
 }

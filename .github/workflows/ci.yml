@@ -73,20 +73,49 @@ jobs:
           if-no-files-found: error
 
   build-test-package:
-    name: Build, Test & Package (${{ matrix.os }})
+    name: Build, Test & Package (${{ matrix.os }} / ${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
+          # Linux natif x86_64
           - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cross: false
             bin_name: malo
             artifact_name: malo-linux-x86_64
+          # Linux natif aarch64 (runner ARM GitHub)
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            cross: false
+            bin_name: malo
+            artifact_name: malo-linux-aarch64
+          # macOS natif Apple Silicon
           - os: macos-latest
+            target: aarch64-apple-darwin
+            cross: false
             bin_name: malo
             artifact_name: malo-macos-arm64
+          # macOS Intel x86_64 : cross-compilé depuis le runner arm64 (aucun runner
+          # Intel maintenu) ; tests exécutés en natif arm64, artefact x86_64 vérifié
+          # par clippy + build (+ exécution Rosetta si disponible sur le runner).
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            cross: true
+            bin_name: malo
+            artifact_name: malo-macos-x86_64
+          # Windows natif x86_64
           - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cross: false
             bin_name: malo.exe
             artifact_name: malo-windows-x86_64
+          # Windows natif aarch64 (runner ARM GitHub)
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            cross: false
+            bin_name: malo.exe
+            artifact_name: malo-windows-aarch64
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -96,6 +125,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -106,42 +136,52 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libfontconfig1-dev
 
-      - name: Run strict Clippy (${{ matrix.os }})
+      - name: Run strict Clippy (${{ matrix.os }} / ${{ matrix.target }})
         run: >
-          cargo clippy --locked --workspace --all-targets --
+          cargo clippy --locked --workspace --all-targets
+          --target ${{ matrix.target }} --
           -D warnings
           -D clippy::unwrap_used
           -D clippy::expect_used
           -D clippy::pedantic
 
-      - name: Run workspace tests
+      # Tests exécutés en natif uniquement : la jambe cross macOS x86_64 est
+      # vérifiée par clippy/build (les tests tournent déjà sur le runner arm64 natif).
+      - name: Run workspace tests (native)
+        if: ${{ !matrix.cross }}
         run: cargo test --locked --workspace
 
       - name: Build release single binary `malo`
-        run: cargo build --release --locked
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Verify single binary (no `malo-gui`) and CLI smoke checks
         shell: bash
         run: |
-          test -f "target/release/${{ matrix.bin_name }}"
-          test ! -e "target/release/malo-gui"
-          test ! -e "target/release/malo-gui.exe"
-          "./target/release/${{ matrix.bin_name }}" --version
-          "./target/release/${{ matrix.bin_name }}" init --dry-run
-          "./target/release/${{ matrix.bin_name }}" doctor || true
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          test -f "$BIN"
+          test ! -e "target/${{ matrix.target }}/release/malo-gui"
+          test ! -e "target/${{ matrix.target }}/release/malo-gui.exe"
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            echo "Cross-compile (${{ matrix.target }}) : exécution seulement via Rosetta si disponible."
+            arch -x86_64 "$BIN" --version || echo "Rosetta x86_64 indisponible sur ce runner (artefact cross vérifié par build ; tests couverts en natif arm64)."
+          else
+            "$BIN" --version
+            "$BIN" init --dry-run
+            "$BIN" doctor || true
+          fi
 
       - name: Inspect Linux binary size and dynamic libraries
         if: runner.os == 'Linux'
         run: |
-          stat -c '%s bytes' target/release/malo
-          ldd target/release/malo
+          stat -c '%s bytes' "target/${{ matrix.target }}/release/malo"
+          ldd "target/${{ matrix.target }}/release/malo"
 
       - name: Package portable archive (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           mkdir -p "dist/${{ matrix.artifact_name }}"
-          cp "target/release/malo" "dist/${{ matrix.artifact_name }}/"
+          cp "target/${{ matrix.target }}/release/malo" "dist/${{ matrix.artifact_name }}/"
           cp "scripts/install.sh" "scripts/uninstall.sh" "dist/${{ matrix.artifact_name }}/"
           chmod 755 "dist/${{ matrix.artifact_name }}/install.sh" "dist/${{ matrix.artifact_name }}/uninstall.sh"
           cp "crates/malo-os/assets/malo-icon-128.png" "dist/${{ matrix.artifact_name }}/malo-icon.png"
@@ -157,8 +197,9 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          BIN="target/${{ matrix.target }}/release/malo"
           mkdir -p "dist/${{ matrix.artifact_name }}"
-          cp "target/release/malo" "dist/${{ matrix.artifact_name }}/"
+          cp "$BIN" "dist/${{ matrix.artifact_name }}/"
           cp "scripts/install.sh" "scripts/uninstall.sh" "dist/${{ matrix.artifact_name }}/"
           chmod 755 "dist/${{ matrix.artifact_name }}/install.sh" "dist/${{ matrix.artifact_name }}/uninstall.sh"
           cp "docs/media/malo-icon.png" "dist/${{ matrix.artifact_name }}/malo-icon.png"
@@ -168,7 +209,7 @@ jobs:
 
           # Native macOS .app bundle hosting the single `malo` binary + Malo.icns icon
           mkdir -p "dist/dmg-root/Malo.app/Contents/MacOS" "dist/dmg-root/Malo.app/Contents/Resources"
-          cp "target/release/malo" "dist/dmg-root/Malo.app/Contents/MacOS/malo"
+          cp "$BIN" "dist/dmg-root/Malo.app/Contents/MacOS/malo"
           chmod 755 "dist/dmg-root/Malo.app/Contents/MacOS/malo"
           mkdir -p "dist/Malo.iconset"
           for sz in 16 32 128 256 512; do
@@ -179,7 +220,10 @@ jobs:
             fi
           done
           iconutil -c icns "dist/Malo.iconset" -o "dist/dmg-root/Malo.app/Contents/Resources/Malo.icns"
-          cat > "dist/dmg-root/Malo.app/Contents/Info.plist" << 'EOF'
+          # Version lue dynamiquement depuis Cargo.toml (jamais codée en dur dans la CI).
+          MALO_VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          [ -n "$MALO_VERSION" ] || { echo "Version introuvable dans Cargo.toml" >&2; exit 1; }
+          cat > "dist/dmg-root/Malo.app/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -199,9 +243,9 @@ jobs:
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.1.0</string>
+            <string>${MALO_VERSION}</string>
             <key>CFBundleVersion</key>
-            <string>0.1.0</string>
+            <string>${MALO_VERSION}</string>
             <key>LSMinimumSystemVersion</key>
             <string>12.0</string>
             <key>NSHighResolutionCapable</key>
@@ -224,14 +268,15 @@ jobs:
         shell: pwsh
         run: |
           $dir = "dist/${{ matrix.artifact_name }}"
+          $bin = "target/${{ matrix.target }}/release/malo.exe"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item "target/release/malo.exe" "$dir/"
-          Copy-Item "scripts/install.ps1" "$dir/"
+          Copy-Item $bin "$dir/"
+          Copy-Item "scripts/install.ps1", "scripts/uninstall.ps1" "$dir/"
           Copy-Item "crates/malo-os/assets/malo-icon-128.png" "$dir/malo-icon.png"
           Copy-Item "LICENSE", "NOTICE", "docs/SPEC.md", "docs/INSTALL_LEVEL3.md" "$dir/"
           New-Item -ItemType File -Force -Path "$dir/.malo-portable" | Out-Null
           tar.exe -a -cf "$dir.zip" -C dist "${{ matrix.artifact_name }}"
-          Copy-Item "target/release/malo.exe" "dist/${{ matrix.artifact_name }}.exe"
+          Copy-Item $bin "dist/${{ matrix.artifact_name }}.exe"
 
           $zipHash = (Get-FileHash -Algorithm SHA256 "$dir.zip").Hash.ToLower()
           [System.IO.File]::WriteAllText("$dir.zip.sha256", "$zipHash  ${{ matrix.artifact_name }}.zip`n")
@@ -280,7 +325,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download all 3-OS release artifacts and CycloneDX SBOM
+      - name: Download all multi-arch release artifacts and CycloneDX SBOM
         uses: actions/download-artifact@v4
         with:
           path: release-assets

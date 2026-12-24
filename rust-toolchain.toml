@@ -1,0 +1,9 @@
+# Toolchain épinglée pour tout le workspace (rustup + CI).
+# Canal stable : cohérent avec le plancher `workspace.package.rust-version = "1.95"`
+# déclaré dans Cargo.toml et avec `dtolnay/rust-toolchain@stable` dans
+# .github/workflows/ci.yml. Le profil minimal n'ajoute que les composants
+# réellement requis par les vérifications du dépôt (fmt + clippy).
+[toolchain]
+channel = "stable"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

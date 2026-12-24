@@ -46,8 +46,17 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::{KillswitchStatus, ProcessInfo};
 
-/// Immutable Level 3 kill-switch path on Windows (`%ProgramData%\Malo\disable`, Admin/SYSTEM DACL).
+/// Default Level 3 kill-switch path on Windows (`%ProgramData%\Malo\disable`, Admin/SYSTEM DACL),
+/// used only when `%ProgramData%` is absent/invalid (strict fallback, see [`level3_killswitch_path`]).
 pub const LEVEL3_KILLSWITCH_PATH: &str = r"C:\ProgramData\Malo\disable";
+
+/// Resolves the Level 3 kill-switch path from `%ProgramData%` with strict validation:
+/// only `<lecteur>:\ProgramData` is accepted, anything else falls back to `C:\ProgramData`.
+/// The parent-directory owner/reparse checks in [`check_killswitch_level3`] remain mandatory.
+#[must_use]
+pub fn level3_killswitch_path() -> std::path::PathBuf {
+    malo_core::paths::windows_level3_killswitch_path(std::env::var("ProgramData").ok().as_deref())
+}
 const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
 const BUILTIN_ADMINS_SID: &str = "S-1-5-32-544";
 const NAMED_PIPE_BUF_BYTES: u32 = 65_536;
@@ -272,12 +281,11 @@ pub fn is_elevated() -> Option<bool> {
 
 #[must_use]
 pub fn has_gui_session() -> bool {
-    std::env::var_os("SESSIONNAME").is_some_and(|v| {
-        let s = v.to_string_lossy();
-        !s.is_empty() && !s.eq_ignore_ascii_case("Services")
-    }) && std::env::var_os("SSH_TTY").is_none()
-        && std::env::var_os("SSH_CONNECTION").is_none()
-        && std::env::var_os("SSH_CLIENT").is_none()
+    let session_name = std::env::var("SESSIONNAME").ok();
+    let ssh_present = std::env::var_os("SSH_TTY").is_some()
+        || std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_CLIENT").is_some();
+    malo_core::paths::windows_has_gui_session(session_name.as_deref(), ssh_present)
 }
 
 /// Queries live Windows process image path via `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`
@@ -593,10 +601,12 @@ fn validate_killswitch_parent_dir(parent: &Path) -> std::result::Result<bool, St
 /// `nNumberOfLinks == 1`, SYSTEM/Admins owner).
 #[must_use]
 pub fn check_killswitch_level3() -> KillswitchStatus {
-    let path = Path::new(LEVEL3_KILLSWITCH_PATH);
+    let owned_path = level3_killswitch_path();
+    let path_str = owned_path.display().to_string();
+    let path = owned_path.as_path();
     let Some(parent) = path.parent() else {
         return KillswitchStatus::TamperedOrInvalid {
-            path: LEVEL3_KILLSWITCH_PATH.to_owned(),
+            path: path_str,
             reason: "chemin kill-switch sans parent".to_owned(),
         };
     };
@@ -605,7 +615,7 @@ pub fn check_killswitch_level3() -> KillswitchStatus {
         Ok(true) => {}
         Err(reason) => {
             return KillswitchStatus::TamperedOrInvalid {
-                path: LEVEL3_KILLSWITCH_PATH.to_owned(),
+                path: path_str,
                 reason,
             };
         }
@@ -621,14 +631,14 @@ pub fn check_killswitch_level3() -> KillswitchStatus {
         }
         Err(err) => {
             return KillswitchStatus::TamperedOrInvalid {
-                path: LEVEL3_KILLSWITCH_PATH.to_owned(),
+                path: path_str,
                 reason: format!("impossible d'ouvrir le kill-switch Windows : {err}"),
             };
         }
     };
     if let Err(err) = verify_handle_regular_and_nlink1(&file, path) {
         return KillswitchStatus::TamperedOrInvalid {
-            path: LEVEL3_KILLSWITCH_PATH.to_owned(),
+            path: path_str,
             reason: err.to_string(),
         };
     }
@@ -636,16 +646,14 @@ pub fn check_killswitch_level3() -> KillswitchStatus {
     let handle = file.as_raw_handle().cast::<c_void>();
     match owner_sid_of_handle(handle, SE_FILE_OBJECT) {
         Ok(sid) if sid == LOCAL_SYSTEM_SID || sid == BUILTIN_ADMINS_SID => {
-            KillswitchStatus::Active {
-                path: LEVEL3_KILLSWITCH_PATH.to_owned(),
-            }
+            KillswitchStatus::Active { path: path_str }
         }
         Ok(sid) => KillswitchStatus::TamperedOrInvalid {
-            path: LEVEL3_KILLSWITCH_PATH.to_owned(),
+            path: path_str,
             reason: format!("propriétaire kill-switch non privilégié ({sid})"),
         },
         Err(err) => KillswitchStatus::TamperedOrInvalid {
-            path: LEVEL3_KILLSWITCH_PATH.to_owned(),
+            path: path_str,
             reason: err.to_string(),
         },
     }
@@ -1193,5 +1201,21 @@ mod tests {
         assert_eq!(b, c);
         assert_eq!(c, d);
         Ok(())
+    }
+
+    #[test]
+    fn level3_killswitch_path_uses_validated_program_data_shape() {
+        // Whatever `%ProgramData%` holds on the CI runner, the resolved path must keep the
+        // canonical `<drive>:\ProgramData\Malo\disable` shape (strict fallback in malo-core).
+        let path = level3_killswitch_path();
+        let text = path.display().to_string().replace('/', "\\");
+        assert!(text.ends_with(r"Malo\disable"), "chemin inattendu : {text}");
+        assert!(
+            text.to_ascii_lowercase()
+                .contains(r"programdata\malo\disable")
+        );
+        let pure =
+            malo_core::paths::windows_level3_killswitch_path(Some(r"C:\evil\..\ProgramData"));
+        assert_eq!(pure.display().to_string(), r"C:\ProgramData\Malo\disable");
     }
 }

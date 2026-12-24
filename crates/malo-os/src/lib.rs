@@ -308,6 +308,79 @@ pub fn current_platform_info() -> PlatformInfo {
     }
 }
 
+fn windows_system_root_env() -> Option<String> {
+    #[cfg(windows)]
+    {
+        std::env::var("SystemRoot").ok()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Candidate absolute paths for an external system binary (`ssh`, `scp`, `ssh-copy-id`, `sudo`, …)
+/// under the trusted system directories of the current platform (never from user `PATH`).
+/// Windows candidates use the strictly validated `%SystemRoot%` (see `malo_core::paths`).
+#[must_use]
+pub fn trusted_system_binary_candidates(name: &str) -> Vec<PathBuf> {
+    let system_root = windows_system_root_env();
+    malo_core::paths::trusted_system_bin_candidates(
+        OsPathFlavor::current(),
+        name,
+        system_root.as_deref(),
+    )
+}
+
+/// Resolves an external system binary to the first trusted-system candidate that exists as an
+/// executable regular file, or `None` when absent (callers fail closed with a clear diagnostic).
+#[must_use]
+pub fn resolve_trusted_system_binary(name: &str) -> Option<PathBuf> {
+    let system_root = windows_system_root_env();
+    malo_core::paths::resolve_trusted_system_bin(
+        OsPathFlavor::current(),
+        name,
+        system_root.as_deref(),
+        &is_executable_regular_file,
+    )
+}
+
+/// Human-readable trusted directory list for diagnostics (never contains user-controlled paths).
+#[must_use]
+pub fn trusted_system_binary_dirs_display() -> String {
+    let system_root = windows_system_root_env();
+    malo_core::paths::trusted_system_bin_dirs(OsPathFlavor::current(), system_root.as_deref())
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` (system root strictly validated).
+#[must_use]
+pub fn windows_powershell_path() -> PathBuf {
+    let system_root = windows_system_root_env();
+    malo_core::paths::windows_powershell_path(system_root.as_deref())
+}
+
 #[cfg(unix)]
 #[must_use]
 pub fn current_euid() -> u32 {
@@ -434,7 +507,10 @@ pub fn resolve_level3_system_paths() -> Result<AppPaths> {
     }
     #[cfg(target_os = "windows")]
     {
-        let base = PathBuf::from(r"C:\ProgramData\Malo");
+        // `%ProgramData%` strictly validated (canonical `<drive>:\ProgramData` only, fail-closed
+        // fallback `C:\ProgramData`) so a user-controlled env var cannot redirect Level 3 paths.
+        let base =
+            malo_core::paths::windows_level3_base_dir(std::env::var("ProgramData").ok().as_deref());
         Ok(AppPaths {
             portable: false,
             config_file: base.join("malo.toml"),
@@ -675,5 +751,44 @@ mod tests {
             assert_eq!(paths.runtime_dir, Path::new("/run/malo"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn trusted_system_binary_candidates_are_absolute_and_never_from_path() {
+        let candidates = trusted_system_binary_candidates("ssh");
+        assert_ne!(candidates.len(), 0);
+        for candidate in &candidates {
+            #[cfg(target_os = "linux")]
+            assert!(candidate.starts_with("/usr/") || candidate.starts_with("/bin/"));
+            #[cfg(target_os = "macos")]
+            assert!(
+                candidate.starts_with("/usr/")
+                    || candidate.starts_with("/bin/")
+                    || candidate.starts_with("/opt/homebrew/")
+            );
+            #[cfg(target_os = "windows")]
+            assert!(candidate.to_string_lossy().contains("System32"));
+            let _ = candidate;
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(candidates.first(), Some(&PathBuf::from("/usr/bin/ssh")));
+        // Unsafe names yield no candidates; unknown binaries never resolve.
+        assert_eq!(
+            trusted_system_binary_candidates("../ssh"),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(trusted_system_binary_candidates(""), Vec::<PathBuf>::new());
+        assert_eq!(
+            resolve_trusted_system_binary("malo-bin-introuvable-xyz"),
+            None
+        );
+        // Displayed trusted dirs mirror the flavor whitelist used for resolution.
+        let display = trusted_system_binary_dirs_display();
+        #[cfg(target_os = "linux")]
+        assert!(display.contains("/usr/bin") && display.contains("/usr/local/bin"));
+        #[cfg(target_os = "macos")]
+        assert!(display.contains("/opt/homebrew/bin"));
+        #[cfg(target_os = "windows")]
+        assert!(display.contains("OpenSSH"));
     }
 }

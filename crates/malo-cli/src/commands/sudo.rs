@@ -275,7 +275,17 @@ fn execute_sudo_blind(ctx: &AppContext, secret_name: &str, command: &[String]) -
     let secret_copy = zeroize::Zeroizing::new(secret.as_str().to_owned());
     let askpass = crate::commands::ssh_askpass::AskpassGuard::start_with_secret(secret)?;
 
-    let mut cmd = Command::new("/usr/bin/sudo");
+    // Trusted-system resolution only (`/usr/bin`, `/bin`, `/usr/local/bin`,
+    // `/opt/homebrew/bin` on macOS) — never the user-controlled `PATH`.
+    // Windows hosts never reach this Unix-only path (see the `not(unix)` stub below:
+    // `sudo exec` is reserved to Linux/macOS/WSL2, Windows elevation goes through UAC).
+    let sudo_bin = malo_os::resolve_trusted_system_binary("sudo").ok_or_else(|| {
+        MaloError::Policy(format!(
+            "binaire `sudo` introuvable dans les répertoires système de confiance ({}) ; `malo sudo exec` est réservé aux systèmes Unix (Linux/macOS/WSL2), installez `sudo` ou utilisez l'élévation native de l'OS",
+            malo_os::trusted_system_binary_dirs_display()
+        ))
+    })?;
+    let mut cmd = Command::new(&sudo_bin);
     cmd.args(["-A", "-k", "--"])
         .args(command)
         .stdin(Stdio::null())
@@ -285,7 +295,7 @@ fn execute_sudo_blind(ctx: &AppContext, secret_name: &str, command: &[String]) -
 
     let output = cmd
         .output()
-        .map_err(|err| MaloError::io("lancement /usr/bin/sudo -A -k", err))?;
+        .map_err(|err| MaloError::io("lancement sudo -A -k", err))?;
     let pairs = [(secret_name, secret_copy.as_str())];
     let (out_bytes, _) = malo_core::vault::scrub_secrets_from_bytes(&output.stdout, &pairs);
     let (err_bytes, _) = malo_core::vault::scrub_secrets_from_bytes(&output.stderr, &pairs);

@@ -11,6 +11,7 @@ use malo_core::error::{MaloError, Result};
 use malo_core::ipc_proto::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalResponse, IPC_PROTOCOL_VERSION,
 };
+use malo_core::paths::OsPathFlavor;
 use malo_core::sanitize::{sanitize_log_field, strip_unsafe_display_chars};
 use malo_core::ssh::{MAX_CALLER_REASON_BYTES, RiskLevel};
 use malo_core::ssh_ops::{
@@ -56,22 +57,37 @@ pub(crate) fn parse_tags_csv(raw: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-pub(crate) fn openssh_bin_path(unix_bin: &str, win_bin: &str) -> std::path::PathBuf {
-    #[cfg(unix)]
-    {
-        let _ = win_bin;
-        std::path::PathBuf::from(unix_bin)
+/// Platform-specific remediation hint shown when an OpenSSH binary cannot be resolved
+/// in trusted system directories (never from user-controlled `PATH`).
+#[must_use]
+pub(crate) fn openssh_install_hint(flavor: OsPathFlavor) -> &'static str {
+    match flavor {
+        OsPathFlavor::Linux => {
+            "installez le client OpenSSH (ex. `sudo apt-get install -y openssh-client`)"
+        }
+        OsPathFlavor::MacOs => {
+            "vérifiez le client système `/usr/bin/ssh` ou installez OpenSSH via Homebrew (`brew install openssh`)"
+        }
+        OsPathFlavor::Windows => {
+            "activez l'optional feature OpenSSH Client (Paramètres > Applications > Fonctionnalités facultatives), livrée sous %SystemRoot%\\System32\\OpenSSH"
+        }
     }
-    #[cfg(windows)]
-    {
-        let _ = unix_bin;
-        std::path::PathBuf::from(win_bin)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (unix_bin, win_bin);
-        std::path::PathBuf::from("ssh")
-    }
+}
+
+/// Resolves an OpenSSH binary (`ssh`, `scp`, `ssh-copy-id`) from trusted system directories
+/// only (`/usr/bin`, `/bin`, `/usr/local/bin`, `/opt/homebrew/bin` on macOS/Linux;
+/// `%SystemRoot%\System32\OpenSSH` then `%SystemRoot%\System32` on Windows).
+///
+/// # Errors
+/// Returns `MaloError::Policy` with the trusted directories and remediation hint when absent.
+pub(crate) fn require_openssh_binary(file_name: &str) -> Result<std::path::PathBuf> {
+    malo_os::resolve_trusted_system_binary(file_name).ok_or_else(|| {
+        MaloError::Policy(format!(
+            "binaire OpenSSH '{file_name}' introuvable dans les répertoires système de confiance ({}) : {}",
+            malo_os::trusted_system_binary_dirs_display(),
+            openssh_install_hint(OsPathFlavor::current())
+        ))
+    })
 }
 
 #[allow(clippy::print_stdout, reason = "sortie CLI `malo ssh host show`")]
@@ -528,12 +544,11 @@ fn block_ssh_op(ctx: &AppContext, label: &str, alias: &str, reason: &str) -> i32
 fn exec_openssh_with_host_secret(
     ctx: &AppContext,
     host_alias: &str,
-    unix_bin: &str,
-    win_bin: &str,
+    file_name: &str,
     argv: &[String],
     err_label: &str,
 ) -> Result<i32> {
-    let bin = openssh_bin_path(unix_bin, win_bin);
+    let bin = require_openssh_binary(file_name)?;
     let mut cmd = Command::new(&bin);
     cmd.args(argv);
     let _askpass = match ctx
@@ -659,7 +674,7 @@ pub fn run_connect(ctx: &AppContext, args: &SshConnectArgs) -> Result<i32> {
 }
 
 fn launch_interactive_ssh(ctx: &AppContext, host: &SshHost, ssh_cmd: &[String]) -> Result<i32> {
-    let bin = openssh_bin_path("/usr/bin/ssh", r"C:\Windows\System32\OpenSSH\ssh.exe");
+    let bin = require_openssh_binary("ssh")?;
     let mut cmd = Command::new(&bin);
     cmd.args(ssh_cmd);
     let _askpass = match host.password_secret.as_deref() {
@@ -865,9 +880,19 @@ struct PingProbe {
     password_secret: Option<String>,
 }
 
-#[allow(clippy::print_stdout, reason = "sortie CLI `malo ssh ping`")]
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "sortie CLI `malo ssh ping`"
+)]
 fn run_ping_probes_parallel(ctx: &AppContext, probes: Vec<PingProbe>) -> i32 {
-    let bin = openssh_bin_path("/usr/bin/ssh", r"C:\Windows\System32\OpenSSH\ssh.exe");
+    let bin = match require_openssh_binary("ssh") {
+        Ok(bin) => bin,
+        Err(err) => {
+            eprintln!("malo ssh ping BLOQUÉ : {}", safe_err(&err));
+            return EXIT_ALERT;
+        }
+    };
     let mut handles = Vec::with_capacity(probes.len());
     let mut pre_failed: Vec<(String, Environment, String, Option<String>)> = Vec::new();
     for p in probes {
@@ -1038,14 +1063,7 @@ pub fn run_cp(ctx: &AppContext, args: &SshCpArgs) -> Result<i32> {
         AuditRisk::Medium,
         &op.summary,
     )?;
-    exec_openssh_with_host_secret(
-        ctx,
-        &op.host_alias,
-        "/usr/bin/scp",
-        r"C:\Windows\System32\OpenSSH\scp.exe",
-        &op.argv,
-        "lancement scp",
-    )
+    exec_openssh_with_host_secret(ctx, &op.host_alias, "scp", &op.argv, "lancement scp")
 }
 
 #[allow(clippy::print_stdout, reason = "sortie CLI dry-run tunnel SSH")]
@@ -1158,8 +1176,7 @@ pub fn run_tunnel(ctx: &AppContext, args: &SshTunnelArgs) -> Result<i32> {
     exec_openssh_with_host_secret(
         ctx,
         &op.host_alias,
-        "/usr/bin/ssh",
-        r"C:\Windows\System32\OpenSSH\ssh.exe",
+        "ssh",
         &op.argv,
         "lancement tunnel OpenSSH",
     )
@@ -1259,8 +1276,7 @@ pub fn run_copy_id(ctx: &AppContext, args: &SshCopyIdArgs) -> Result<i32> {
     exec_openssh_with_host_secret(
         ctx,
         &host.alias,
-        "/usr/bin/ssh-copy-id",
-        r"C:\Windows\System32\OpenSSH\ssh-copy-id.exe",
+        "ssh-copy-id",
         &copy_cmd,
         "lancement ssh-copy-id",
     )
@@ -1377,5 +1393,20 @@ fn handle_simple_mock(
             );
             EXIT_OK
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openssh_install_hint_is_platform_specific() {
+        assert!(openssh_install_hint(OsPathFlavor::Linux).contains("openssh-client"));
+        assert!(openssh_install_hint(OsPathFlavor::MacOs).contains("Homebrew"));
+        assert!(openssh_install_hint(OsPathFlavor::Windows).contains("OpenSSH"));
+        // Unknown bare names can never resolve through the trusted whitelist.
+        assert!(require_openssh_binary("../ssh").is_err());
+        assert!(require_openssh_binary("malo-bin-introuvable-xyz").is_err());
     }
 }
