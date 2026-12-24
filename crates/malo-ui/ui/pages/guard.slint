@@ -1,0 +1,211 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { RuleRow } from "../models.slint";
+import { EmptyState, PageHeader, PrimaryButton, SecondaryButton, TwBadge, TwCard, TwInput, TwSegmented2, TwSwitch } from "../components.slint";
+
+// Page Fichiers & Dossiers — règles de garde (dossiers/globs) + testeur en direct.
+export component GuardPage inherits VerticalLayout {
+    in property <[RuleRow]> guard-rules: [];
+    in-out property <string> guard-search: "";
+    in-out property <string> new-rule-value: "";
+    in-out property <string> new-rule-label: "";
+    in-out property <bool> new-rule-is-glob: false;
+    in-out property <bool> new-rule-strict: true;
+    in-out property <string> rule-test-path: "";
+    in-out property <bool> rule-test-write: false;
+    in property <string> rule-test-verdict: "";
+    in property <int> rule-test-status: 0;
+    callback add-guard-rule(string, string, bool, bool);
+    callback ask-remove-guard-rule(string, string, int);
+    callback test-guard-rule(string, bool);
+    callback search-guards(string);
+    callback shortcut-pressed();
+    callback escape-pressed();
+
+    public function focus-search() {
+        guard-search-input.focus-input();
+    }
+    spacing: 14px;
+
+    PageHeader {
+        icon-name: "folder";
+        title: "Protection Fichiers & Dossiers";
+        subtitle: "Dossiers centralisés et globs de fichiers sensibles (lecture et écriture). Cliquez une règle pour la tester.";
+    }
+
+    TwCard {
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            Text { text: "AJOUTER UNE RÈGLE"; color: Theme.text-muted; font-size: 12px; font-weight: 600; }
+            HorizontalLayout {
+                spacing: 8px;
+                TwInput { shortcut-pressed => { root.focus-search(); } escape-pressed => { root.escape-pressed(); }
+                    text <=> root.new-rule-value;
+                    placeholder: root.new-rule-is-glob ? "Ex. **/.env ou **/site_config.json" : "Ex. /chemin/vers/protégé";
+                    horizontal-stretch: 2;
+                    accepted => {
+                        if (root.new-rule-value != "") {
+                            root.add-guard-rule(root.new-rule-value, root.new-rule-label, root.new-rule-is-glob, root.new-rule-strict);
+                        }
+                    }
+                }
+                TwInput { shortcut-pressed => { root.focus-search(); } escape-pressed => { root.escape-pressed(); }
+                    text <=> root.new-rule-label;
+                    placeholder: "Libellé descriptif";
+                    horizontal-stretch: 1;
+                    accepted => {
+                        if (root.new-rule-value != "") {
+                            root.add-guard-rule(root.new-rule-value, root.new-rule-label, root.new-rule-is-glob, root.new-rule-strict);
+                        }
+                    }
+                }
+                PrimaryButton {
+                    text: "Ajouter";
+                    enabled: root.new-rule-value != "";
+                    clicked => {
+                        root.add-guard-rule(root.new-rule-value, root.new-rule-label, root.new-rule-is-glob, root.new-rule-strict);
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                TwSegmented2 {
+                    opt0: "Dossier";
+                    opt1: "Motif glob";
+                    second-selected <=> root.new-rule-is-glob;
+                }
+                TwSwitch {
+                    label: "Strict (pas de cache TTL)";
+                    checked <=> root.new-rule-strict;
+                }
+            }
+        }
+    }
+
+    TwCard {
+        vertical-stretch: 1;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            guard-search-input := TwInput {
+                text <=> root.guard-search;
+                placeholder: "Rechercher une règle (motif, libellé, type)…";
+                label: "Rechercher une règle";
+                key-hint: "Ctrl+K";
+                edited(q) => { root.search-guards(q); }
+                escape-pressed => { root.guard-search = ""; root.search-guards(""); }
+                shortcut-pressed => { root.focus-search(); }
+            }
+            if root.guard-rules.length == 0: EmptyState {
+                icon-name: "folder";
+                title: root.guard-search != "" ? "Aucun résultat" : "Aucune règle configurée";
+                hint: root.guard-search != "" ? "Aucune règle ne correspond à « " + root.guard-search + " ». Échap efface la recherche." : "Ajoutez un dossier ou un motif glob ci-dessus pour protéger des fichiers sensibles.";
+                vertical-stretch: 1;
+            }
+            if root.guard-rules.length > 0: ListView {
+                vertical-stretch: 1;
+                for rule in root.guard-rules: Rectangle {
+                    height: 43px;
+                    background: rule-ta.has-hover ? Theme.surface-muted : transparent;
+                    border-radius: Theme.radius-sm;
+                    rule-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if (rule.kind == "dossier") {
+                                root.rule-test-path = rule.pattern + "/fichier-test";
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        spacing: 10px;
+                        Rectangle {
+                            width: 72px;
+                            background: transparent;
+                            HorizontalLayout {
+                                alignment: start;
+                                VerticalLayout {
+                                    alignment: center;
+                                    TwBadge {
+                                        max-width: 70px;
+                                        text: rule.kind;
+                                        fg: Theme.accent-fg;
+                                        bg: Theme.accent-bg;
+                                        stroke: Theme.accent-border;
+                                    }
+                                }
+                            }
+                        }
+                        Text { text: rule.pattern; color: Theme.text; font-size: 13px; font-weight: 600; horizontal-stretch: 2; overflow: elide; vertical-alignment: center; }
+                        Text { text: rule.label; color: Theme.text-muted; font-size: 12px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                        Rectangle {
+                            width: 56px;
+                            background: transparent;
+                            HorizontalLayout {
+                                alignment: start;
+                                VerticalLayout {
+                                    alignment: center;
+                                    TwBadge {
+                                        max-width: 54px;
+                                        text: rule.strict ? "strict" : "TTL";
+                                        fg: rule.strict ? Theme.danger-fg : Theme.warning-fg;
+                                        bg: rule.strict ? Theme.danger-bg : Theme.warning-bg;
+                                        stroke: rule.strict ? Theme.danger-border : Theme.warning-border;
+                                    }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            SecondaryButton {
+                                text: "Retirer";
+                                compact: true;
+                                clicked => { root.ask-remove-guard-rule(rule.kind, rule.pattern, rule.index); }
+                            }
+                        }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Theme.border-subtle; }
+                }
+            }
+        }
+    }
+
+    TwCard {
+        VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+            Text { text: "TESTEUR DE RÈGLE EN DIRECT"; color: Theme.text-muted; font-size: 12px; font-weight: 600; }
+            HorizontalLayout {
+                spacing: 8px;
+                TwInput { shortcut-pressed => { root.focus-search(); } escape-pressed => { root.escape-pressed(); }
+                    text <=> root.rule-test-path;
+                    placeholder: "Chemin absolu à tester (ex. /home/dev/.env)";
+                    horizontal-stretch: 1;
+                    accepted => {
+                        if (root.rule-test-path != "") {
+                            root.test-guard-rule(root.rule-test-path, root.rule-test-write);
+                        }
+                    }
+                }
+                TwSegmented2 { opt0: "Lecture"; opt1: "Écriture"; second-selected <=> root.rule-test-write; }
+                PrimaryButton {
+                    text: "Évaluer";
+                    enabled: root.rule-test-path != "";
+                    clicked => { root.test-guard-rule(root.rule-test-path, root.rule-test-write); }
+                }
+            }
+            if root.rule-test-verdict != "": Text {
+                text: root.rule-test-verdict;
+                color: root.rule-test-status == 2 ? Theme.danger-fg
+                    : root.rule-test-status == 1 ? Theme.accent-fg
+                    : Theme.success-fg;
+                font-size: 13px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

@@ -1,0 +1,345 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { HostRow } from "../models.slint";
+import { EmptyState, PageHeader, PrimaryButton, SecondaryButton, TwBadge, TwCard, TwInput, TwSegmented3 } from "../components.slint";
+
+// Page Garde SSH — hôtes déclarés, édition et simulateur anti-obfuscation.
+export component SshPage inherits VerticalLayout {
+    in property <[HostRow]> ssh-hosts: [];
+    in-out property <string> ssh-search: "";
+    in-out property <string> new-host-alias: "";
+    in-out property <int> new-host-env-index: 0;
+    in-out property <string> new-host-user: "";
+    in-out property <string> new-host-addr: "";
+    in-out property <string> new-host-port: "";
+    in-out property <string> new-host-identity: "";
+    in-out property <string> new-host-password: "";
+    in-out property <int> editing-host-index: -1;
+    in-out property <bool> editing-host-has-password: false;
+    in-out property <bool> editing-host-clear-password: false;
+    in-out property <string> sim-host-alias: "";
+    in-out property <string> sim-command: "";
+    in property <string> sim-result: "";
+    in property <bool> sim-blocked: false;
+    callback add-ssh-host(string, string, string, string, string, string, string);
+    callback update-ssh-host(int, string, string, string, string, string, string, bool);
+    callback ask-remove-ssh-host(int, string);
+    callback simulate-ssh(string, string);
+    callback trigger-ssh-host-prompt-demo();
+    callback search-ssh-hosts(string);
+    callback shortcut-pressed();
+    callback escape-pressed();
+
+    public function focus-search() {
+        ssh-search-input.focus-input();
+    }
+    spacing: 14px;
+
+    HorizontalLayout {
+        spacing: 12px;
+        PageHeader {
+            horizontal-stretch: 1;
+            icon-name: "ssh";
+            title: "Garde SSH";
+            subtitle: "Filtre anti-obfuscation exécuté avant tout pop-up. Cliquez un hôte pour le pré-remplir dans le simulateur.";
+        }
+        VerticalLayout {
+            alignment: center;
+            SecondaryButton {
+                text: "Tester pop-up hôte";
+                compact: true;
+                clicked => { root.trigger-ssh-host-prompt-demo(); }
+            }
+        }
+    }
+
+    TwCard {
+        VerticalLayout {
+            padding: 14px;
+            spacing: 9px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.editing-host-index >= 0
+                        ? "MODIFIER L'HÔTE SSH : " + root.new-host-alias
+                        : "DÉCLARER UN HÔTE SSH";
+                    color: root.editing-host-index >= 0 ? Theme.accent-fg : Theme.text-muted;
+                    font-size: 12px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if root.editing-host-index >= 0 && root.editing-host-has-password: SecondaryButton {
+                    text: root.editing-host-clear-password ? "Conserver mdp coffre" : "Retirer mdp coffre";
+                    compact: true;
+                    clicked => {
+                        root.editing-host-clear-password = !root.editing-host-clear-password;
+                        if (root.editing-host-clear-password) {
+                            root.new-host-password = "";
+                        }
+                    }
+                }
+                if root.editing-host-index >= 0: SecondaryButton {
+                    text: "Annuler";
+                    compact: true;
+                    clicked => {
+                        root.editing-host-index = -1;
+                        root.editing-host-has-password = false;
+                        root.editing-host-clear-password = false;
+                        root.new-host-alias = "";
+                        root.new-host-env-index = 0;
+                        root.new-host-user = "";
+                        root.new-host-addr = "";
+                        root.new-host-port = "";
+                        root.new-host-identity = "";
+                        root.new-host-password = "";
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                TwInput { shortcut-pressed => { root.focus-search(); } escape-pressed => { root.escape-pressed(); }
+                    text <=> root.new-host-alias;
+                    placeholder: "Alias (ex. dev-api)";
+                    enabled: root.editing-host-index < 0;
+                    horizontal-stretch: 2;
+                }
+                TwSegmented3 { opt0: "dev"; opt1: "staging"; opt2: "prod"; current-index <=> root.new-host-env-index; }
+                TwInput { shortcut-pressed => { root.focus-search(); } escape-pressed => { root.escape-pressed(); }
+                    text <=> root.new-host-user;
+                    placeholder: "Utilisateur";
+                    horizontal-stretch: 2;
+                }
+                TwInput { shortcut-pressed => { root.focus-search(); } escape-pressed => { root.escape-pressed(); }
+                    text <=> root.new-host-addr;
+                    placeholder: "Hôte / IP (ex. 10.0.0.9)";
+                    horizontal-stretch: 3;
+                }
+                TwInput { shortcut-pressed => { root.focus-search(); } escape-pressed => { root.escape-pressed(); }
+                    text <=> root.new-host-port;
+                    placeholder: "Port (22)";
+                    width: 88px;
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                TwInput { shortcut-pressed => { root.focus-search(); } escape-pressed => { root.escape-pressed(); }
+                    text <=> root.new-host-identity;
+                    placeholder: "Clé SSH (-i, optionnel, ex. ~/.ssh/id_ed25519)";
+                    horizontal-stretch: 2;
+                }
+                TwInput { shortcut-pressed => { root.focus-search(); } escape-pressed => { root.escape-pressed(); }
+                    text <=> root.new-host-password;
+                    input-type: password;
+                    enabled: !(root.editing-host-index >= 0 && root.editing-host-clear-password);
+                    placeholder: root.editing-host-index >= 0
+                        ? (root.editing-host-clear-password
+                            ? "Le mot de passe coffre sera retiré"
+                            : (root.editing-host-has-password
+                                ? "Nouveau mdp (laisser vide = conserver)"
+                                : "Ajouter un mdp coffre (optionnel)"))
+                        : "Mot de passe SSH (optionnel, chiffré dans le coffre)";
+                    horizontal-stretch: 2;
+                    accepted => {
+                        if (root.new-host-alias != "" && root.new-host-addr != "") {
+                            if (root.editing-host-index >= 0) {
+                                root.update-ssh-host(
+                                    root.editing-host-index,
+                                    root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
+                                    root.new-host-user,
+                                    root.new-host-addr,
+                                    root.new-host-port,
+                                    root.new-host-identity,
+                                    root.new-host-password,
+                                    root.editing-host-clear-password
+                                );
+                            } else {
+                                root.add-ssh-host(
+                                    root.new-host-alias,
+                                    root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
+                                    root.new-host-user,
+                                    root.new-host-addr,
+                                    root.new-host-port,
+                                    root.new-host-identity,
+                                    root.new-host-password
+                                );
+                            }
+                            root.new-host-password = "";
+                        }
+                    }
+                }
+                PrimaryButton {
+                    text: root.editing-host-index >= 0 ? "Enregistrer" : "Ajouter";
+                    enabled: root.new-host-alias != "" && root.new-host-addr != "";
+                    clicked => {
+                        if (root.editing-host-index >= 0) {
+                            root.update-ssh-host(
+                                root.editing-host-index,
+                                root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
+                                root.new-host-user,
+                                root.new-host-addr,
+                                root.new-host-port,
+                                root.new-host-identity,
+                                root.new-host-password,
+                                root.editing-host-clear-password
+                            );
+                        } else {
+                            root.add-ssh-host(
+                                root.new-host-alias,
+                                root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
+                                root.new-host-user,
+                                root.new-host-addr,
+                                root.new-host-port,
+                                root.new-host-identity,
+                                root.new-host-password
+                            );
+                        }
+                        root.new-host-password = "";
+                    }
+                }
+            }
+        }
+    }
+
+    TwCard {
+        vertical-stretch: 1;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            ssh-search-input := TwInput {
+                text <=> root.ssh-search;
+                placeholder: "Rechercher un hôte (alias, cible, environnement)…";
+                label: "Rechercher un hôte SSH";
+                key-hint: "Ctrl+K";
+                edited(q) => { root.search-ssh-hosts(q); }
+                escape-pressed => { root.ssh-search = ""; root.search-ssh-hosts(""); }
+                shortcut-pressed => { root.focus-search(); }
+            }
+            if root.ssh-hosts.length == 0: EmptyState {
+                icon-name: "ssh";
+                title: root.ssh-search != "" ? "Aucun résultat" : "Aucun hôte SSH déclaré";
+                hint: root.ssh-search != "" ? "Aucun hôte ne correspond à « " + root.ssh-search + " ». Échap efface la recherche." : "Ajoutez un hôte ci-dessus ou enregistrez-le à la demande lors d'un `malo ssh exec`.";
+                vertical-stretch: 1;
+            }
+            if root.ssh-hosts.length > 0: ListView {
+                vertical-stretch: 1;
+                for host in root.ssh-hosts: Rectangle {
+                    height: 43px;
+                    background: host-ta.has-hover ? Theme.surface-muted : transparent;
+                    border-radius: Theme.radius-sm;
+                    host-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.sim-host-alias = host.alias; }
+                    }
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        spacing: 10px;
+                        Rectangle {
+                            width: 76px;
+                            background: transparent;
+                            HorizontalLayout {
+                                alignment: start;
+                                VerticalLayout {
+                                    alignment: center;
+                                    TwBadge {
+                                        max-width: 74px;
+                                        text: host.environment;
+                                        fg: host.environment == "prod" ? Theme.danger-fg
+                                            : host.environment == "staging" ? Theme.warning-fg
+                                            : Theme.success-fg;
+                                        bg: host.environment == "prod" ? Theme.danger-bg
+                                            : host.environment == "staging" ? Theme.warning-bg
+                                            : Theme.success-bg;
+                                        stroke: host.environment == "prod" ? Theme.danger-border
+                                            : host.environment == "staging" ? Theme.warning-border
+                                            : Theme.success-border;
+                                    }
+                                }
+                            }
+                        }
+                        Text { text: host.alias; color: Theme.text; font-size: 13px; font-weight: 600; horizontal-stretch: 1; min-width: 130px; overflow: elide; vertical-alignment: center; }
+                        Text { text: host.target; color: Theme.text-muted; font-size: 13px; horizontal-stretch: 2; overflow: elide; vertical-alignment: center; }
+                        if host.auth-label != "": VerticalLayout {
+                            alignment: center;
+                            TwBadge {
+                                text: host.auth-label;
+                                fg: Theme.cyan-fg;
+                                bg: Theme.cyan-bg;
+                                stroke: Theme.cyan-border;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                SecondaryButton {
+                                    text: "Modifier";
+                                    compact: true;
+                                    clicked => {
+                                        root.editing-host-index = host.index;
+                                        root.new-host-alias = host.alias;
+                                        root.new-host-env-index = host.environment == "prod" ? 2 : host.environment == "staging" ? 1 : 0;
+                                        root.new-host-user = host.user;
+                                        root.new-host-addr = host.addr;
+                                        root.new-host-port = host.port;
+                                        root.new-host-identity = host.identity-file;
+                                        root.editing-host-has-password = host.has-password;
+                                        root.editing-host-clear-password = false;
+                                        root.new-host-password = "";
+                                    }
+                                }
+                                SecondaryButton { text: "Retirer"; compact: true; clicked => { root.ask-remove-ssh-host(host.index, host.alias); } }
+                            }
+                        }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Theme.border-subtle; }
+                }
+            }
+        }
+    }
+
+    TwCard {
+        VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+            Text { text: "SIMULATEUR ANTI-OBFUSCATION"; color: Theme.text-muted; font-size: 12px; font-weight: 600; }
+            HorizontalLayout {
+                spacing: 8px;
+                TwInput { shortcut-pressed => { root.focus-search(); } escape-pressed => { root.escape-pressed(); }
+                    text <=> root.sim-host-alias;
+                    placeholder: "Alias hôte";
+                    horizontal-stretch: 1;
+                    min-width: 140px;
+                    accepted => {
+                        if (root.sim-host-alias != "" && root.sim-command != "") {
+                            root.simulate-ssh(root.sim-host-alias, root.sim-command);
+                        }
+                    }
+                }
+                TwInput { shortcut-pressed => { root.focus-search(); } escape-pressed => { root.escape-pressed(); }
+                    text <=> root.sim-command;
+                    placeholder: "Ex. uptime ou commande distante à tester";
+                    horizontal-stretch: 3;
+                    accepted => {
+                        if (root.sim-host-alias != "" && root.sim-command != "") {
+                            root.simulate-ssh(root.sim-host-alias, root.sim-command);
+                        }
+                    }
+                }
+                PrimaryButton {
+                    text: "Simuler";
+                    enabled: root.sim-host-alias != "" && root.sim-command != "";
+                    clicked => { root.simulate-ssh(root.sim-host-alias, root.sim-command); }
+                }
+            }
+            if root.sim-result != "": Text {
+                text: root.sim-result;
+                color: root.sim-blocked ? Theme.danger-fg : Theme.success-fg;
+                font-size: 13px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

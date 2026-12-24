@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { MaloIcon } from "mascot.slint";
+import { MaloIcon, MaloStatusIcon } from "mascot.slint";
 
 export component TwCard inherits Rectangle {
     border-radius: Theme.radius-md;
@@ -29,7 +29,7 @@ export component TwBadge inherits Rectangle {
         Text {
             text: root.text;
             color: root.fg;
-            font-size: 11px;
+            font-size: Theme.fs-label;
             font-weight: 600;
             vertical-alignment: center;
             overflow: elide;
@@ -44,8 +44,15 @@ export component TwInput inherits Rectangle {
     in property <string> key-hint: "";
     in property <InputType> input-type: InputType.text;
     in property <bool> enabled: true;
+    in property <string> label: "";
     callback accepted();
     callback edited(string);
+    callback escape-pressed();
+    callback shortcut-pressed();
+
+    public function focus-input() {
+        ti.focus();
+    }
 
     height: 38px;
     min-width: 64px;
@@ -55,6 +62,9 @@ export component TwInput inherits Rectangle {
     border-color: ti.has-focus ? Theme.ring : (hover.has-hover ? Theme.border-strong : Theme.border-input);
     clip: true;
     forward-focus: ti;
+    accessible-role: text-input;
+    accessible-label: root.label != "" ? root.label : root.placeholder;
+    accessible-enabled: root.enabled;
 
     hover := TouchArea {
         enabled: root.enabled;
@@ -65,7 +75,7 @@ export component TwInput inherits Rectangle {
     if root.text == "" && root.placeholder != "": Text {
         x: 12px;
         y: 0px;
-        width: parent.width - (root.key-hint != "" ? 60px : 24px);
+        width: parent.width - (root.key-hint != "" ? 68px : 24px);
         height: parent.height;
         text: root.placeholder;
         color: Theme.placeholder;
@@ -77,7 +87,7 @@ export component TwInput inherits Rectangle {
     ti := TextInput {
         x: 12px;
         y: 0px;
-        width: parent.width - (root.key-hint != "" ? 60px : 24px);
+        width: parent.width - (root.key-hint != "" ? 68px : 24px);
         height: parent.height;
         text <=> root.text;
         input-type: root.input-type;
@@ -88,14 +98,26 @@ export component TwInput inherits Rectangle {
         font-size: 13px;
         single-line: true;
         vertical-alignment: center;
+        accessible-role: none;
         accepted => { root.accepted(); }
         edited => { root.edited(self.text); }
+        key-pressed(event) => {
+            if (event.modifiers.control && (event.text == "k" || event.text == "K")) {
+                root.shortcut-pressed();
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                root.escape-pressed();
+                return accept;
+            }
+            return reject;
+        }
     }
 
     if root.key-hint != "": Rectangle {
-        x: parent.width - 42px;
+        x: parent.width - 62px;
         y: 8px;
-        width: 34px;
+        width: 54px;
         height: 22px;
         border-radius: 5px;
         background: Theme.surface-muted;
@@ -106,7 +128,7 @@ export component TwInput inherits Rectangle {
             height: 100%;
             text: root.key-hint;
             color: Theme.text-muted;
-            font-size: 10.5px;
+            font-size: Theme.fs-label;
             font-weight: 600;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -505,7 +527,7 @@ export component TwSwitch inherits Rectangle {
         Text {
             text: root.label;
             color: Theme.text-secondary;
-            font-size: 12.5px;
+            font-size: Theme.fs-body;
             font-weight: 500;
             vertical-alignment: center;
         }
@@ -516,6 +538,7 @@ export component NavItem inherits Rectangle {
     in property <string> label;
     in property <string> icon-name: "dashboard";
     in property <bool> active: false;
+    in property <bool> compact: false;
     callback clicked();
 
     height: 36px;
@@ -554,10 +577,10 @@ export component NavItem inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 10px;
+        padding-left: root.compact ? 0px : 12px;
+        padding-right: root.compact ? 0px : 10px;
         spacing: 10px;
-        alignment: start;
+        alignment: root.compact ? center : start;
 
         VerticalLayout {
             alignment: center;
@@ -568,7 +591,7 @@ export component NavItem inherits Rectangle {
             }
         }
 
-        Text {
+        if !root.compact: Text {
             text: root.label;
             color: root.active ? Theme.text : Theme.text-secondary;
             font-size: 13px;
@@ -619,7 +642,7 @@ export component PageHeader inherits HorizontalLayout {
         Text {
             text: root.subtitle;
             color: Theme.text-muted;
-            font-size: 12.5px;
+            font-size: Theme.fs-body;
             wrap: word-wrap;
         }
     }
@@ -716,5 +739,171 @@ export component WslTitleBar inherits Rectangle {
         width: parent.width;
         height: 1px;
         background: Theme.border-subtle;
+    }
+}
+
+// État vide guidé : icône, titre, explication et action optionnelle unique.
+// Utilisé quand une liste ne contient aucune donnée (ou aucun résultat de recherche).
+export component EmptyState inherits VerticalLayout {
+    in property <string> icon-name: "shield";
+    in property <string> title: "";
+    in property <string> hint: "";
+    in property <string> action-text: "";
+    callback action-clicked();
+
+    spacing: Theme.space-md;
+    alignment: center;
+
+    VerticalLayout {
+        alignment: center;
+        spacing: Theme.space-sm;
+        HorizontalLayout {
+            alignment: center;
+            MaloStatusIcon {
+                state: "calm";
+                box-size: 48px;
+            }
+        }
+        if root.title != "": Text {
+            text: root.title;
+            color: Theme.text-secondary;
+            font-size: Theme.fs-body-lg;
+            font-weight: 600;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if root.hint != "": Text {
+            text: root.hint;
+            color: Theme.text-muted;
+            font-size: Theme.fs-body;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if root.action-text != "": HorizontalLayout {
+            alignment: center;
+            PrimaryButton {
+                text: root.action-text;
+                compact: true;
+                clicked => { root.action-clicked(); }
+            }
+        }
+    }
+}
+
+// Modale de confirmation dédiée aux actions destructrices (suppression règle/hôte/secret,
+// activation de niveau). Refus par défaut : Échap = annuler, bouton Annuler toujours visible,
+// la confirmation destructive exige un clic explicite sur le bouton danger.
+export component ConfirmDialog inherits Rectangle {
+    in property <bool> shown: false;
+    in property <string> title: "";
+    in property <string> message: "";
+    in property <string> confirm-text: "Confirmer";
+    in property <string> cancel-text: "Annuler";
+    callback confirmed();
+    callback cancelled();
+
+    background: transparent;
+
+    public function focus-dialog() {
+        dialog-fs.focus();
+    }
+
+    changed shown => {
+        if (root.shown) {
+            dialog-fs.focus();
+        }
+    }
+
+    dialog-fs := FocusScope {
+        enabled: root.shown;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancelled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if root.shown: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: Theme.scrim;
+        accessible-role: groupbox;
+        accessible-label: root.title;
+
+        TouchArea {
+            clicked => { root.cancelled(); }
+        }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(460px, parent.width - 32px);
+            border-radius: Theme.radius-lg;
+            background: Theme.elevated;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            clip: true;
+
+            // Avale les clics sur la carte pour ne pas déclencher l'annulation du fond.
+            TouchArea { }
+
+            VerticalLayout {
+                padding: Theme.space-lg;
+                spacing: Theme.space-md;
+
+                HorizontalLayout {
+                    spacing: Theme.space-md;
+                    VerticalLayout {
+                        alignment: center;
+                        MaloStatusIcon {
+                            state: "alert";
+                            box-size: 40px;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: Theme.space-xs;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: root.title;
+                            color: Theme.text;
+                            font-size: Theme.fs-title;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: root.message;
+                            color: Theme.text-secondary;
+                            font-size: Theme.fs-body;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: Theme.space-sm;
+                    SecondaryButton {
+                        text: root.cancel-text;
+                        clicked => { root.cancelled(); }
+                    }
+                    DangerButton {
+                        text: root.confirm-text;
+                        clicked => { root.confirmed(); }
+                    }
+                }
+
+                Text {
+                    text: "Échap pour annuler — aucune suppression automatique.";
+                    color: Theme.text-muted;
+                    font-size: Theme.fs-label;
+                    horizontal-alignment: right;
+                }
+            }
+        }
     }
 }

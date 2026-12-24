@@ -1,70 +1,23 @@
-import { ScrollView, Palette } from "std-widgets.slint";
+import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { MaloBrandMark, MaloIcon, MaloStatusIcon } from "mascot.slint";
+import { MaloBrandMark, MaloIcon } from "mascot.slint";
 import {
+    ConfirmDialog,
     NavItem,
-    PageHeader,
-    PrimaryButton,
     SecondaryButton,
     TwBadge,
-    TwCard,
-    TwInput,
-    TwSegmented2,
-    TwSegmented3,
-    TwSegmented4,
-    TwSwitch,
     WslTitleBar,
 } from "components.slint";
+import { AccueilPage } from "pages/accueil.slint";
+import { AuditPage } from "pages/audit.slint";
+import { GovPage } from "pages/gov.slint";
+import { GuardPage } from "pages/guard.slint";
+import { SettingsPage } from "pages/settings.slint";
+import { SshPage } from "pages/ssh.slint";
+import { VaultPage } from "pages/vault.slint";
 export { ApprovalPopupWindow, SecretPromptWindow, SshHostPromptWindow } from "popup.slint";
-
-export struct RuleRow {
-    index: int,
-    kind: string,
-    pattern: string,
-    label: string,
-    strict: bool,
-}
-
-export struct HostRow {
-    index: int,
-    alias: string,
-    environment: string,
-    target: string,
-    auth-label: string,
-    user: string,
-    addr: string,
-    port: string,
-    identity-file: string,
-    has-password: bool,
-}
-
-export struct SecretRow {
-    name: string,
-    kind: string,
-    kind-index: int,
-    env-var: string,
-    description: string,
-    fingerprint: string,
-    use-count: int,
-}
-
-export struct AuditRow {
-    seq: string,
-    time: string,
-    category: string,
-    decision: string,
-    risk: string,
-    target: string,
-    detail: string,
-}
-
-export struct FindingRow {
-    severity: string,
-    rule-id: string,
-    location: string,
-    message: string,
-    fingerprint: string,
-}
+import { AuditRow, FindingRow, HostRow, RuleRow, SecretRow } from "models.slint";
+export { AuditRow, FindingRow, HostRow, RuleRow, SecretRow } from "models.slint";
 
 export component MaloMainWindow inherits Window {
     in-out property <int> current-page: 0;
@@ -76,6 +29,19 @@ export component MaloMainWindow inherits Window {
     changed dark-mode => {
         Theme.dark-mode = root.dark-mode;
     }
+
+    // Sidebar repliable (mode étendu / icônes compact) + auto-compact sous 940px de large.
+    // Largeur fenêtre lue via propriété intermédiaire + handler `changed` pour éviter
+    // les boucles de binding layout<->root.width dépréciées dans Slint 1.19.
+    property <length> win-width: root.width;
+    changed win-width => {
+        root.compact-auto = root.win-width < 940px;
+        root.narrow-window = root.win-width < 1000px;
+    }
+    property <bool> compact-auto: false;
+    property <bool> narrow-window: false;
+    in-out property <bool> sidebar-collapsed: false;
+    property <bool> compact-sidebar: root.sidebar-collapsed || root.compact-auto;
 
     // Overview state
     in property <string> mascot-state: "calm";
@@ -90,9 +56,21 @@ export component MaloMainWindow inherits Window {
     in property <bool> audit-ok: true;
     in property <int> rules-count: 0;
     in property <int> vault-count: 0;
+    in property <int> hosts-count: 0;
     in-out property <string> status-banner: "";
+    // 0 = info, 1 = succès, 2 = avertissement, 3 = erreur (alimenté par flash() côté Rust).
+    in-out property <int> status-kind: 0;
+    changed status-banner => {
+        toast-timer.running = root.status-banner != "";
+    }
     in property <string> platform-summary: "";
     in property <[AuditRow]> recent-audit-rows: [];
+
+    // Recherche temps réel (filtrage côté contrôleur sur les modèles affichés)
+    in-out property <string> guard-search: "";
+    in-out property <string> ssh-search: "";
+    in-out property <string> vault-search: "";
+    in-out property <string> audit-search: "";
 
     // Guard page (Page 1)
     in property <[RuleRow]> guard-rules: [];
@@ -155,10 +133,24 @@ export component MaloMainWindow inherits Window {
     in-out property <bool> allow-sudo-approved: false;
     in-out property <string> sudo-secret-input: "";
 
+    // Modale de confirmation des actions destructrices (1=règle, 2=hôte, 3=secret, 4=niveau)
+    in-out property <bool> confirm-visible: false;
+    in-out property <int> confirm-kind: 0;
+    in-out property <string> confirm-title: "";
+    in-out property <string> confirm-message: "";
+    in-out property <string> confirm-rule-kind: "";
+    in-out property <string> confirm-rule-pattern: "";
+    in-out property <int> confirm-rule-index: -1;
+    in-out property <int> confirm-host-index: -1;
+    in-out property <string> confirm-host-alias: "";
+    in-out property <string> confirm-secret-name: "";
+    in-out property <int> confirm-level: -1;
+
     // Callbacks wired to Rust controller
     callback add-guard-rule(string, string, bool, bool);
     callback remove-guard-rule(string, int);
     callback test-guard-rule(string, bool);
+    callback search-guards(string);
     // (alias, env, user, host, port, identity_file, ssh_password)
     callback add-ssh-host(string, string, string, string, string, string, string);
     // (index, env, user, host, port, identity_file, new_ssh_password, clear_password)
@@ -166,15 +158,18 @@ export component MaloMainWindow inherits Window {
     callback remove-ssh-host(int);
     callback simulate-ssh(string, string);
     callback trigger-ssh-host-prompt-demo();
+    callback search-ssh-hosts(string);
     callback save-vault-secret(string, string, string, string, string);
     callback remove-vault-secret(string);
     callback trigger-secret-prompt-demo();
+    callback search-vault(string);
     callback preview-init(string, bool);
     callback apply-init(string, bool);
     callback run-check(string);
     callback filter-audit(string);
     callback verify-audit();
     callback export-audit(string);
+    callback search-audit(string);
     callback preview-level(int);
     callback apply-level(int);
     callback save-timeout(string);
@@ -193,13 +188,22 @@ export component MaloMainWindow inherits Window {
     icon: @image-url("../assets/malo-icon-64.png");
     preferred-width: 1140px;
     preferred-height: 740px;
-    min-width: 980px;
-    min-height: 640px;
+    min-width: 820px;
+    min-height: 560px;
     background: Theme.bg;
 
     init => {
         root.dark-mode = Palette.color-scheme != ColorScheme.light;
         Theme.dark-mode = root.dark-mode;
+        root.compact-auto = root.width < 940px;
+        root.narrow-window = root.width < 1000px;
+    }
+
+    // Fermeture automatique des toasts après 6 s (fermeture manuelle toujours possible).
+    toast-timer := Timer {
+        interval: 6000ms;
+        running: false;
+        triggered => { root.status-banner = ""; }
     }
 
     VerticalLayout {
@@ -214,24 +218,43 @@ export component MaloMainWindow inherits Window {
             vertical-stretch: 1;
             spacing: 0px;
 
-        // Sidebar rail (widened to 248px so active bold labels never elide)
+        // Sidebar adaptative : 248px étendue, 68px icônes compact (repli manuel ou < 940px).
         Rectangle {
-            width: 248px;
+            width: root.compact-sidebar ? 68px : 248px;
             background: Theme.sidebar-bg;
 
             VerticalLayout {
                 padding: 14px;
                 spacing: 4px;
 
-                // Brand header
+                // Brand header (+ pastille d'état bouclier visible même en mode compact)
                 HorizontalLayout {
                     spacing: 10px;
                     padding-bottom: 14px;
                     VerticalLayout {
                         alignment: center;
-                        MaloBrandMark { box-size: 32px; }
+                        Rectangle {
+                            width: 32px;
+                            height: 32px;
+                            MaloBrandMark { box-size: 32px; }
+                            if root.compact-sidebar: Rectangle {
+                                x: 23px;
+                                y: 23px;
+                                width: 9px;
+                                height: 9px;
+                                border-radius: 4.5px;
+                                background: root.system-shield-state == "active" ? Theme.success-fg
+                                    : root.system-shield-state == "invalid" ? Theme.danger-fg
+                                    : root.system-shield-state == "stopped" || root.system-shield-state == "restricted" ? Theme.warning-fg
+                                    : Theme.text-muted;
+                                border-width: 1.5px;
+                                border-color: Theme.sidebar-bg;
+                                accessible-role: groupbox;
+                                accessible-label: "Bouclier système : " + root.system-shield-badge;
+                            }
+                        }
                     }
-                    VerticalLayout {
+                    if !root.compact-sidebar: VerticalLayout {
                         alignment: center;
                         spacing: 3px;
                         horizontal-stretch: 1;
@@ -267,36 +290,59 @@ export component MaloMainWindow inherits Window {
 
                 Rectangle { height: 6px; background: transparent; }
 
-                NavItem { label: "Accueil"; icon-name: "dashboard"; active: root.current-page == 0; clicked => { root.current-page = 0; } }
-                NavItem { label: "Fichiers & Dossiers"; icon-name: "folder"; active: root.current-page == 1; clicked => { root.current-page = 1; } }
-                NavItem { label: "Garde SSH"; icon-name: "ssh"; active: root.current-page == 2; clicked => { root.current-page = 2; } }
-                NavItem { label: "Coffre Secrets"; icon-name: "vault"; active: root.current-page == 3; clicked => { root.current-page = 3; } }
-                NavItem { label: "Gouvernance Dépôts"; icon-name: "git"; active: root.current-page == 4; clicked => { root.current-page = 4; } }
-                NavItem { label: "Journal d'Audit"; icon-name: "audit"; active: root.current-page == 5; clicked => { root.current-page = 5; } }
-                NavItem { label: "Paramètres & Niveaux"; icon-name: "settings"; active: root.current-page == 6; clicked => { root.current-page = 6; } }
+                NavItem { label: "Accueil"; icon-name: "dashboard"; compact: root.compact-sidebar; active: root.current-page == 0; clicked => { root.current-page = 0; } }
+                NavItem { label: "Fichiers & Dossiers"; icon-name: "folder"; compact: root.compact-sidebar; active: root.current-page == 1; clicked => { root.current-page = 1; } }
+                NavItem { label: "Garde SSH"; icon-name: "ssh"; compact: root.compact-sidebar; active: root.current-page == 2; clicked => { root.current-page = 2; } }
+                NavItem { label: "Coffre Secrets"; icon-name: "vault"; compact: root.compact-sidebar; active: root.current-page == 3; clicked => { root.current-page = 3; } }
+                NavItem { label: "Gouvernance Dépôts"; icon-name: "git"; compact: root.compact-sidebar; active: root.current-page == 4; clicked => { root.current-page = 4; } }
+                NavItem { label: "Journal d'Audit"; icon-name: "audit"; compact: root.compact-sidebar; active: root.current-page == 5; clicked => { root.current-page = 5; } }
+                NavItem { label: "Paramètres & Niveaux"; icon-name: "settings"; compact: root.compact-sidebar; active: root.current-page == 6; clicked => { root.current-page = 6; } }
 
                 Rectangle { vertical-stretch: 1; background: transparent; }
 
-                // Storage mode card
-                Rectangle {
+                // Statut bouclier/démon + mode de stockage (mode étendu uniquement)
+                if !root.compact-sidebar: Rectangle {
                     border-radius: Theme.radius-sm;
                     background: Theme.surface-well;
                     border-width: 1px;
                     border-color: Theme.border-subtle;
                     VerticalLayout {
                         padding: 10px;
-                        spacing: 2px;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 7px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 9px;
+                                    height: 9px;
+                                    border-radius: 4.5px;
+                                    background: root.system-shield-state == "active" ? Theme.success-fg
+                                        : root.system-shield-state == "invalid" ? Theme.danger-fg
+                                        : root.system-shield-state == "stopped" || root.system-shield-state == "restricted" ? Theme.warning-fg
+                                        : Theme.text-muted;
+                                }
+                            }
+                            Text {
+                                text: "Bouclier N3 : " + root.system-shield-badge;
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                font-weight: 600;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                        }
                         Text {
                             text: root.mode-label;
                             color: Theme.text;
-                            font-size: 11.5px;
+                            font-size: 12px;
                             font-weight: 600;
                             overflow: elide;
                         }
                         Text {
                             text: "Déterministe · 0 IA · 0 TCP";
                             color: Theme.text-muted;
-                            font-size: 10.5px;
+                            font-size: 12px;
                             overflow: elide;
                         }
                     }
@@ -304,7 +350,57 @@ export component MaloMainWindow inherits Window {
 
                 Rectangle { height: 6px; background: transparent; }
 
-                // Theme toggle with icon
+                // Bascule sidebar repliée/dépliée (accessible au clavier)
+                Rectangle {
+                    height: 34px;
+                    border-radius: Theme.radius-sm;
+                    background: collapse-ta.has-hover ? Theme.surface-muted : Theme.surface;
+                    border-width: collapse-fs.has-focus ? 2px : 1px;
+                    border-color: collapse-fs.has-focus ? Theme.ring : Theme.border-input;
+                    accessible-role: button;
+                    accessible-label: root.sidebar-collapsed ? "Déplier le panneau latéral" : "Replier le panneau latéral";
+                    forward-focus: collapse-fs;
+
+                    collapse-fs := FocusScope {
+                        key-pressed(event) => {
+                            if (event.text == Key.Return || event.text == " ") {
+                                root.sidebar-collapsed = !root.sidebar-collapsed;
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+
+                    collapse-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.sidebar-collapsed = !root.sidebar-collapsed; }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        alignment: center;
+                        Text {
+                            text: root.compact-sidebar ? "»" : "«";
+                            color: Theme.text;
+                            font-size: 14px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        if !root.compact-sidebar: Text {
+                            text: "Replier";
+                            color: Theme.text;
+                            font-size: 13px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle { height: 6px; background: transparent; }
+
+                // Theme toggle with icon (accessible en 1 clic, icône seule en mode compact)
                 Rectangle {
                     height: 34px;
                     border-radius: Theme.radius-sm;
@@ -347,10 +443,10 @@ export component MaloMainWindow inherits Window {
                                 tint: Theme.text;
                             }
                         }
-                        Text {
+                        if !root.compact-sidebar: Text {
                             text: root.dark-mode ? "Mode clair" : "Mode sombre";
                             color: Theme.text;
-                            font-size: 12.5px;
+                            font-size: 13px;
                             font-weight: 500;
                             vertical-alignment: center;
                         }
@@ -370,25 +466,209 @@ export component MaloMainWindow inherits Window {
             horizontal-stretch: 1;
             background: Theme.bg;
             VerticalLayout {
-                padding: 24px;
+                padding: root.narrow-window ? 16px : 24px;
                 spacing: 16px;
 
-            // Dismissible status banner
+            if root.current-page == 0: AccueilPage {
+                vertical-stretch: 1;
+                current-page <=> root.current-page;
+                mascot-state: root.mascot-state;
+                security-level: root.security-level;
+                level-label: root.level-label;
+                system-shield-state: root.system-shield-state;
+                system-shield-badge: root.system-shield-badge;
+                audit-status-label: root.audit-status-label;
+                audit-ok: root.audit-ok;
+                rules-count: root.rules-count;
+                vault-count: root.vault-count;
+                hosts-count: root.hosts-count;
+                platform-summary: root.platform-summary;
+                recent-audit-rows: root.recent-audit-rows;
+                verify-audit => { root.verify-audit(); }
+                trigger-popup-demo => { root.trigger-popup-demo(); }
+            }
+
+            if root.current-page == 1: GuardPage {
+                vertical-stretch: 1;
+                guard-rules: root.guard-rules;
+                guard-search <=> root.guard-search;
+                new-rule-value <=> root.new-rule-value;
+                new-rule-label <=> root.new-rule-label;
+                new-rule-is-glob <=> root.new-rule-is-glob;
+                new-rule-strict <=> root.new-rule-strict;
+                rule-test-path <=> root.rule-test-path;
+                rule-test-write <=> root.rule-test-write;
+                rule-test-verdict: root.rule-test-verdict;
+                rule-test-status: root.rule-test-status;
+                add-guard-rule(v1, v2, v3, v4) => { root.add-guard-rule(v1, v2, v3, v4); }
+                test-guard-rule(v1, v2) => { root.test-guard-rule(v1, v2); }
+                search-guards(q) => { root.search-guards(q); }
+                escape-pressed => { root.confirm-visible = false; }
+                ask-remove-guard-rule(kind, pattern, idx) => {
+                    root.confirm-kind = 1;
+                    root.confirm-rule-kind = kind;
+                    root.confirm-rule-pattern = pattern;
+                    root.confirm-rule-index = idx;
+                    root.confirm-title = "Retirer cette règle ?";
+                    root.confirm-message = "La règle " + kind + " « " + pattern + " » ne protégera plus les fichiers correspondants. Suppression immédiate et définitive.";
+                    root.confirm-visible = true;
+                    confirm-dialog.focus-dialog();
+                }
+            }
+
+            if root.current-page == 2: SshPage {
+                vertical-stretch: 1;
+                ssh-hosts: root.ssh-hosts;
+                ssh-search <=> root.ssh-search;
+                new-host-alias <=> root.new-host-alias;
+                new-host-env-index <=> root.new-host-env-index;
+                new-host-user <=> root.new-host-user;
+                new-host-addr <=> root.new-host-addr;
+                new-host-port <=> root.new-host-port;
+                new-host-identity <=> root.new-host-identity;
+                new-host-password <=> root.new-host-password;
+                editing-host-index <=> root.editing-host-index;
+                editing-host-has-password <=> root.editing-host-has-password;
+                editing-host-clear-password <=> root.editing-host-clear-password;
+                sim-host-alias <=> root.sim-host-alias;
+                sim-command <=> root.sim-command;
+                sim-result: root.sim-result;
+                sim-blocked: root.sim-blocked;
+                add-ssh-host(v1, v2, v3, v4, v5, v6, v7) => { root.add-ssh-host(v1, v2, v3, v4, v5, v6, v7); }
+                update-ssh-host(v1, v2, v3, v4, v5, v6, v7, v8) => { root.update-ssh-host(v1, v2, v3, v4, v5, v6, v7, v8); }
+                simulate-ssh(v1, v2) => { root.simulate-ssh(v1, v2); }
+                trigger-ssh-host-prompt-demo => { root.trigger-ssh-host-prompt-demo(); }
+                search-ssh-hosts(q) => { root.search-ssh-hosts(q); }
+                escape-pressed => { root.confirm-visible = false; }
+                ask-remove-ssh-host(idx, alias) => {
+                    root.confirm-kind = 2;
+                    root.confirm-host-index = idx;
+                    root.confirm-host-alias = alias;
+                    root.confirm-title = "Retirer cet hôte SSH ?";
+                    root.confirm-message = "L'hôte « " + alias + " » sera supprimé de la configuration. Les accès SSH déjà établis ne sont pas affectés, mais toute future commande `malo ssh exec --host " + alias + "` échouera.";
+                    root.confirm-visible = true;
+                    confirm-dialog.focus-dialog();
+                }
+            }
+
+            if root.current-page == 3: VaultPage {
+                vertical-stretch: 1;
+                vault-secrets: root.vault-secrets;
+                vault-search <=> root.vault-search;
+                new-secret-name <=> root.new-secret-name;
+                new-secret-kind-index <=> root.new-secret-kind-index;
+                new-secret-env-var <=> root.new-secret-env-var;
+                new-secret-desc <=> root.new-secret-desc;
+                new-secret-value <=> root.new-secret-value;
+                save-vault-secret(v1, v2, v3, v4, v5) => { root.save-vault-secret(v1, v2, v3, v4, v5); }
+                trigger-secret-prompt-demo => { root.trigger-secret-prompt-demo(); }
+                search-vault(q) => { root.search-vault(q); }
+                escape-pressed => { root.confirm-visible = false; }
+                ask-remove-vault-secret(name) => {
+                    root.confirm-kind = 3;
+                    root.confirm-secret-name = name;
+                    root.confirm-title = "Supprimer ce secret ?";
+                    root.confirm-message = "Le secret « " + name + " » sera définitivement supprimé du coffre chiffré. Toute injection aveugle `malo vault exec --secret " + name + "` échouera ensuite. La valeur ne peut pas être restaurée.";
+                    root.confirm-visible = true;
+                    confirm-dialog.focus-dialog();
+                }
+            }
+
+            if root.current-page == 4: GovPage {
+                vertical-stretch: 1;
+                repo-path <=> root.repo-path;
+                init-strict <=> root.init-strict;
+                gov-summary: root.gov-summary;
+                gov-summary-level: root.gov-summary-level;
+                check-findings: root.check-findings;
+                preview-init(v1, v2) => { root.preview-init(v1, v2); }
+                apply-init(v1, v2) => { root.apply-init(v1, v2); }
+                run-check(v1) => { root.run-check(v1); }
+            }
+
+            if root.current-page == 5: AuditPage {
+                vertical-stretch: 1;
+                audit-filter <=> root.audit-filter;
+                audit-search <=> root.audit-search;
+                audit-rows: root.audit-rows;
+                audit-status-label: root.audit-status-label;
+                audit-ok: root.audit-ok;
+                audit-export-msg: root.audit-export-msg;
+                audit-export-error: root.audit-export-error;
+                filter-audit(v1) => { root.filter-audit(v1); }
+                verify-audit => { root.verify-audit(); }
+                export-audit(v1) => { root.export-audit(v1); }
+                search-audit(q) => { root.search-audit(q); }
+                escape-pressed => { root.confirm-visible = false; }
+            }
+
+            if root.current-page == 6: SettingsPage {
+                vertical-stretch: 1;
+                security-level: root.security-level;
+                system-shield-state: root.system-shield-state;
+                system-shield-badge: root.system-shield-badge;
+                system-shield-summary: root.system-shield-summary;
+                system-shield-detail: root.system-shield-detail;
+                selected-preview-level: root.selected-preview-level;
+                level-preview-text: root.level-preview-text;
+                timeout-input <=> root.timeout-input;
+                notify-before-popup <=> root.notify-before-popup;
+                allow-prod-approved <=> root.allow-prod-approved;
+                allow-raw-approved <=> root.allow-raw-approved;
+                allow-sudo-approved <=> root.allow-sudo-approved;
+                sudo-secret-input <=> root.sudo-secret-input;
+                preview-level(v1) => { root.preview-level(v1); }
+                apply-level(v1) => { root.apply-level(v1); }
+                save-timeout(v1) => { root.save-timeout(v1); }
+                toggle-notify-before-popup(v1) => { root.toggle-notify-before-popup(v1); }
+                toggle-allow-prod-approved(v1) => { root.toggle-allow-prod-approved(v1); }
+                toggle-allow-raw-approved(v1) => { root.toggle-allow-raw-approved(v1); }
+                toggle-allow-sudo-approved(v1) => { root.toggle-allow-sudo-approved(v1); }
+                save-sudo-secret-name(v1) => { root.save-sudo-secret-name(v1); }
+                trigger-popup-demo => { root.trigger-popup-demo(); }
+                escape-pressed => { root.confirm-visible = false; }
+                ask-apply-level(lvl) => {
+                    root.confirm-kind = 4;
+                    root.confirm-level = lvl;
+                    root.confirm-title = "Activer le Niveau " + lvl + " ?";
+                    root.confirm-message = "Le niveau de sécurité de votre espace utilisateur passera au Niveau " + lvl + ". Consultez l'aperçu des changements avant de confirmer.";
+                    root.confirm-visible = true;
+                    confirm-dialog.focus-dialog();
+                }
+            }
+            }
+
+            // Toast de notification (succès / avertissement / erreur / info), fermable, auto-dismiss 6 s.
             if root.status-banner != "": Rectangle {
+                x: parent.width - self.width - 16px;
+                y: 12px;
+                width: min(440px, parent.width - 32px);
                 border-radius: Theme.radius-md;
-                background: Theme.accent-bg;
+                background: root.status-kind == 3 ? Theme.danger-bg
+                    : root.status-kind == 2 ? Theme.warning-bg
+                    : root.status-kind == 1 ? Theme.success-bg
+                    : Theme.accent-bg;
                 border-width: 1px;
-                border-color: Theme.accent-border;
+                border-color: root.status-kind == 3 ? Theme.danger-border
+                    : root.status-kind == 2 ? Theme.warning-border
+                    : root.status-kind == 1 ? Theme.success-border
+                    : Theme.accent-border;
+                accessible-role: groupbox;
+                accessible-label: root.status-banner;
+
                 HorizontalLayout {
                     padding-left: 14px;
                     padding-right: 10px;
-                    padding-top: 8px;
-                    padding-bottom: 8px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
                     spacing: 10px;
                     Text {
                         text: root.status-banner;
-                        color: Theme.accent-fg;
-                        font-size: 12.5px;
+                        color: root.status-kind == 3 ? Theme.danger-fg
+                            : root.status-kind == 2 ? Theme.warning-fg
+                            : root.status-kind == 1 ? Theme.success-fg
+                            : Theme.accent-fg;
+                        font-size: 13px;
                         font-weight: 500;
                         wrap: word-wrap;
                         horizontal-stretch: 1;
@@ -397,1460 +677,40 @@ export component MaloMainWindow inherits Window {
                     SecondaryButton {
                         text: "Fermer";
                         compact: true;
-                        clicked => { root.status-banner = ""; }
-                    }
-                }
-            }
-
-            // PAGE 0 — ACCUEIL / TABLEAU DE BORD
-            if root.current-page == 0: VerticalLayout {
-                spacing: 16px;
-
-                HorizontalLayout {
-                    spacing: 14px;
-                    VerticalLayout {
-                        alignment: center;
-                        MaloStatusIcon { state: root.mascot-state; box-size: 42px; }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-                        Text {
-                            text: "Tableau de bord";
-                            color: Theme.text;
-                            font-size: 20px;
-                            font-weight: 700;
-                        }
-                        Text {
-                            text: root.platform-summary;
-                            color: Theme.text-muted;
-                            font-size: 12.5px;
-                            overflow: elide;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: end;
-                        VerticalLayout {
-                            alignment: center;
-                            SecondaryButton {
-                                text: "Tester pop-up";
-                                compact: true;
-                                clicked => { root.trigger-popup-demo(); }
-                            }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            PrimaryButton {
-                                text: "Coffre Secrets";
-                                compact: true;
-                                clicked => { root.current-page = 3; }
-                            }
+                        clicked => {
+                            root.status-banner = "";
+                            toast-timer.running = false;
                         }
                     }
                 }
-
-                // 4 KPI Cards with subtle top semantic accent bars
-                HorizontalLayout {
-                    height: 86px;
-                    vertical-stretch: 0;
-                    spacing: 12px;
-
-                    TwCard {
-                        horizontal-stretch: 1;
-                        VerticalLayout {
-                            padding: 0px;
-                            spacing: 0px;
-                            Rectangle { height: 2px; background: @linear-gradient(90deg, #3B82F6 0%, #38BDF8 100%); }
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 5px;
-                                Text { text: "NIVEAU UTILISATEUR"; color: Theme.text-muted; font-size: 10.5px; font-weight: 700; }
-                                Text { text: root.security-level + " — " + root.level-label; color: Theme.text; font-size: 16px; font-weight: 700; overflow: elide; }
-                                HorizontalLayout {
-                                    alignment: start;
-                                    TwBadge {
-                                        text: "Système N3 : " + root.system-shield-badge;
-                                        fg: root.system-shield-state == "active" ? Theme.success-fg
-                                            : root.system-shield-state == "invalid" ? Theme.danger-fg
-                                            : root.system-shield-state == "stopped" || root.system-shield-state == "restricted" ? Theme.warning-fg
-                                            : Theme.text-secondary;
-                                        bg: root.system-shield-state == "active" ? Theme.success-bg
-                                            : root.system-shield-state == "invalid" ? Theme.danger-bg
-                                            : root.system-shield-state == "stopped" || root.system-shield-state == "restricted" ? Theme.warning-bg
-                                            : Theme.surface-muted;
-                                        stroke: root.system-shield-state == "active" ? Theme.success-border
-                                            : root.system-shield-state == "invalid" ? Theme.danger-border
-                                            : root.system-shield-state == "stopped" || root.system-shield-state == "restricted" ? Theme.warning-border
-                                            : Theme.border-subtle;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    TwCard {
-                        horizontal-stretch: 1;
-                        VerticalLayout {
-                            padding: 0px;
-                            spacing: 0px;
-                            Rectangle { height: 2px; background: @linear-gradient(90deg, #D97706 0%, #FBBF24 100%); }
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 6px;
-                                Text { text: "RÈGLES ACTIVES"; color: Theme.text-muted; font-size: 10.5px; font-weight: 700; }
-                                Text { text: root.rules-count + " règle(s)"; color: Theme.text; font-size: 17px; font-weight: 700; overflow: elide; }
-                            }
-                        }
-                    }
-
-                    TwCard {
-                        horizontal-stretch: 1;
-                        VerticalLayout {
-                            padding: 0px;
-                            spacing: 0px;
-                            Rectangle { height: 2px; background: @linear-gradient(90deg, #0284C7 0%, #22D3EE 100%); }
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 6px;
-                                Text { text: "COFFRE SECRETS"; color: Theme.text-muted; font-size: 10.5px; font-weight: 700; }
-                                Text { text: root.vault-count + " secret(s)"; color: Theme.text; font-size: 17px; font-weight: 700; overflow: elide; }
-                            }
-                        }
-                    }
-
-                    TwCard {
-                        horizontal-stretch: 1;
-                        VerticalLayout {
-                            padding: 0px;
-                            spacing: 0px;
-                            Rectangle {
-                                height: 2px;
-                                background: root.audit-ok
-                                    ? @linear-gradient(90deg, #059669 0%, #34D399 100%)
-                                    : @linear-gradient(90deg, #DC2626 0%, #FB7185 100%);
-                            }
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 6px;
-                                Text { text: "INTÉGRITÉ AUDIT"; color: Theme.text-muted; font-size: 10.5px; font-weight: 700; }
-                                HorizontalLayout {
-                                    alignment: start;
-                                    TwBadge {
-                                        text: root.audit-status-label;
-                                        fg: root.audit-ok ? Theme.success-fg : Theme.danger-fg;
-                                        bg: root.audit-ok ? Theme.success-bg : Theme.danger-bg;
-                                        stroke: root.audit-ok ? Theme.success-border : Theme.danger-border;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Quick action toolbar
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: start;
-                    SecondaryButton { text: "Vérifier un dépôt"; compact: true; clicked => { root.current-page = 4; } }
-                    SecondaryButton { text: "Vérifier la chaîne SHA-256"; compact: true; clicked => { root.verify-audit(); } }
-                    SecondaryButton { text: "Configurer les niveaux"; compact: true; clicked => { root.current-page = 6; } }
-                }
-
-                // Recent decisions table card
-                TwCard {
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        padding: 0px;
-                        spacing: 0px;
-
-                        HorizontalLayout {
-                            padding-left: 16px;
-                            padding-right: 12px;
-                            padding-top: 10px;
-                            padding-bottom: 10px;
-                            spacing: 10px;
-                            Text {
-                                text: "Dernières décisions journalisées";
-                                color: Theme.text;
-                                font-size: 13.5px;
-                                font-weight: 600;
-                                horizontal-stretch: 1;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: "Chaîne SHA-256 append-only";
-                                color: Theme.text-muted;
-                                font-size: 11.5px;
-                                vertical-alignment: center;
-                            }
-                            SecondaryButton {
-                                text: "Tout voir";
-                                compact: true;
-                                clicked => { root.current-page = 5; }
-                            }
-                        }
-
-                        Rectangle { height: 1px; background: Theme.border-subtle; }
-
-                        ScrollView {
-                            vertical-stretch: 1;
-                            VerticalLayout {
-                                width: parent.visible-width;
-                                alignment: start;
-                                padding-left: 16px;
-                                padding-right: 16px;
-                                padding-top: 8px;
-                                padding-bottom: 8px;
-                                spacing: 0px;
-
-                                if root.recent-audit-rows.length == 0: Text {
-                                    text: "Aucun événement enregistré pour l'instant.";
-                                    color: Theme.text-muted;
-                                    font-size: 13px;
-                                }
-
-                                for row in root.recent-audit-rows: VerticalLayout {
-                                    spacing: 0px;
-                                    HorizontalLayout {
-                                        height: 38px;
-                                        spacing: 10px;
-                                        Text { text: "#" + row.seq; color: Theme.text-muted; font-size: 11.5px; width: 44px; vertical-alignment: center; overflow: elide; }
-                                        Rectangle {
-                                            width: 82px;
-                                            background: transparent;
-                                            HorizontalLayout {
-                                                alignment: start;
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    TwBadge {
-                                                        max-width: 80px;
-                                                        text: row.decision;
-                                                        fg: row.decision == "Refus" || row.decision == "Alerte" ? Theme.danger-fg
-                                                            : row.decision == "Autorisé" ? Theme.success-fg
-                                                            : Theme.text-secondary;
-                                                        bg: row.decision == "Refus" || row.decision == "Alerte" ? Theme.danger-bg
-                                                            : row.decision == "Autorisé" ? Theme.success-bg
-                                                            : Theme.surface-muted;
-                                                        stroke: row.decision == "Refus" || row.decision == "Alerte" ? Theme.danger-border
-                                                            : row.decision == "Autorisé" ? Theme.success-border
-                                                            : Theme.border-subtle;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Text { text: row.category; color: Theme.text-secondary; font-size: 12px; font-weight: 600; width: 76px; vertical-alignment: center; overflow: elide; }
-                                        Text { text: row.target; color: Theme.text; font-size: 12.5px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
-                                        Text { text: row.time; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; overflow: elide; }
-                                    }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // PAGE 1 — PROTECTION FICHIERS & DOSSIERS
-            if root.current-page == 1: VerticalLayout {
-                spacing: 14px;
-
-                PageHeader {
-                    icon-name: "folder";
-                    title: "Protection Fichiers & Dossiers";
-                    subtitle: "Dossiers centralisés et globs de fichiers sensibles (lecture et écriture). Cliquez une règle pour la tester.";
-                }
-
-                TwCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 10px;
-                        Text { text: "AJOUTER UNE RÈGLE"; color: Theme.text-muted; font-size: 11px; font-weight: 600; }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            TwInput {
-                                text <=> root.new-rule-value;
-                                placeholder: root.new-rule-is-glob ? "Ex. **/.env ou **/site_config.json" : "Ex. /chemin/vers/protégé";
-                                horizontal-stretch: 2;
-                                accepted => {
-                                    if (root.new-rule-value != "") {
-                                        root.add-guard-rule(root.new-rule-value, root.new-rule-label, root.new-rule-is-glob, root.new-rule-strict);
-                                    }
-                                }
-                            }
-                            TwInput {
-                                text <=> root.new-rule-label;
-                                placeholder: "Libellé descriptif";
-                                horizontal-stretch: 1;
-                                accepted => {
-                                    if (root.new-rule-value != "") {
-                                        root.add-guard-rule(root.new-rule-value, root.new-rule-label, root.new-rule-is-glob, root.new-rule-strict);
-                                    }
-                                }
-                            }
-                            PrimaryButton {
-                                text: "Ajouter";
-                                enabled: root.new-rule-value != "";
-                                clicked => {
-                                    root.add-guard-rule(root.new-rule-value, root.new-rule-label, root.new-rule-is-glob, root.new-rule-strict);
-                                }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            alignment: start;
-                            TwSegmented2 {
-                                opt0: "Dossier";
-                                opt1: "Motif glob";
-                                second-selected <=> root.new-rule-is-glob;
-                            }
-                            TwSwitch {
-                                label: "Strict (pas de cache TTL)";
-                                checked <=> root.new-rule-strict;
-                            }
-                        }
-                    }
-                }
-
-                TwCard {
-                    vertical-stretch: 1;
-                    ScrollView {
-                        VerticalLayout {
-                            width: parent.visible-width;
-                            alignment: start;
-                            padding-left: 14px;
-                            padding-right: 14px;
-                            padding-top: 8px;
-                            padding-bottom: 8px;
-                            spacing: 0px;
-                            if root.guard-rules.length == 0: Text {
-                                text: "Aucune règle de protection configurée. Ajoutez un dossier ou un motif glob ci-dessus.";
-                                color: Theme.text-muted;
-                                font-size: 13px;
-                                wrap: word-wrap;
-                            }
-                            for rule in root.guard-rules: VerticalLayout {
-                                spacing: 0px;
-                                Rectangle {
-                                    height: 42px;
-                                    background: rule-ta.has-hover ? Theme.surface-muted : transparent;
-                                    border-radius: Theme.radius-sm;
-                                    rule-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => {
-                                            if (rule.kind == "dossier") {
-                                                root.rule-test-path = rule.pattern + "/fichier-test";
-                                            }
-                                        }
-                                    }
-                                    HorizontalLayout {
-                                        padding-left: 4px;
-                                        padding-right: 4px;
-                                        spacing: 10px;
-                                        Rectangle {
-                                            width: 72px;
-                                            background: transparent;
-                                            HorizontalLayout {
-                                                alignment: start;
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    TwBadge {
-                                                        max-width: 70px;
-                                                        text: rule.kind;
-                                                        fg: Theme.accent-fg;
-                                                        bg: Theme.accent-bg;
-                                                        stroke: Theme.accent-border;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Text { text: rule.pattern; color: Theme.text; font-size: 12.5px; font-weight: 600; horizontal-stretch: 2; overflow: elide; vertical-alignment: center; }
-                                        Text { text: rule.label; color: Theme.text-muted; font-size: 12px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                                        Rectangle {
-                                            width: 56px;
-                                            background: transparent;
-                                            HorizontalLayout {
-                                                alignment: start;
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    TwBadge {
-                                                        max-width: 54px;
-                                                        text: rule.strict ? "strict" : "TTL";
-                                                        fg: rule.strict ? Theme.danger-fg : Theme.warning-fg;
-                                                        bg: rule.strict ? Theme.danger-bg : Theme.warning-bg;
-                                                        stroke: rule.strict ? Theme.danger-border : Theme.warning-border;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            SecondaryButton {
-                                                text: "Retirer";
-                                                compact: true;
-                                                clicked => { root.remove-guard-rule(rule.kind, rule.index); }
-                                            }
-                                        }
-                                    }
-                                }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
-                            }
-                        }
-                    }
-                }
-
-                TwCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 8px;
-                        Text { text: "TESTEUR DE RÈGLE EN DIRECT"; color: Theme.text-muted; font-size: 11px; font-weight: 600; }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            TwInput {
-                                text <=> root.rule-test-path;
-                                placeholder: "Chemin absolu à tester (ex. /home/dev/.env)";
-                                horizontal-stretch: 1;
-                                accepted => {
-                                    if (root.rule-test-path != "") {
-                                        root.test-guard-rule(root.rule-test-path, root.rule-test-write);
-                                    }
-                                }
-                            }
-                            TwSegmented2 { opt0: "Lecture"; opt1: "Écriture"; second-selected <=> root.rule-test-write; }
-                            PrimaryButton {
-                                text: "Évaluer";
-                                enabled: root.rule-test-path != "";
-                                clicked => { root.test-guard-rule(root.rule-test-path, root.rule-test-write); }
-                            }
-                        }
-                        if root.rule-test-verdict != "": Text {
-                            text: root.rule-test-verdict;
-                            color: root.rule-test-status == 2 ? Theme.danger-fg
-                                : root.rule-test-status == 1 ? Theme.accent-fg
-                                : Theme.success-fg;
-                            font-size: 12.5px;
-                            font-weight: 600;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-            }
-
-            // PAGE 2 — GARDE SSH
-            if root.current-page == 2: VerticalLayout {
-                spacing: 14px;
-
-                HorizontalLayout {
-                    spacing: 12px;
-                    PageHeader {
-                        horizontal-stretch: 1;
-                        icon-name: "ssh";
-                        title: "Garde SSH";
-                        subtitle: "Filtre anti-obfuscation exécuté avant tout pop-up. Cliquez un hôte pour le pré-remplir dans le simulateur.";
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        SecondaryButton {
-                            text: "Tester pop-up hôte";
-                            compact: true;
-                            clicked => { root.trigger-ssh-host-prompt-demo(); }
-                        }
-                    }
-                }
-
-                TwCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 9px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: root.editing-host-index >= 0
-                                    ? "MODIFIER L'HÔTE SSH : " + root.new-host-alias
-                                    : "DÉCLARER UN HÔTE SSH";
-                                color: root.editing-host-index >= 0 ? Theme.accent-fg : Theme.text-muted;
-                                font-size: 11px;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            if root.editing-host-index >= 0 && root.editing-host-has-password: SecondaryButton {
-                                text: root.editing-host-clear-password ? "Conserver mdp coffre" : "Retirer mdp coffre";
-                                compact: true;
-                                clicked => {
-                                    root.editing-host-clear-password = !root.editing-host-clear-password;
-                                    if (root.editing-host-clear-password) {
-                                        root.new-host-password = "";
-                                    }
-                                }
-                            }
-                            if root.editing-host-index >= 0: SecondaryButton {
-                                text: "Annuler";
-                                compact: true;
-                                clicked => {
-                                    root.editing-host-index = -1;
-                                    root.editing-host-has-password = false;
-                                    root.editing-host-clear-password = false;
-                                    root.new-host-alias = "";
-                                    root.new-host-env-index = 0;
-                                    root.new-host-user = "";
-                                    root.new-host-addr = "";
-                                    root.new-host-port = "";
-                                    root.new-host-identity = "";
-                                    root.new-host-password = "";
-                                }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            TwInput {
-                                text <=> root.new-host-alias;
-                                placeholder: "Alias (ex. dev-api)";
-                                enabled: root.editing-host-index < 0;
-                                horizontal-stretch: 2;
-                            }
-                            TwSegmented3 { opt0: "dev"; opt1: "staging"; opt2: "prod"; current-index <=> root.new-host-env-index; }
-                            TwInput {
-                                text <=> root.new-host-user;
-                                placeholder: "Utilisateur";
-                                horizontal-stretch: 2;
-                            }
-                            TwInput {
-                                text <=> root.new-host-addr;
-                                placeholder: "Hôte / IP (ex. 10.0.0.9)";
-                                horizontal-stretch: 3;
-                            }
-                            TwInput {
-                                text <=> root.new-host-port;
-                                placeholder: "Port (22)";
-                                width: 88px;
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            TwInput {
-                                text <=> root.new-host-identity;
-                                placeholder: "Clé SSH (-i, optionnel, ex. ~/.ssh/id_ed25519)";
-                                horizontal-stretch: 2;
-                            }
-                            TwInput {
-                                text <=> root.new-host-password;
-                                input-type: password;
-                                enabled: !(root.editing-host-index >= 0 && root.editing-host-clear-password);
-                                placeholder: root.editing-host-index >= 0
-                                    ? (root.editing-host-clear-password
-                                        ? "Le mot de passe coffre sera retiré"
-                                        : (root.editing-host-has-password
-                                            ? "Nouveau mdp (laisser vide = conserver)"
-                                            : "Ajouter un mdp coffre (optionnel)"))
-                                    : "Mot de passe SSH (optionnel, chiffré dans le coffre)";
-                                horizontal-stretch: 2;
-                                accepted => {
-                                    if (root.new-host-alias != "" && root.new-host-addr != "") {
-                                        if (root.editing-host-index >= 0) {
-                                            root.update-ssh-host(
-                                                root.editing-host-index,
-                                                root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
-                                                root.new-host-user,
-                                                root.new-host-addr,
-                                                root.new-host-port,
-                                                root.new-host-identity,
-                                                root.new-host-password,
-                                                root.editing-host-clear-password
-                                            );
-                                        } else {
-                                            root.add-ssh-host(
-                                                root.new-host-alias,
-                                                root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
-                                                root.new-host-user,
-                                                root.new-host-addr,
-                                                root.new-host-port,
-                                                root.new-host-identity,
-                                                root.new-host-password
-                                            );
-                                        }
-                                        root.new-host-password = "";
-                                    }
-                                }
-                            }
-                            PrimaryButton {
-                                text: root.editing-host-index >= 0 ? "Enregistrer" : "Ajouter";
-                                enabled: root.new-host-alias != "" && root.new-host-addr != "";
-                                clicked => {
-                                    if (root.editing-host-index >= 0) {
-                                        root.update-ssh-host(
-                                            root.editing-host-index,
-                                            root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
-                                            root.new-host-user,
-                                            root.new-host-addr,
-                                            root.new-host-port,
-                                            root.new-host-identity,
-                                            root.new-host-password,
-                                            root.editing-host-clear-password
-                                        );
-                                    } else {
-                                        root.add-ssh-host(
-                                            root.new-host-alias,
-                                            root.new-host-env-index == 2 ? "prod" : root.new-host-env-index == 1 ? "staging" : "dev",
-                                            root.new-host-user,
-                                            root.new-host-addr,
-                                            root.new-host-port,
-                                            root.new-host-identity,
-                                            root.new-host-password
-                                        );
-                                    }
-                                    root.new-host-password = "";
-                                }
-                            }
-                        }
-                    }
-                }
-
-                TwCard {
-                    vertical-stretch: 1;
-                    ScrollView {
-                        VerticalLayout {
-                            width: parent.visible-width;
-                            alignment: start;
-                            padding-left: 14px;
-                            padding-right: 14px;
-                            padding-top: 8px;
-                            padding-bottom: 8px;
-                            spacing: 0px;
-                            if root.ssh-hosts.length == 0: Text {
-                                text: "Aucun hôte SSH déclaré. Ajoutez un hôte ci-dessus ou enregistrez-le à la demande lors d'un `malo ssh exec`.";
-                                color: Theme.text-muted;
-                                font-size: 13px;
-                                wrap: word-wrap;
-                            }
-                            for host in root.ssh-hosts: VerticalLayout {
-                                spacing: 0px;
-                                Rectangle {
-                                    height: 42px;
-                                    background: host-ta.has-hover ? Theme.surface-muted : transparent;
-                                    border-radius: Theme.radius-sm;
-                                    host-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.sim-host-alias = host.alias; }
-                                    }
-                                    HorizontalLayout {
-                                        padding-left: 4px;
-                                        padding-right: 4px;
-                                        spacing: 10px;
-                                        Rectangle {
-                                            width: 76px;
-                                            background: transparent;
-                                            HorizontalLayout {
-                                                alignment: start;
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    TwBadge {
-                                                        max-width: 74px;
-                                                        text: host.environment;
-                                                        fg: host.environment == "prod" ? Theme.danger-fg
-                                                            : host.environment == "staging" ? Theme.warning-fg
-                                                            : Theme.success-fg;
-                                                        bg: host.environment == "prod" ? Theme.danger-bg
-                                                            : host.environment == "staging" ? Theme.warning-bg
-                                                            : Theme.success-bg;
-                                                        stroke: host.environment == "prod" ? Theme.danger-border
-                                                            : host.environment == "staging" ? Theme.warning-border
-                                                            : Theme.success-border;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Text { text: host.alias; color: Theme.text; font-size: 13px; font-weight: 600; horizontal-stretch: 1; min-width: 130px; overflow: elide; vertical-alignment: center; }
-                                        Text { text: host.target; color: Theme.text-muted; font-size: 12.5px; horizontal-stretch: 2; overflow: elide; vertical-alignment: center; }
-                                        if host.auth-label != "": VerticalLayout {
-                                            alignment: center;
-                                            TwBadge {
-                                                text: host.auth-label;
-                                                fg: Theme.cyan-fg;
-                                                bg: Theme.cyan-bg;
-                                                stroke: Theme.cyan-border;
-                                            }
-                                        }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            HorizontalLayout {
-                                                spacing: 6px;
-                                                SecondaryButton {
-                                                    text: "Modifier";
-                                                    compact: true;
-                                                    clicked => {
-                                                        root.editing-host-index = host.index;
-                                                        root.new-host-alias = host.alias;
-                                                        root.new-host-env-index = host.environment == "prod" ? 2 : host.environment == "staging" ? 1 : 0;
-                                                        root.new-host-user = host.user;
-                                                        root.new-host-addr = host.addr;
-                                                        root.new-host-port = host.port;
-                                                        root.new-host-identity = host.identity-file;
-                                                        root.editing-host-has-password = host.has-password;
-                                                        root.editing-host-clear-password = false;
-                                                        root.new-host-password = "";
-                                                    }
-                                                }
-                                                SecondaryButton { text: "Retirer"; compact: true; clicked => { root.remove-ssh-host(host.index); } }
-                                            }
-                                        }
-                                    }
-                                }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
-                            }
-                        }
-                    }
-                }
-
-                TwCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 8px;
-                        Text { text: "SIMULATEUR ANTI-OBFUSCATION"; color: Theme.text-muted; font-size: 11px; font-weight: 600; }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            TwInput {
-                                text <=> root.sim-host-alias;
-                                placeholder: "Alias hôte";
-                                horizontal-stretch: 1;
-                                min-width: 140px;
-                                accepted => {
-                                    if (root.sim-host-alias != "" && root.sim-command != "") {
-                                        root.simulate-ssh(root.sim-host-alias, root.sim-command);
-                                    }
-                                }
-                            }
-                            TwInput {
-                                text <=> root.sim-command;
-                                placeholder: "Ex. uptime ou commande distante à tester";
-                                horizontal-stretch: 3;
-                                accepted => {
-                                    if (root.sim-host-alias != "" && root.sim-command != "") {
-                                        root.simulate-ssh(root.sim-host-alias, root.sim-command);
-                                    }
-                                }
-                            }
-                            PrimaryButton {
-                                text: "Simuler";
-                                enabled: root.sim-host-alias != "" && root.sim-command != "";
-                                clicked => { root.simulate-ssh(root.sim-host-alias, root.sim-command); }
-                            }
-                        }
-                        if root.sim-result != "": Text {
-                            text: root.sim-result;
-                            color: root.sim-blocked ? Theme.danger-fg : Theme.success-fg;
-                            font-size: 12.5px;
-                            font-weight: 600;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-            }
-
-            // PAGE 3 — COFFRE SECRETS
-            if root.current-page == 3: VerticalLayout {
-                spacing: 14px;
-
-                HorizontalLayout {
-                    spacing: 12px;
-                    PageHeader {
-                        horizontal-stretch: 1;
-                        icon-name: "vault";
-                        title: "Coffre Secrets";
-                        subtitle: "Identifiants chiffrés en ChaCha20-Poly1305 (0600) et injectés aveuglément via malo vault exec.";
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        SecondaryButton {
-                            text: "Tester pop-up secret";
-                            compact: true;
-                            clicked => { root.trigger-secret-prompt-demo(); }
-                        }
-                    }
-                }
-
-                TwCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 10px;
-                        Text {
-                            text: "ENREGISTRER OU METTRE À JOUR UN SECRET (VALEUR JAMAIS RÉAFFICHÉE)";
-                            color: Theme.text-muted;
-                            font-size: 11px;
-                            font-weight: 600;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            TwInput { text <=> root.new-secret-name; placeholder: "Nom (ex. stripe-api-dev)"; horizontal-stretch: 2; }
-                            TwSegmented4 {
-                                opt0: "Clé API";
-                                opt1: "Token";
-                                opt2: "Mot de passe";
-                                opt3: "Autre";
-                                current-index <=> root.new-secret-kind-index;
-                            }
-                            TwInput { text <=> root.new-secret-env-var; placeholder: "Variable env (auto)"; horizontal-stretch: 1; }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            TwInput {
-                                text <=> root.new-secret-value;
-                                input-type: password;
-                                placeholder: "Valeur secrète (masquée)";
-                                horizontal-stretch: 2;
-                                accepted => {
-                                    if (root.new-secret-name != "" && root.new-secret-value != "") {
-                                        root.save-vault-secret(
-                                            root.new-secret-name,
-                                            root.new-secret-kind-index == 1 ? "token" : root.new-secret-kind-index == 2 ? "password" : root.new-secret-kind-index == 3 ? "generic" : "api_key",
-                                            root.new-secret-env-var,
-                                            root.new-secret-desc,
-                                            root.new-secret-value
-                                        );
-                                    }
-                                }
-                            }
-                            TwInput {
-                                text <=> root.new-secret-desc;
-                                placeholder: "Description (optionnelle)";
-                                horizontal-stretch: 2;
-                                accepted => {
-                                    if (root.new-secret-name != "" && root.new-secret-value != "") {
-                                        root.save-vault-secret(
-                                            root.new-secret-name,
-                                            root.new-secret-kind-index == 1 ? "token" : root.new-secret-kind-index == 2 ? "password" : root.new-secret-kind-index == 3 ? "generic" : "api_key",
-                                            root.new-secret-env-var,
-                                            root.new-secret-desc,
-                                            root.new-secret-value
-                                        );
-                                    }
-                                }
-                            }
-                            PrimaryButton {
-                                text: "Enregistrer";
-                                enabled: root.new-secret-name != "" && root.new-secret-value != "";
-                                clicked => {
-                                    root.save-vault-secret(
-                                        root.new-secret-name,
-                                        root.new-secret-kind-index == 1 ? "token" : root.new-secret-kind-index == 2 ? "password" : root.new-secret-kind-index == 3 ? "generic" : "api_key",
-                                        root.new-secret-env-var,
-                                        root.new-secret-desc,
-                                        root.new-secret-value
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-
-                TwCard {
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        padding: 0px;
-                        spacing: 0px;
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 14px;
-                            padding-top: 10px;
-                            padding-bottom: 10px;
-                            Text { text: "Identifiants chiffrés"; color: Theme.text; font-size: 13px; font-weight: 600; horizontal-stretch: 1; overflow: elide; }
-                            Text { text: "Cliquez une ligne pour éditer · zéro exposition"; color: Theme.text-muted; font-size: 11.5px; }
-                        }
-                        Rectangle { height: 1px; background: Theme.border-subtle; }
-                        ScrollView {
-                            vertical-stretch: 1;
-                            VerticalLayout {
-                                width: parent.visible-width;
-                                alignment: start;
-                                padding-left: 14px;
-                                padding-right: 14px;
-                                padding-top: 8px;
-                                padding-bottom: 8px;
-                                spacing: 0px;
-                                if root.vault-secrets.length == 0: Text {
-                                    text: "Aucun identifiant enregistré. Ajoutez une clé API, un token ou un mot de passe ci-dessus.";
-                                    color: Theme.text-muted;
-                                    font-size: 13px;
-                                    wrap: word-wrap;
-                                }
-                                for sec in root.vault-secrets: VerticalLayout {
-                                    spacing: 0px;
-                                    Rectangle {
-                                        background: sec-ta.has-hover ? Theme.surface-muted : transparent;
-                                        border-radius: Theme.radius-sm;
-                                        sec-ta := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => {
-                                                root.new-secret-name = sec.name;
-                                                root.new-secret-kind-index = sec.kind-index;
-                                                root.new-secret-env-var = sec.env-var;
-                                                root.new-secret-desc = sec.description;
-                                                root.new-secret-value = "";
-                                            }
-                                        }
-                                        VerticalLayout {
-                                            padding-left: 4px;
-                                            padding-right: 4px;
-                                            padding-top: 8px;
-                                            padding-bottom: 8px;
-                                            spacing: 4px;
-                                            HorizontalLayout {
-                                                spacing: 10px;
-                                                Rectangle {
-                                                    width: 108px;
-                                                    background: transparent;
-                                                    HorizontalLayout {
-                                                        alignment: start;
-                                                        VerticalLayout {
-                                                            alignment: center;
-                                                            TwBadge {
-                                                                max-width: 106px;
-                                                                text: sec.kind;
-                                                                fg: Theme.success-fg;
-                                                                bg: Theme.success-bg;
-                                                                stroke: Theme.success-border;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                Text { text: sec.name; color: Theme.text; font-size: 13px; font-weight: 600; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    TwBadge {
-                                                        max-width: 210px;
-                                                        text: "$" + sec.env-var;
-                                                        fg: Theme.accent-fg;
-                                                        bg: Theme.accent-bg;
-                                                        stroke: Theme.accent-border;
-                                                    }
-                                                }
-                                                Text { text: sec.fingerprint + " · " + sec.use-count + " util."; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    SecondaryButton { text: "Retirer"; compact: true; clicked => { root.remove-vault-secret(sec.name); } }
-                                                }
-                                            }
-                                            if sec.description != "": HorizontalLayout {
-                                                padding-left: 118px;
-                                                padding-right: 72px;
-                                                Text {
-                                                    text: sec.description;
-                                                    color: Theme.text-muted;
-                                                    font-size: 12px;
-                                                    overflow: elide;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // PAGE 4 — GOUVERNANCE DÉPÔTS
-            if root.current-page == 4: VerticalLayout {
-                spacing: 14px;
-
-                PageHeader {
-                    icon-name: "git";
-                    title: "Gouvernance Dépôts";
-                    subtitle: "Synchronisation multi-agents (AGENTS.md, CLAUDE.md, GEMINI.md, Cursor, Copilot) et contrôle d'intégrité SHA-256.";
-                }
-
-                TwCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 10px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            TwInput {
-                                text <=> root.repo-path;
-                                placeholder: "Chemin du dépôt cible";
-                                horizontal-stretch: 1;
-                                accepted => {
-                                    if (root.repo-path != "") {
-                                        root.run-check(root.repo-path);
-                                    }
-                                }
-                            }
-                            TwSwitch { label: "Profil strict"; checked <=> root.init-strict; }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            PrimaryButton { text: "Lancer check intégrité"; compact: true; enabled: root.repo-path != ""; clicked => { root.run-check(root.repo-path); } }
-                            SecondaryButton { text: "Prévisualiser (dry-run)"; compact: true; enabled: root.repo-path != ""; clicked => { root.preview-init(root.repo-path, root.init-strict); } }
-                            SecondaryButton { text: "Synchroniser et sceller"; compact: true; enabled: root.repo-path != ""; clicked => { root.apply-init(root.repo-path, root.init-strict); } }
-                        }
-                        if root.gov-summary != "": Text {
-                            text: root.gov-summary;
-                            color: root.gov-summary-level == 2 ? Theme.danger-fg
-                                : root.gov-summary-level == 1 ? Theme.warning-fg
-                                : Theme.success-fg;
-                            font-size: 12.5px;
-                            font-weight: 500;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-
-                TwCard {
-                    vertical-stretch: 1;
-                    ScrollView {
-                        VerticalLayout {
-                            width: parent.visible-width;
-                            alignment: start;
-                            padding-left: 14px;
-                            padding-right: 14px;
-                            padding-top: 8px;
-                            padding-bottom: 8px;
-                            spacing: 0px;
-                            if root.check-findings.length == 0: Text {
-                                text: "Aucune anomalie affichée. Lancez un contrôle intégrité sur un dépôt ci-dessus.";
-                                color: Theme.text-muted;
-                                font-size: 13px;
-                            }
-                            for f in root.check-findings: VerticalLayout {
-                                spacing: 0px;
-                                HorizontalLayout {
-                                    padding-top: 10px;
-                                    padding-bottom: 10px;
-                                    spacing: 10px;
-                                    Rectangle {
-                                        width: 80px;
-                                        background: transparent;
-                                        HorizontalLayout {
-                                            alignment: start;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                TwBadge {
-                                                    max-width: 78px;
-                                                    text: f.severity;
-                                                    fg: f.severity == "Critique" ? #FFFFFF
-                                                        : f.severity == "Élevé" ? Theme.danger-fg
-                                                        : f.severity == "Moyen" ? Theme.warning-fg
-                                                        : Theme.text-secondary;
-                                                    bg: f.severity == "Critique" ? Theme.danger-solid
-                                                        : f.severity == "Élevé" ? Theme.danger-bg
-                                                        : f.severity == "Moyen" ? Theme.warning-bg
-                                                        : Theme.surface-muted;
-                                                    stroke: f.severity == "Critique" ? Theme.danger-solid
-                                                        : f.severity == "Élevé" ? Theme.danger-border
-                                                        : f.severity == "Moyen" ? Theme.warning-border
-                                                        : Theme.border-subtle;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Text { text: f.rule-id; color: Theme.text; font-size: 12px; font-weight: 700; width: 118px; overflow: elide; vertical-alignment: center; }
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        alignment: center;
-                                        spacing: 2px;
-                                        Text { text: f.location; color: Theme.text; font-size: 12px; font-weight: 600; overflow: elide; }
-                                        Text { text: f.message; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
-                                    }
-                                    Text { text: f.fingerprint; color: Theme.text-muted; font-size: 10.5px; width: 126px; overflow: elide; vertical-alignment: center; }
-                                }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // PAGE 5 — JOURNAL D'AUDIT
-            if root.current-page == 5: VerticalLayout {
-                spacing: 12px;
-
-                HorizontalLayout {
-                    spacing: 12px;
-                    PageHeader {
-                        horizontal-stretch: 1;
-                        icon-name: "audit";
-                        title: "Journal d'Audit";
-                        subtitle: "Journal JSONL append-only chaîné SHA-256 avec détection d'altération et export sécurisé.";
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        TwBadge {
-                            text: root.audit-status-label;
-                            fg: root.audit-ok ? Theme.success-fg : Theme.danger-fg;
-                            bg: root.audit-ok ? Theme.success-bg : Theme.danger-bg;
-                            stroke: root.audit-ok ? Theme.success-border : Theme.danger-border;
-                        }
-                    }
-                }
-
-                // Category filters with explicit active state + actions
-                HorizontalLayout {
-                    spacing: 6px;
-                    if root.audit-filter == "all": PrimaryButton { text: "Tous"; compact: true; clicked => { root.filter-audit("all"); } }
-                    if root.audit-filter != "all": SecondaryButton { text: "Tous"; compact: true; clicked => { root.audit-filter = "all"; root.filter-audit("all"); } }
-
-                    if root.audit-filter == "guard": PrimaryButton { text: "Fichiers"; compact: true; clicked => { root.filter-audit("guard"); } }
-                    if root.audit-filter != "guard": SecondaryButton { text: "Fichiers"; compact: true; clicked => { root.audit-filter = "guard"; root.filter-audit("guard"); } }
-
-                    if root.audit-filter == "ssh": PrimaryButton { text: "SSH"; compact: true; clicked => { root.filter-audit("ssh"); } }
-                    if root.audit-filter != "ssh": SecondaryButton { text: "SSH"; compact: true; clicked => { root.audit-filter = "ssh"; root.filter-audit("ssh"); } }
-
-                    if root.audit-filter == "vault": PrimaryButton { text: "Secrets"; compact: true; clicked => { root.filter-audit("vault"); } }
-                    if root.audit-filter != "vault": SecondaryButton { text: "Secrets"; compact: true; clicked => { root.audit-filter = "vault"; root.filter-audit("vault"); } }
-
-                    if root.audit-filter == "check": PrimaryButton { text: "Intégrité"; compact: true; clicked => { root.filter-audit("check"); } }
-                    if root.audit-filter != "check": SecondaryButton { text: "Intégrité"; compact: true; clicked => { root.audit-filter = "check"; root.filter-audit("check"); } }
-
-                    if root.audit-filter == "init": PrimaryButton { text: "Init"; compact: true; clicked => { root.filter-audit("init"); } }
-                    if root.audit-filter != "init": SecondaryButton { text: "Init"; compact: true; clicked => { root.audit-filter = "init"; root.filter-audit("init"); } }
-
-                    if root.audit-filter == "level": PrimaryButton { text: "Niveau"; compact: true; clicked => { root.filter-audit("level"); } }
-                    if root.audit-filter != "level": SecondaryButton { text: "Niveau"; compact: true; clicked => { root.audit-filter = "level"; root.filter-audit("level"); } }
-
-                    if root.audit-filter == "system": PrimaryButton { text: "Système"; compact: true; clicked => { root.filter-audit("system"); } }
-                    if root.audit-filter != "system": SecondaryButton { text: "Système"; compact: true; clicked => { root.audit-filter = "system"; root.filter-audit("system"); } }
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-                    SecondaryButton { text: "Vérifier la chaîne"; compact: true; clicked => { root.verify-audit(); } }
-                    SecondaryButton { text: "Exporter JSON"; compact: true; clicked => { root.export-audit("json"); } }
-                    SecondaryButton { text: "Exporter CSV"; compact: true; clicked => { root.export-audit("csv"); } }
-                }
-
-                if root.audit-export-msg != "": Text {
-                    text: root.audit-export-msg;
-                    color: root.audit-export-error ? Theme.danger-fg : Theme.accent-fg;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-
-                TwCard {
-                    vertical-stretch: 1;
-                    ScrollView {
-                        VerticalLayout {
-                            width: parent.visible-width;
-                            alignment: start;
-                            padding-left: 14px;
-                            padding-right: 14px;
-                            padding-top: 8px;
-                            padding-bottom: 8px;
-                            spacing: 0px;
-                            if root.audit-rows.length == 0: Text {
-                                text: "Aucune entrée dans cette catégorie d'audit.";
-                                color: Theme.text-muted;
-                                font-size: 13px;
-                            }
-                            for row in root.audit-rows: VerticalLayout {
-                                spacing: 0px;
-                                HorizontalLayout {
-                                    height: 40px;
-                                    spacing: 10px;
-                                    Text { text: "#" + row.seq; color: Theme.text-muted; font-size: 11px; width: 42px; vertical-alignment: center; overflow: elide; }
-                                    Rectangle {
-                                        width: 82px;
-                                        background: transparent;
-                                        HorizontalLayout {
-                                            alignment: start;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                TwBadge {
-                                                    max-width: 80px;
-                                                    text: row.decision;
-                                                    fg: row.decision == "Refus" || row.decision == "Alerte" ? Theme.danger-fg
-                                                        : row.decision == "Autorisé" ? Theme.success-fg
-                                                        : Theme.text-secondary;
-                                                    bg: row.decision == "Refus" || row.decision == "Alerte" ? Theme.danger-bg
-                                                        : row.decision == "Autorisé" ? Theme.success-bg
-                                                        : Theme.surface-muted;
-                                                    stroke: row.decision == "Refus" || row.decision == "Alerte" ? Theme.danger-border
-                                                        : row.decision == "Autorisé" ? Theme.success-border
-                                                        : Theme.border-subtle;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Rectangle {
-                                        width: 76px;
-                                        background: transparent;
-                                        HorizontalLayout {
-                                            alignment: start;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                TwBadge {
-                                                    max-width: 74px;
-                                                    text: row.risk;
-                                                    fg: row.risk == "Critique" ? #FFFFFF
-                                                        : row.risk == "Élevé" ? Theme.danger-fg
-                                                        : row.risk == "Moyen" ? Theme.warning-fg
-                                                        : Theme.text-muted;
-                                                    bg: row.risk == "Critique" ? Theme.danger-solid
-                                                        : row.risk == "Élevé" ? Theme.danger-bg
-                                                        : row.risk == "Moyen" ? Theme.warning-bg
-                                                        : Theme.surface-muted;
-                                                    stroke: row.risk == "Critique" ? Theme.danger-solid
-                                                        : row.risk == "Élevé" ? Theme.danger-border
-                                                        : row.risk == "Moyen" ? Theme.warning-border
-                                                        : Theme.border-subtle;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Text { text: row.category; color: Theme.text-secondary; font-size: 12px; font-weight: 600; width: 70px; vertical-alignment: center; overflow: elide; }
-                                    Text { text: row.target + " — " + row.detail; color: Theme.text; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
-                                    Text { text: row.time; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; overflow: elide; }
-                                }
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // PAGE 6 — PARAMÈTRES & NIVEAUX DE SÉCURITÉ
-            if root.current-page == 6: ScrollView {
-                VerticalLayout {
-                    width: parent.visible-width;
-                    alignment: start;
-                    spacing: 14px;
-                    padding-right: 4px;
-
-                PageHeader {
-                    icon-name: "settings";
-                    title: "Paramètres & Niveaux de sécurité";
-                    subtitle: "Choisissez le Niveau 1 ou 2 pour votre espace utilisateur ; le Niveau 3 s'applique en surcouche directement sur le système.";
-                }
-
-                // COUCHE SUPÉRIEURE — BOUCLIER SYSTÈME (NIVEAU 3, AU-DESSUS DE 1 ET 2)
-                TwCard {
-                    border-width: root.selected-preview-level == 3 ? 2px : 1px;
-                    border-color: root.selected-preview-level == 3 ? Theme.ring
-                        : root.system-shield-state == "active" ? Theme.success-border
-                        : root.system-shield-state == "invalid" ? Theme.danger-border
-                        : root.system-shield-state == "stopped" || root.system-shield-state == "restricted" ? Theme.warning-border
-                        : Theme.border-subtle;
-                    VerticalLayout {
-                        padding: 0px;
-                        spacing: 0px;
-                        Rectangle {
-                            height: 3px;
-                            background: root.system-shield-state == "active"
-                                ? @linear-gradient(90deg, #059669 0%, #34D399 100%)
-                                : root.system-shield-state == "invalid"
-                                ? @linear-gradient(90deg, #DC2626 0%, #FB7185 100%)
-                                : root.system-shield-state == "stopped" || root.system-shield-state == "restricted"
-                                ? @linear-gradient(90deg, #D97706 0%, #FBBF24 100%)
-                                : @linear-gradient(90deg, #475569 0%, #64748B 100%);
-                        }
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                VerticalLayout { alignment: center; MaloIcon { name: "shield-check"; size: 18px; tint: root.system-shield-state == "active" ? Theme.success-fg : Theme.accent; } }
-                                Text { text: "Bouclier Système — Niveau 3 (surcouche OS au-dessus des Niveaux 1 et 2)"; color: Theme.text; font-size: 13.5px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                                TwBadge {
-                                    text: root.system-shield-badge;
-                                    fg: root.system-shield-state == "active" ? Theme.success-fg
-                                        : root.system-shield-state == "invalid" ? Theme.danger-fg
-                                        : root.system-shield-state == "stopped" || root.system-shield-state == "restricted" ? Theme.warning-fg
-                                        : Theme.text-secondary;
-                                    bg: root.system-shield-state == "active" ? Theme.success-bg
-                                        : root.system-shield-state == "invalid" ? Theme.danger-bg
-                                        : root.system-shield-state == "stopped" || root.system-shield-state == "restricted" ? Theme.warning-bg
-                                        : Theme.surface-muted;
-                                    stroke: root.system-shield-state == "active" ? Theme.success-border
-                                        : root.system-shield-state == "invalid" ? Theme.danger-border
-                                        : root.system-shield-state == "stopped" || root.system-shield-state == "restricted" ? Theme.warning-border
-                                        : Theme.border-subtle;
-                                }
-                                SecondaryButton { text: "Aperçu"; compact: true; clicked => { root.preview-level(3); } }
-                                SecondaryButton { text: "Instructions"; compact: true; clicked => { root.apply-level(3); } }
-                            }
-                            Text { text: root.system-shield-summary; color: Theme.text-secondary; font-size: 12.5px; font-weight: 600; wrap: word-wrap; }
-                            Text { text: root.system-shield-detail; color: Theme.text-muted; font-size: 12px; wrap: word-wrap; }
-                        }
-                    }
-                }
-
-                Text { text: "NIVEAU ESPACE UTILISATEUR (AU CHOIX : 1 OU 2 — HÔTES SSH & COFFRE PERSONNELS)"; color: Theme.text-muted; font-size: 10.5px; font-weight: 700; }
-
-                HorizontalLayout {
-                    height: 152px;
-                    spacing: 12px;
-
-                    TwCard {
-                        horizontal-stretch: 1;
-                        border-width: root.selected-preview-level == 1 ? 2px : 1px;
-                        border-color: root.selected-preview-level == 1 ? Theme.ring : (root.security-level == 1 ? Theme.success-border : Theme.border-subtle);
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                VerticalLayout { alignment: center; MaloIcon { name: "shield"; size: 18px; tint: Theme.text; } }
-                                Text { text: "Niveau 1"; color: Theme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
-                                if root.security-level == 1: TwBadge { text: "Actif"; fg: Theme.success-fg; bg: Theme.success-bg; stroke: Theme.success-border; }
-                            }
-                            Text { text: "Portable (défaut)"; color: Theme.text-secondary; font-size: 12px; font-weight: 600; }
-                            Text { text: "Zéro modification système, zéro privilège administrateur."; color: Theme.text-muted; font-size: 12px; wrap: word-wrap; }
-                            Rectangle { vertical-stretch: 1; background: transparent; }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                SecondaryButton { text: "Aperçu"; compact: true; clicked => { root.preview-level(1); } }
-                                PrimaryButton {
-                                    text: root.security-level == 1 ? "Actif" : "Activer";
-                                    compact: true;
-                                    enabled: root.security-level != 1;
-                                    clicked => { root.apply-level(1); }
-                                }
-                            }
-                        }
-                    }
-
-                    TwCard {
-                        horizontal-stretch: 1;
-                        border-width: root.selected-preview-level == 2 ? 2px : 1px;
-                        border-color: root.selected-preview-level == 2 ? Theme.ring : (root.security-level == 2 ? Theme.success-border : Theme.border-subtle);
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                VerticalLayout { alignment: center; MaloIcon { name: "shield-check"; size: 18px; tint: Theme.accent; } }
-                                Text { text: "Niveau 2"; color: Theme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
-                                if root.security-level == 2: TwBadge { text: "Actif"; fg: Theme.success-fg; bg: Theme.success-bg; stroke: Theme.success-border; }
-                            }
-                            Text { text: "Renforcé (utilisateur)"; color: Theme.accent-fg; font-size: 12px; font-weight: 600; }
-                            Text { text: "Démon IPC local (0 port TCP), audit obligatoire, durcissement 0700."; color: Theme.text-muted; font-size: 12px; wrap: word-wrap; }
-                            Rectangle { vertical-stretch: 1; background: transparent; }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                SecondaryButton { text: "Aperçu"; compact: true; clicked => { root.preview-level(2); } }
-                                PrimaryButton {
-                                    text: root.security-level == 2 ? "Actif" : "Activer";
-                                    compact: true;
-                                    enabled: root.security-level != 2;
-                                    clicked => { root.apply-level(2); }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                TwCard {
-                    min-height: 150px;
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 8px;
-                        Text { text: "APERÇU DES CHANGEMENTS"; color: Theme.text-muted; font-size: 11px; font-weight: 600; }
-                        Text {
-                            text: root.level-preview-text;
-                            color: Theme.text-secondary;
-                            font-size: 12.5px;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-
-                TwCard {
-                    border-color: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved) ? Theme.danger-border : Theme.border-subtle;
-                    VerticalLayout {
-                        padding: 0px;
-                        spacing: 0px;
-                        Rectangle {
-                            height: 3px;
-                            background: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved)
-                                ? @linear-gradient(90deg, #B91C1C 0%, #EF4444 100%)
-                                : Theme.border-subtle;
-                        }
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 10px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                VerticalLayout { alignment: center; MaloIcon { name: "shield-alert"; size: 17px; tint: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved) ? Theme.danger-fg : Theme.text-muted; } }
-                                Text { text: "Opérations critiques (opt-in, désactivées par défaut)"; color: Theme.text; font-size: 13px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                                TwBadge {
-                                    text: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved) ? "Fenêtre rouge · 0 TTL" : "Bloquées";
-                                    fg: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved) ? Theme.danger-fg : Theme.text-secondary;
-                                    bg: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved) ? Theme.danger-bg : Theme.surface-muted;
-                                    stroke: (root.allow-prod-approved || root.allow-raw-approved || root.allow-sudo-approved) ? Theme.danger-border : Theme.border-subtle;
-                                }
-                            }
-                            Text {
-                                text: "Chaque demande critique déclenche une alerte rouge avec minuteur doublé (120 à 600 s), case de confirmation obligatoire et autorisation unique sans cache.";
-                                color: Theme.text-muted;
-                                font-size: 12px;
-                                wrap: word-wrap;
-                            }
-                            TwSwitch {
-                                label: "Autoriser SSH PROD (`exec`, `connect`, `ping`) sur fenêtre critique (allow_prod_approved)";
-                                checked <=> root.allow-prod-approved;
-                                toggled(val) => { root.toggle-allow-prod-approved(val); }
-                            }
-                            TwSwitch {
-                                label: "Autoriser SSH avancé (`sudo docker`, SQL, `;`, `*`) sur fenêtre critique (allow_raw_approved)";
-                                checked <=> root.allow-raw-approved;
-                                toggled(val) => { root.toggle-allow-raw-approved(val); }
-                            }
-                            TwSwitch {
-                                label: "Autoriser `malo sudo exec` local via coffre (allow_sudo_approved)";
-                                checked <=> root.allow-sudo-approved;
-                                toggled(val) => { root.toggle-allow-sudo-approved(val); }
-                            }
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text { text: "Secret coffre sudo (nom uniquement)"; color: Theme.text; font-size: 12.5px; vertical-alignment: center; }
-                                TwInput {
-                                    text <=> root.sudo-secret-input;
-                                    placeholder: "ex. sudo-local";
-                                    horizontal-stretch: 1;
-                                    accepted => { root.save-sudo-secret-name(root.sudo-secret-input); }
-                                }
-                                PrimaryButton { text: "Enregistrer"; compact: true; clicked => { root.save-sudo-secret-name(root.sudo-secret-input); } }
-                            }
-                        }
-                    }
-                }
-
-                TwCard {
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 10px;
-                        HorizontalLayout {
-                            spacing: 10px;
-                            TwSwitch {
-                                label: "Notification système avant fenêtre (cliquer pour ouvrir)";
-                                checked <=> root.notify-before-popup;
-                                toggled(val) => { root.toggle-notify-before-popup(val); }
-                            }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
-                            SecondaryButton { text: "Tester pop-up"; compact: true; clicked => { root.trigger-popup-demo(); } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border-subtle; }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text { text: "Timeout pop-up (5–300 s, refus auto)"; color: Theme.text; font-size: 13px; vertical-alignment: center; }
-                            TwInput {
-                                text <=> root.timeout-input;
-                                input-type: InputType.number;
-                                width: 110px;
-                                accepted => { root.save-timeout(root.timeout-input); }
-                            }
-                            PrimaryButton { text: "Enregistrer"; compact: true; clicked => { root.save-timeout(root.timeout-input); } }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
-                        }
-                    }
-                }
-                }
-            }
             }
         }
+        }
     }
+
+    // Modale de confirmation destructive : refus par défaut (Échap/Annuler), dispatch explicite.
+    confirm-dialog := ConfirmDialog {
+            width: root.width;
+            height: root.height;
+            shown: root.confirm-visible;
+            title: root.confirm-title;
+            message: root.confirm-message;
+            confirm-text: root.confirm-kind == 4 ? "Activer le niveau" : "Supprimer définitivement";
+            confirmed => {
+                root.confirm-visible = false;
+                if (root.confirm-kind == 1) {
+                    root.remove-guard-rule(root.confirm-rule-kind, root.confirm-rule-index);
+                }
+                if (root.confirm-kind == 2) {
+                    root.remove-ssh-host(root.confirm-host-index);
+                }
+                if (root.confirm-kind == 3) {
+                    root.remove-vault-secret(root.confirm-secret-name);
+                }
+                if (root.confirm-kind == 4) {
+                    root.apply-level(root.confirm-level);
+                }
+            }
+            cancelled => { root.confirm-visible = false; }
     }
 }

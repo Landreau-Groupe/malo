@@ -1,0 +1,52 @@
+// Structures de données partagées entre la fenêtre principale, les pages modulaires
+// et le contrôleur Rust. Ré-exportées par app.slint pour conserver les noms générés
+// côté Rust (RuleRow, HostRow, SecretRow, AuditRow, FindingRow).
+
+export struct RuleRow {
+    index: int,
+    kind: string,
+    pattern: string,
+    label: string,
+    strict: bool,
+}
+
+export struct HostRow {
+    index: int,
+    alias: string,
+    environment: string,
+    target: string,
+    auth-label: string,
+    user: string,
+    addr: string,
+    port: string,
+    identity-file: string,
+    has-password: bool,
+}
+
+export struct SecretRow {
+    name: string,
+    kind: string,
+    kind-index: int,
+    env-var: string,
+    description: string,
+    fingerprint: string,
+    use-count: int,
+}
+
+export struct AuditRow {
+    seq: string,
+    time: string,
+    category: string,
+    decision: string,
+    risk: string,
+    target: string,
+    detail: string,
+}
+
+export struct FindingRow {
+    severity: string,
+    rule-id: string,
+    location: string,
+    message: string,
+    fingerprint: string,
+}

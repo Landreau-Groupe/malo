@@ -1,0 +1,283 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { MaloStatusIcon } from "../mascot.slint";
+import { AuditRow, HostRow } from "../models.slint";
+import { PrimaryButton, SecondaryButton, TwBadge, TwCard, EmptyState } from "../components.slint";
+
+// Page Accueil — tableau de bord, KPI, onboarding guidé et dernières décisions.
+export component AccueilPage inherits VerticalLayout {
+    in-out property <int> current-page: 0;
+    in property <string> mascot-state: "calm";
+    in property <int> security-level: 1;
+    in property <string> level-label: "Portable";
+    in property <string> system-shield-state: "inactive";
+    in property <string> system-shield-badge: "Inactif";
+    in property <string> audit-status-label: "Chaîne vérifiée";
+    in property <bool> audit-ok: true;
+    in property <int> rules-count: 0;
+    in property <int> vault-count: 0;
+    in property <int> hosts-count: 0;
+    in property <string> platform-summary: "";
+    in property <[AuditRow]> recent-audit-rows: [];
+    callback verify-audit();
+    callback trigger-popup-demo();
+    spacing: 16px;
+
+    HorizontalLayout {
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            MaloStatusIcon { state: root.mascot-state; box-size: 42px; }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Text {
+                text: "Tableau de bord";
+                color: Theme.text;
+                font-size: 20px;
+                font-weight: 700;
+            }
+            Text {
+                text: root.platform-summary;
+                color: Theme.text-muted;
+                font-size: 13px;
+                overflow: elide;
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            VerticalLayout {
+                alignment: center;
+                SecondaryButton {
+                    text: "Tester pop-up";
+                    compact: true;
+                    clicked => { root.trigger-popup-demo(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PrimaryButton {
+                    text: "Coffre Secrets";
+                    compact: true;
+                    clicked => { root.current-page = 3; }
+                }
+            }
+        }
+    }
+
+    // 4 KPI Cards with subtle top semantic accent bars
+    HorizontalLayout {
+        height: 86px;
+        vertical-stretch: 0;
+        spacing: 12px;
+
+        TwCard {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 0px;
+                spacing: 0px;
+                Rectangle { height: 2px; background: @linear-gradient(90deg, #3B82F6 0%, #38BDF8 100%); }
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 5px;
+                    Text { text: "NIVEAU UTILISATEUR"; color: Theme.text-muted; font-size: 12px; font-weight: 700; }
+                    Text { text: root.security-level + " — " + root.level-label; color: Theme.text; font-size: 16px; font-weight: 700; overflow: elide; }
+                    HorizontalLayout {
+                        alignment: start;
+                        TwBadge {
+                            text: "Système N3 : " + root.system-shield-badge;
+                            fg: root.system-shield-state == "active" ? Theme.success-fg
+                                : root.system-shield-state == "invalid" ? Theme.danger-fg
+                                : root.system-shield-state == "stopped" || root.system-shield-state == "restricted" ? Theme.warning-fg
+                                : Theme.text-secondary;
+                            bg: root.system-shield-state == "active" ? Theme.success-bg
+                                : root.system-shield-state == "invalid" ? Theme.danger-bg
+                                : root.system-shield-state == "stopped" || root.system-shield-state == "restricted" ? Theme.warning-bg
+                                : Theme.surface-muted;
+                            stroke: root.system-shield-state == "active" ? Theme.success-border
+                                : root.system-shield-state == "invalid" ? Theme.danger-border
+                                : root.system-shield-state == "stopped" || root.system-shield-state == "restricted" ? Theme.warning-border
+                                : Theme.border-subtle;
+                        }
+                    }
+                }
+            }
+        }
+
+        TwCard {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 0px;
+                spacing: 0px;
+                Rectangle { height: 2px; background: @linear-gradient(90deg, #D97706 0%, #FBBF24 100%); }
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 6px;
+                    Text { text: "RÈGLES ACTIVES"; color: Theme.text-muted; font-size: 12px; font-weight: 700; }
+                    Text { text: root.rules-count + " règle(s)"; color: Theme.text; font-size: 17px; font-weight: 700; overflow: elide; }
+                }
+            }
+        }
+
+        TwCard {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 0px;
+                spacing: 0px;
+                Rectangle { height: 2px; background: @linear-gradient(90deg, #0284C7 0%, #22D3EE 100%); }
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 6px;
+                    Text { text: "COFFRE SECRETS"; color: Theme.text-muted; font-size: 12px; font-weight: 700; }
+                    Text { text: root.vault-count + " secret(s)"; color: Theme.text; font-size: 17px; font-weight: 700; overflow: elide; }
+                }
+            }
+        }
+
+        TwCard {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 0px;
+                spacing: 0px;
+                Rectangle {
+                    height: 2px;
+                    background: root.audit-ok
+                        ? @linear-gradient(90deg, #059669 0%, #34D399 100%)
+                        : @linear-gradient(90deg, #DC2626 0%, #FB7185 100%);
+                }
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 6px;
+                    Text { text: "INTÉGRITÉ AUDIT"; color: Theme.text-muted; font-size: 12px; font-weight: 700; }
+                    HorizontalLayout {
+                        alignment: start;
+                        TwBadge {
+                            text: root.audit-status-label;
+                            fg: root.audit-ok ? Theme.success-fg : Theme.danger-fg;
+                            bg: root.audit-ok ? Theme.success-bg : Theme.danger-bg;
+                            stroke: root.audit-ok ? Theme.success-border : Theme.danger-border;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Onboarding guidé : configuration vierge (aucune règle, aucun secret, aucun hôte).
+    if root.rules-count == 0 && root.vault-count == 0 && root.hosts-count == 0: TwCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            Text { text: "Bien démarrer avec Malo"; color: Theme.text; font-size: 16px; font-weight: 700; }
+            Text {
+                text: "Configuration vierge détectée : aucune règle, aucun secret, aucun hôte SSH. Suivez ces trois étapes pour activer votre bouclier déterministe (aucune donnée ne quitte votre machine).";
+                color: Theme.text-secondary;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                SecondaryButton { text: "1. Protéger des fichiers"; compact: true; clicked => { root.current-page = 1; } }
+                SecondaryButton { text: "2. Déclarer un hôte SSH"; compact: true; clicked => { root.current-page = 2; } }
+                PrimaryButton { text: "3. Enregistrer un secret"; compact: true; clicked => { root.current-page = 3; } }
+            }
+        }
+    }
+
+    // Quick action toolbar
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        SecondaryButton { text: "Vérifier un dépôt"; compact: true; clicked => { root.current-page = 4; } }
+        SecondaryButton { text: "Vérifier la chaîne SHA-256"; compact: true; clicked => { root.verify-audit(); } }
+        SecondaryButton { text: "Configurer les niveaux"; compact: true; clicked => { root.current-page = 6; } }
+    }
+
+    // Recent decisions table card
+    TwCard {
+        vertical-stretch: 1;
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 12px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 10px;
+                Text {
+                    text: "Dernières décisions journalisées";
+                    color: Theme.text;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "Chaîne SHA-256 append-only";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                SecondaryButton {
+                    text: "Tout voir";
+                    compact: true;
+                    clicked => { root.current-page = 5; }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            if root.recent-audit-rows.length == 0: EmptyState {
+                icon-name: "audit";
+                title: "Aucun événement enregistré";
+                hint: "Les décisions journalisées (refus, autorisations, actions CLI/GUI) apparaîtront ici, chaîne SHA-256 vérifiée.";
+                vertical-stretch: 1;
+            }
+            ListView {
+                vertical-stretch: 1;
+                for row in root.recent-audit-rows: Rectangle {
+                    height: 39px;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        spacing: 10px;
+                        Text { text: "#" + row.seq; color: Theme.text-muted; font-size: 12px; width: 44px; vertical-alignment: center; overflow: elide; }
+                        Rectangle {
+                            width: 82px;
+                            background: transparent;
+                            HorizontalLayout {
+                                alignment: start;
+                                VerticalLayout {
+                                    alignment: center;
+                                    TwBadge {
+                                        max-width: 80px;
+                                        text: row.decision;
+                                        fg: row.decision == "Refus" || row.decision == "Alerte" ? Theme.danger-fg
+                                            : row.decision == "Autorisé" ? Theme.success-fg
+                                            : Theme.text-secondary;
+                                        bg: row.decision == "Refus" || row.decision == "Alerte" ? Theme.danger-bg
+                                            : row.decision == "Autorisé" ? Theme.success-bg
+                                            : Theme.surface-muted;
+                                        stroke: row.decision == "Refus" || row.decision == "Alerte" ? Theme.danger-border
+                                            : row.decision == "Autorisé" ? Theme.success-border
+                                            : Theme.border-subtle;
+                                    }
+                                }
+                            }
+                        }
+                        Text { text: row.category; color: Theme.text-secondary; font-size: 12px; font-weight: 600; width: 76px; vertical-alignment: center; overflow: elide; }
+                        Text { text: row.target; color: Theme.text; font-size: 13px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                        Text { text: row.time; color: Theme.text-muted; font-size: 12px; vertical-alignment: center; overflow: elide; }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Theme.border-subtle; }
+                }
+            }
+        }
+    }
+}

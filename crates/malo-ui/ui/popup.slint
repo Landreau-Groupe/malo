@@ -23,8 +23,8 @@ component UnverifiedReasonBanner inherits Rectangle {
     border-color: Theme.warning-border;
 
     VerticalLayout {
-        padding: 13px;
-        spacing: 5px;
+        padding: 16px;
+        spacing: 6px;
         HorizontalLayout {
             spacing: 7px;
             alignment: start;
@@ -39,7 +39,7 @@ component UnverifiedReasonBanner inherits Rectangle {
             Text {
                 text: "POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ)";
                 color: Theme.warning-fg;
-                font-size: 10.5px;
+                font-size: 12px;
                 font-weight: 700;
                 vertical-alignment: center;
                 overflow: elide;
@@ -48,7 +48,7 @@ component UnverifiedReasonBanner inherits Rectangle {
         Text {
             text: root.text != "" ? root.text : root.empty-hint;
             color: root.text != "" ? Theme.text : Theme.text-muted;
-            font-size: 12.5px;
+            font-size: 13px;
             wrap: word-wrap;
         }
     }
@@ -123,8 +123,8 @@ export component ApprovalPopupWindow inherits Window {
             }
             VerticalLayout {
                 vertical-stretch: 1;
-                padding: 22px;
-                spacing: 14px;
+                padding: 24px;
+                spacing: 16px;
 
                 // Header moderne avec squircle sémantique
             HorizontalLayout {
@@ -223,13 +223,13 @@ export component ApprovalPopupWindow inherits Window {
                     VerticalLayout {
                         width: parent.visible-width;
                         alignment: start;
-                        padding: 15px;
-                        spacing: 9px;
+                        padding: 16px;
+                        spacing: 10px;
 
                         Text {
                             text: "CIBLE EXACTE (" + root.action-text + ")";
                             color: Theme.text-muted;
-                            font-size: 10.5px;
+                            font-size: 12px;
                             font-weight: 700;
                         }
                         Text {
@@ -242,7 +242,7 @@ export component ApprovalPopupWindow inherits Window {
                         if root.caller-cmd != "": Text {
                             text: "Appelant (non fiable) : " + root.caller-cmd;
                             color: Theme.text-muted;
-                            font-size: 11.5px;
+                            font-size: 12px;
                             wrap: word-wrap;
                         }
                         if root.commands-text != "": Rectangle {
@@ -256,7 +256,7 @@ export component ApprovalPopupWindow inherits Window {
                                 Text {
                                     text: root.commands-text;
                                     color: Theme.text;
-                                    font-size: 12.5px;
+                                    font-size: 13px;
                                     wrap: word-wrap;
                                 }
                             }
@@ -276,7 +276,7 @@ export component ApprovalPopupWindow inherits Window {
                     Text {
                         text: "ATTENTION — ACTION CRITIQUE IRRÉVERSIBLE OU PRIVILÉGIÉE";
                         color: Theme.danger-fg;
-                        font-size: 11px;
+                        font-size: 12px;
                         font-weight: 700;
                     }
                     Text {
@@ -300,7 +300,7 @@ export component ApprovalPopupWindow inherits Window {
                 Text {
                     text: "Motif de refus (optionnel) · Échap pour refuser";
                     color: Theme.text-muted;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     height: 16px;
                 }
                 TwInput {
@@ -346,7 +346,7 @@ export component ApprovalPopupWindow inherits Window {
                     Text {
                         text: "J'ai lu et vérifié la commande exacte ci-dessus";
                         color: Theme.text;
-                        font-size: 12.5px;
+                        font-size: 13px;
                         font-weight: 600;
                         vertical-alignment: center;
                     }
@@ -572,13 +572,13 @@ export component SecretPromptWindow inherits Window {
                                 Text {
                                     text: "COMMANDE DESTINATAIRE (INJECTION AVEUGLE)";
                                     color: Theme.text-muted;
-                                    font-size: 10px;
+                                    font-size: 12px;
                                     font-weight: 700;
                                 }
                                 Text {
                                     text: root.command-preview;
                                     color: Theme.text;
-                                    font-size: 12.5px;
+                                    font-size: 13px;
                                     wrap: word-wrap;
                                 }
                             }
@@ -587,7 +587,7 @@ export component SecretPromptWindow inherits Window {
                         if root.caller-cmd != "": Text {
                             text: "Appelant (non fiable) : " + root.caller-cmd;
                             color: Theme.text-muted;
-                            font-size: 11.5px;
+                            font-size: 12px;
                             wrap: word-wrap;
                         }
                     }
@@ -606,7 +606,7 @@ export component SecretPromptWindow inherits Window {
                 Text {
                     text: "Valeur du secret (masquée · Ctrl/Cmd+V · Échap pour refuser)";
                     color: Theme.text;
-                    font-size: 12.5px;
+                    font-size: 13px;
                     font-weight: 600;
                     height: 18px;
                 }
@@ -628,7 +628,7 @@ export component SecretPromptWindow inherits Window {
                 if root.error-text != "": Text {
                     text: root.error-text;
                     color: Theme.danger-fg;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     font-weight: 600;
                     wrap: word-wrap;
                 }
@@ -667,7 +667,7 @@ export component SecretPromptWindow inherits Window {
                 Text {
                     text: "Motif de refus (optionnel)";
                     color: Theme.text-muted;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     height: 16px;
                 }
                 TwInput {
@@ -859,7 +859,7 @@ export component SshHostPromptWindow inherits Window {
                                 Text {
                                     text: "Profil PROD : cet hôte sera enregistré, mais toute commande en attente restera bloquée par défaut.";
                                     color: Theme.danger-fg;
-                                    font-size: 11.5px;
+                                    font-size: 12px;
                                     font-weight: 600;
                                     wrap: word-wrap;
                                 }
@@ -878,13 +878,13 @@ export component SshHostPromptWindow inherits Window {
                                 Text {
                                     text: "COMMANDE(S) EN ATTENTE D'APPROBATION";
                                     color: Theme.text-muted;
-                                    font-size: 10px;
+                                    font-size: 12px;
                                     font-weight: 700;
                                 }
                                 Text {
                                     text: root.command-preview;
                                     color: Theme.text;
-                                    font-size: 12.5px;
+                                    font-size: 13px;
                                     wrap: word-wrap;
                                 }
                             }
@@ -893,7 +893,7 @@ export component SshHostPromptWindow inherits Window {
                         if root.caller-cmd != "": Text {
                             text: "Appelant (non fiable) : " + root.caller-cmd;
                             color: Theme.text-muted;
-                            font-size: 11.5px;
+                            font-size: 12px;
                             wrap: word-wrap;
                         }
                     }
@@ -914,7 +914,7 @@ export component SshHostPromptWindow inherits Window {
                     Text {
                         text: "Environnement";
                         color: Theme.text;
-                        font-size: 12.5px;
+                        font-size: 13px;
                         font-weight: 600;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
@@ -930,7 +930,7 @@ export component SshHostPromptWindow inherits Window {
                 if root.has-caller-suggested-target: Text {
                     text: "Suggestion pré-remplie par l'appelant (non vérifiée) — contrôlez l'adresse avant validation.";
                     color: Theme.warning-fg;
-                    font-size: 11px;
+                    font-size: 12px;
                     font-weight: 600;
                     wrap: word-wrap;
                 }
@@ -940,7 +940,7 @@ export component SshHostPromptWindow inherits Window {
                     VerticalLayout {
                         horizontal-stretch: 2;
                         spacing: 4px;
-                        Text { text: "Utilisateur"; color: Theme.text; font-size: 11.5px; font-weight: 600; }
+                        Text { text: "Utilisateur"; color: Theme.text; font-size: 12px; font-weight: 600; }
                         TwInput {
                             text <=> root.user-input;
                             placeholder: "ex. deploy";
@@ -956,7 +956,7 @@ export component SshHostPromptWindow inherits Window {
                     VerticalLayout {
                         horizontal-stretch: 4;
                         spacing: 4px;
-                        Text { text: "Adresse / Hôte"; color: Theme.text; font-size: 11.5px; font-weight: 600; }
+                        Text { text: "Adresse / Hôte"; color: Theme.text; font-size: 12px; font-weight: 600; }
                         TwInput {
                             text <=> root.host-input;
                             placeholder: "ex. 10.0.0.9 ou dev.exemple.internal";
@@ -972,7 +972,7 @@ export component SshHostPromptWindow inherits Window {
                     VerticalLayout {
                         width: 88px;
                         spacing: 4px;
-                        Text { text: "Port"; color: Theme.text; font-size: 11.5px; font-weight: 600; }
+                        Text { text: "Port"; color: Theme.text; font-size: 12px; font-weight: 600; }
                         TwInput {
                             text <=> root.port-input;
                             placeholder: "22";
@@ -992,7 +992,7 @@ export component SshHostPromptWindow inherits Window {
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 4px;
-                        Text { text: "Clé SSH (-i, optionnel)"; color: Theme.text; font-size: 11.5px; font-weight: 600; }
+                        Text { text: "Clé SSH (-i, optionnel)"; color: Theme.text; font-size: 12px; font-weight: 600; }
                         TwInput {
                             text <=> root.identity-input;
                             placeholder: "ex. ~/.ssh/id_ed25519";
@@ -1002,7 +1002,7 @@ export component SshHostPromptWindow inherits Window {
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 4px;
-                        Text { text: "Mot de passe SSH (coffre, optionnel)"; color: Theme.text; font-size: 11.5px; font-weight: 600; }
+                        Text { text: "Mot de passe SSH (coffre, optionnel)"; color: Theme.text; font-size: 12px; font-weight: 600; }
                         TwInput {
                             text <=> root.password-input;
                             input-type: password;
@@ -1015,14 +1015,14 @@ export component SshHostPromptWindow inherits Window {
                 Text {
                     text: "Le mot de passe éventuel est chiffré dans le coffre Malo (jamais dans malo.toml, ni lisible par l'agent, ni passé dans argv).";
                     color: Theme.cyan-fg;
-                    font-size: 10.5px;
+                    font-size: 12px;
                     wrap: word-wrap;
                 }
 
                 if root.error-text != "": Text {
                     text: root.error-text;
                     color: Theme.danger-fg;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     font-weight: 600;
                     wrap: word-wrap;
                 }
@@ -1059,7 +1059,7 @@ export component SshHostPromptWindow inherits Window {
                 Text {
                     text: "Motif de refus (optionnel) · Échap pour refuser";
                     color: Theme.text-muted;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     height: 16px;
                 }
                 TwInput {

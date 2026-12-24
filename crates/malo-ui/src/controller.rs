@@ -40,6 +40,49 @@ fn safe_err(err: &MaloError) -> String {
     strip_unsafe_display_chars(&err.to_string())
 }
 
+/// Recherche texte temps réel (insensible à la casse) sur un champ affiché.
+fn text_matches(query: &str, haystack: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty() || haystack.to_lowercase().contains(&q)
+}
+
+/// Déduit la sévérité d'un toast depuis le message produit par les handlers existants :
+/// 0 = info, 1 = succès, 2 = avertissement (ALERTE audit partielle), 3 = erreur/refus.
+fn status_kind_for(msg: &str) -> i32 {
+    let is_error = msg.contains("Erreur")
+        || msg.contains("Échec")
+        || msg.contains("impossible")
+        || msg.contains("ALTÉRATION")
+        || msg.contains("annulé")
+        || msg.contains("invalide")
+        || msg.starts_with("ALERTE")
+        || msg.starts_with("Refus")
+        || msg.starts_with("REFUS");
+    let is_warning = !is_error && msg.contains("ALERTE");
+    let is_success = !is_error
+        && !is_warning
+        && (msg.contains("enregistré")
+            || msg.contains("retiré")
+            || msg.contains("retirée")
+            || msg.contains("mis à jour")
+            || msg.starts_with("Chaîne vérifiée"));
+    if is_error {
+        3
+    } else if is_warning {
+        2
+    } else {
+        i32::from(is_success)
+    }
+}
+
+/// Affiche un toast typé (remplace les anciens `set_status_banner` directs).
+fn flash(ui: &MaloMainWindow, msg: impl Into<String>) {
+    let msg: String = msg.into();
+    let kind = status_kind_for(&msg);
+    ui.set_status_kind(kind);
+    ui.set_status_banner(msg.into());
+}
+
 fn category_label_fr(cat: AuditCategory) -> &'static str {
     match cat {
         AuditCategory::Guard => "Fichiers",
@@ -130,6 +173,10 @@ struct UiState {
     vault: VaultFile,
     vault_load_error: Option<String>,
     audit_filter: String,
+    guard_search: String,
+    ssh_search: String,
+    vault_search: String,
+    audit_search: String,
     audit_cache: Vec<AuditEntry>,
     audit_ok: bool,
     audit_status_detail: String,
@@ -255,7 +302,13 @@ impl UiState {
         self.audit_cache
             .iter()
             .rev()
-            .filter(|e| self.audit_filter == "all" || e.category.as_str() == self.audit_filter)
+            .filter(|e| {
+                (self.audit_filter == "all" || e.category.as_str() == self.audit_filter)
+                    && (text_matches(&self.audit_search, &e.target)
+                        || text_matches(&self.audit_search, &e.detail)
+                        || text_matches(&self.audit_search, category_label_fr(e.category))
+                        || text_matches(&self.audit_search, decision_label_fr(e.decision)))
+            })
             .take(MAX_DISPLAY_AUDIT_ROWS)
             .map(audit_entry_to_row)
             .collect()
@@ -337,13 +390,8 @@ impl UiState {
         rows
     }
 
-    fn build_snapshot(&self) -> ViewSnapshot {
-        let level = self.config.security_level;
-        let rule_rows = self.build_rule_rows();
-        let rules_count = rule_rows.len();
-
-        let host_rows: Vec<HostRow> = self
-            .config
+    fn build_host_rows(&self) -> Vec<HostRow> {
+        self.config
             .ssh
             .hosts
             .iter()
@@ -378,7 +426,42 @@ impl UiState {
                     has_password: h.password_secret.is_some(),
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// Filtre les lignes affichées selon les recherches temps réel (les compteurs
+    /// KPI/onboarding sont calculés avant filtrage et restent des totaux).
+    fn apply_search_filters(
+        &self,
+        rule_rows: &mut Vec<RuleRow>,
+        host_rows: &mut Vec<HostRow>,
+        secret_rows: &mut Vec<SecretRow>,
+    ) {
+        rule_rows.retain(|r| {
+            text_matches(&self.guard_search, &r.pattern)
+                || text_matches(&self.guard_search, &r.label)
+                || text_matches(&self.guard_search, &r.kind)
+        });
+        host_rows.retain(|h| {
+            text_matches(&self.ssh_search, &h.alias)
+                || text_matches(&self.ssh_search, &h.target)
+                || text_matches(&self.ssh_search, &h.environment)
+        });
+        secret_rows.retain(|e| {
+            text_matches(&self.vault_search, &e.name)
+                || text_matches(&self.vault_search, &e.env_var)
+                || text_matches(&self.vault_search, &e.description)
+                || text_matches(&self.vault_search, &e.kind)
+        });
+    }
+
+    fn build_snapshot(&self) -> ViewSnapshot {
+        let level = self.config.security_level;
+        let mut rule_rows = self.build_rule_rows();
+        let rules_count = rule_rows.len();
+
+        let mut host_rows = self.build_host_rows();
+        let hosts_count = i32::try_from(host_rows.len()).unwrap_or(0);
 
         let recent_rows: Vec<AuditRow> = self
             .audit_cache
@@ -391,7 +474,7 @@ impl UiState {
         // Filter BEFORE truncating to 100 rows so older SSH/Check events remain visible!
         let filtered_rows = self.build_filtered_audit_rows();
 
-        let secret_rows: Vec<SecretRow> = self
+        let mut secret_rows: Vec<SecretRow> = self
             .vault
             .entries
             .iter()
@@ -406,6 +489,8 @@ impl UiState {
             })
             .collect();
         let vault_count = i32::try_from(secret_rows.len()).unwrap_or(0);
+
+        self.apply_search_filters(&mut rule_rows, &mut host_rows, &mut secret_rows);
 
         let mascot_state = self.mascot_state();
         let system_shield = malo_ipc::inspect_system_shield();
@@ -431,6 +516,7 @@ impl UiState {
             },
             rules_count: i32::try_from(rules_count).unwrap_or(0),
             vault_count,
+            hosts_count,
             rule_rows,
             host_rows,
             secret_rows,
@@ -464,6 +550,7 @@ struct ViewSnapshot {
     critical: CriticalSettingsSnapshot,
     rules_count: i32,
     vault_count: i32,
+    hosts_count: i32,
     rule_rows: Vec<RuleRow>,
     host_rows: Vec<HostRow>,
     secret_rows: Vec<SecretRow>,
@@ -497,6 +584,7 @@ fn apply_snapshot(ui: &MaloMainWindow, snap: ViewSnapshot) {
     ui.set_sudo_secret_input(snap.critical.sudo_secret_name.into());
     ui.set_rules_count(snap.rules_count);
     ui.set_vault_count(snap.vault_count);
+    ui.set_hosts_count(snap.hosts_count);
     ui.set_guard_rules(ModelRc::new(VecModel::from(snap.rule_rows)));
     ui.set_ssh_hosts(ModelRc::new(VecModel::from(snap.host_rows)));
     ui.set_vault_secrets(ModelRc::new(VecModel::from(snap.secret_rows)));
@@ -563,6 +651,10 @@ pub fn wire_main_window(
         vault,
         vault_load_error: vault_load_error.clone(),
         audit_filter: "all".to_owned(),
+        guard_search: String::new(),
+        ssh_search: String::new(),
+        vault_search: String::new(),
+        audit_search: String::new(),
         audit_cache: Vec::new(),
         audit_ok: true,
         audit_status_detail: String::new(),
@@ -587,25 +679,25 @@ pub fn wire_main_window(
     apply_snapshot(ui, initial_snap);
     match (config_load_error, vault_load_error) {
         (Some(cfg_err), Some(vault_err)) => {
-            ui.set_status_banner(
+            flash(
+                ui,
                 format!(
                     "ALERTE : malo.toml ({cfg_err}) et coffre secrets ({vault_err}) invalides (mode lecture seule activé)"
-                )
-                .into(),
+                ),
             );
         }
         (Some(err_msg), None) => {
-            ui.set_status_banner(
+            flash(
+                ui,
                 format!(
                     "ALERTE : malo.toml existant invalide (mode lecture seule activé) : {err_msg}"
-                )
-                .into(),
+                ),
             );
         }
         (None, Some(err_msg)) => {
-            ui.set_status_banner(
-                format!("ALERTE : coffre secrets existant invalide (lecture seule) : {err_msg}")
-                    .into(),
+            flash(
+                ui,
+                format!("ALERTE : coffre secrets existant invalide (lecture seule) : {err_msg}"),
             );
         }
         (None, None) => {}
@@ -647,7 +739,62 @@ pub fn wire_main_window(
     wire_governance_callbacks(ui, &state);
     wire_audit_callbacks(ui, &state);
     wire_settings_callbacks(ui, &state);
+    wire_search_callbacks(ui, &state);
     Ok(())
+}
+
+fn wire_search_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_search_guards(move |q| {
+        let snap = {
+            let mut s = st.borrow_mut();
+            s.guard_search = q.to_string();
+            s.build_snapshot()
+        };
+        if let Some(w) = weak.upgrade() {
+            apply_snapshot(&w, snap);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_search_ssh_hosts(move |q| {
+        let snap = {
+            let mut s = st.borrow_mut();
+            s.ssh_search = q.to_string();
+            s.build_snapshot()
+        };
+        if let Some(w) = weak.upgrade() {
+            apply_snapshot(&w, snap);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_search_vault(move |q| {
+        let snap = {
+            let mut s = st.borrow_mut();
+            s.vault_search = q.to_string();
+            s.build_snapshot()
+        };
+        if let Some(w) = weak.upgrade() {
+            apply_snapshot(&w, snap);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let st = Rc::clone(state);
+    ui.on_search_audit(move |q| {
+        let snap = {
+            let mut s = st.borrow_mut();
+            s.audit_search = q.to_string();
+            s.build_snapshot()
+        };
+        if let Some(w) = weak.upgrade() {
+            apply_snapshot(&w, snap);
+        }
+    });
 }
 
 fn wire_vault_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
@@ -737,7 +884,7 @@ fn wire_vault_save_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                 w.set_new_secret_env_var("".into());
                 w.set_new_secret_desc("".into());
             }
-            w.set_status_banner(msg.into());
+            flash(&w, msg);
             apply_snapshot(&w, snap);
         }
     });
@@ -795,7 +942,7 @@ fn wire_vault_remove_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>)
             (msg, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
-            w.set_status_banner(msg.into());
+            flash(&w, msg);
             apply_snapshot(&w, snap);
         }
     });
@@ -810,9 +957,7 @@ fn wire_vault_prompt_demo_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiSta
             Ok(r) => r,
             Err(err) => {
                 if let Some(w) = weak.upgrade() {
-                    w.set_status_banner(
-                        format!("Erreur pop-up secret : {}", safe_err(&err)).into(),
-                    );
+                    flash(&w, format!("Erreur pop-up secret : {}", safe_err(&err)));
                 }
                 return;
             }
@@ -836,7 +981,7 @@ fn wire_vault_prompt_demo_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiSta
                 );
                 st_done.borrow_mut().active_popup = None;
                 if let Some(w) = weak_done.upgrade() {
-                    w.set_status_banner(msg.into());
+                    flash(&w, msg);
                 }
             },
         ) {
@@ -845,9 +990,7 @@ fn wire_vault_prompt_demo_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiSta
             }
             Err(err) => {
                 if let Some(w) = weak.upgrade() {
-                    w.set_status_banner(
-                        format!("Pop-up secret impossible : {}", safe_err(&err)).into(),
-                    );
+                    flash(&w, format!("Pop-up secret impossible : {}", safe_err(&err)));
                 }
             }
         }
@@ -881,7 +1024,7 @@ fn wire_guard_add_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                 let snap = s.build_snapshot();
                 drop(s);
                 if let Some(w) = weak.upgrade() {
-                    w.set_status_banner(msg.into());
+                    flash(&w, msg);
                     apply_snapshot(&w, snap);
                 }
                 return;
@@ -925,7 +1068,7 @@ fn wire_guard_add_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             (msg, ok, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
-            w.set_status_banner(msg.into());
+            flash(&w, msg);
             if clear_inputs {
                 w.set_new_rule_value("".into());
                 w.set_new_rule_label("".into());
@@ -983,7 +1126,7 @@ fn wire_guard_remove_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>)
             (msg, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
-            w.set_status_banner(result.0.into());
+            flash(&w, result.0);
             apply_snapshot(&w, result.1);
         }
     });
@@ -1270,9 +1413,7 @@ fn wire_ssh_update_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             let Some(env) = parse_env_label(&env_s) else {
                 if let Some(w) = weak.upgrade() {
                     w.set_new_host_password("".into());
-                    w.set_status_banner(
-                        "Environnement invalide : attendu dev, staging ou prod.".into(),
-                    );
+                    flash(&w, "Environnement invalide : attendu dev, staging ou prod.");
                 }
                 return;
             };
@@ -1299,7 +1440,7 @@ fn wire_ssh_update_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             };
             if let Some(w) = weak.upgrade() {
                 w.set_new_host_password("".into());
-                w.set_status_banner(msg.into());
+                flash(&w, msg);
                 if ok {
                     clear_host_form_ui(&w);
                 }
@@ -1319,9 +1460,7 @@ fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             let Some(env) = parse_env_label(&env_s) else {
                 if let Some(w) = weak.upgrade() {
                     w.set_new_host_password("".into());
-                    w.set_status_banner(
-                        "Environnement invalide : attendu dev, staging ou prod.".into(),
-                    );
+                    flash(&w, "Environnement invalide : attendu dev, staging ou prod.");
                 }
                 return;
             };
@@ -1347,7 +1486,7 @@ fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             };
             if let Some(w) = weak.upgrade() {
                 w.set_new_host_password("".into());
-                w.set_status_banner(msg.into());
+                flash(&w, msg);
                 if clear_inputs {
                     clear_host_form_ui(&w);
                 }
@@ -1386,7 +1525,7 @@ fn wire_ssh_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
                 w.set_new_host_password("".into());
                 clear_host_form_ui(&w);
             }
-            w.set_status_banner(result.0.into());
+            flash(&w, result.0);
             apply_snapshot(&w, result.1);
         }
     });
@@ -1404,9 +1543,7 @@ fn wire_ssh_host_prompt_demo_callback(ui: &MaloMainWindow, state: &Rc<RefCell<Ui
             Ok(r) => r,
             Err(err) => {
                 if let Some(w) = weak.upgrade() {
-                    w.set_status_banner(
-                        format!("Erreur pop-up hôte SSH : {}", safe_err(&err)).into(),
-                    );
+                    flash(&w, format!("Erreur pop-up hôte SSH : {}", safe_err(&err)));
                 }
                 return;
             }
@@ -1437,7 +1574,7 @@ fn wire_ssh_host_prompt_demo_callback(ui: &MaloMainWindow, state: &Rc<RefCell<Ui
                 };
                 st_done.borrow_mut().active_popup = None;
                 if let Some(w) = weak_done.upgrade() {
-                    w.set_status_banner(msg.into());
+                    flash(&w, msg);
                 }
             },
         ) {
@@ -1446,8 +1583,9 @@ fn wire_ssh_host_prompt_demo_callback(ui: &MaloMainWindow, state: &Rc<RefCell<Ui
             }
             Err(err) => {
                 if let Some(w) = weak.upgrade() {
-                    w.set_status_banner(
-                        format!("Pop-up hôte SSH impossible : {}", safe_err(&err)).into(),
+                    flash(
+                        &w,
+                        format!("Pop-up hôte SSH impossible : {}", safe_err(&err)),
                     );
                 }
             }
@@ -1662,7 +1800,7 @@ fn wire_audit_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>>) {
             (s.audit_status_detail.clone(), s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
-            w.set_status_banner(msg.into());
+            flash(&w, msg);
             apply_snapshot(&w, snap);
         }
     });
@@ -1779,7 +1917,7 @@ fn wire_settings_raw_approved_callback(ui: &MaloMainWindow, state: &Rc<RefCell<U
             (msg, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
-            w.set_status_banner(msg.into());
+            flash(&w, msg);
             apply_snapshot(&w, snap);
         }
     });
@@ -1815,7 +1953,7 @@ fn wire_settings_prod_approved_callback(ui: &MaloMainWindow, state: &Rc<RefCell<
             (msg, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
-            w.set_status_banner(msg.into());
+            flash(&w, msg);
             apply_snapshot(&w, snap);
         }
     });
@@ -1860,7 +1998,7 @@ fn wire_settings_sudo_approved_callback(ui: &MaloMainWindow, state: &Rc<RefCell<
             (msg, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
-            w.set_status_banner(msg.into());
+            flash(&w, msg);
             apply_snapshot(&w, snap);
         }
     });
@@ -1876,9 +2014,7 @@ fn wire_settings_sudo_secret_callback(ui: &MaloMainWindow, state: &Rc<RefCell<Ui
         } else {
             if let Err(err) = malo_core::vault::validate_secret_name(&trimmed) {
                 if let Some(w) = weak.upgrade() {
-                    w.set_status_banner(
-                        format!("Nom de secret invalide : {}", safe_err(&err)).into(),
-                    );
+                    flash(&w, format!("Nom de secret invalide : {}", safe_err(&err)));
                 }
                 return;
             }
@@ -1917,7 +2053,7 @@ fn wire_settings_sudo_secret_callback(ui: &MaloMainWindow, state: &Rc<RefCell<Ui
             (msg, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
-            w.set_status_banner(msg.into());
+            flash(&w, msg);
             apply_snapshot(&w, snap);
         }
     });
@@ -1981,7 +2117,7 @@ fn wire_settings_level_callbacks(ui: &MaloMainWindow, state: &Rc<RefCell<UiState
             (msg, refreshed_preview, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
-            w.set_status_banner(msg.into());
+            flash(&w, msg);
             w.set_selected_preview_level(lvl);
             w.set_level_preview_text(refreshed_preview.into());
             apply_snapshot(&w, snap);
@@ -1995,12 +2131,10 @@ fn wire_settings_timeout_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiStat
     ui.on_save_timeout(move |raw| {
         let Ok(val) = raw.trim().parse::<u64>() else {
             if let Some(w) = weak.upgrade() {
-                w.set_status_banner(
-                    format!(
+                flash(&w, format!(
                         "Timeout invalide : entier entre {MIN_TIMEOUT_SECONDS} et {MAX_TIMEOUT_SECONDS} attendu."
                     )
-                    .into(),
-                );
+                    );
             }
             return;
         };
@@ -2026,7 +2160,7 @@ fn wire_settings_timeout_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiStat
             (msg, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
-            w.set_status_banner(msg.into());
+            flash(&w, msg);
             apply_snapshot(&w, snap);
         }
     });
@@ -2066,7 +2200,7 @@ fn wire_settings_notify_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState
             (msg, s.build_snapshot())
         };
         if let Some(w) = weak.upgrade() {
-            w.set_status_banner(msg.into());
+            flash(&w, msg);
             apply_snapshot(&w, snap);
         }
     });
@@ -2081,7 +2215,7 @@ fn wire_settings_popup_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>
             Ok(r) => r,
             Err(err) => {
                 if let Some(w) = weak.upgrade() {
-                    w.set_status_banner(format!("Erreur pop-up : {}", safe_err(&err)).into());
+                    flash(&w, format!("Erreur pop-up : {}", safe_err(&err)));
                 }
                 return;
             }
@@ -2101,7 +2235,7 @@ fn wire_settings_popup_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>
             );
             st_done.borrow_mut().active_popup = None;
             if let Some(w) = weak_done.upgrade() {
-                w.set_status_banner(msg.into());
+                flash(&w, msg);
             }
         }) {
             Ok(handle) => {
@@ -2109,7 +2243,7 @@ fn wire_settings_popup_callback(ui: &MaloMainWindow, state: &Rc<RefCell<UiState>
             }
             Err(err) => {
                 if let Some(w) = weak.upgrade() {
-                    w.set_status_banner(format!("Pop-up impossible : {}", safe_err(&err)).into());
+                    flash(&w, format!("Pop-up impossible : {}", safe_err(&err)));
                 }
             }
         }
@@ -2177,6 +2311,10 @@ mod tests {
             vault: VaultFile::default(),
             vault_load_error: None,
             audit_filter: "ssh".to_owned(),
+            guard_search: String::new(),
+            ssh_search: String::new(),
+            vault_search: String::new(),
+            audit_search: String::new(),
             audit_cache: Vec::new(),
             audit_ok: true,
             audit_status_detail: String::new(),
@@ -2264,6 +2402,10 @@ mod tests {
             vault,
             vault_load_error: None,
             audit_filter: "all".to_owned(),
+            guard_search: String::new(),
+            ssh_search: String::new(),
+            vault_search: String::new(),
+            audit_search: String::new(),
             audit_cache: Vec::new(),
             audit_ok: true,
             audit_status_detail: String::new(),

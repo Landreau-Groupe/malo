@@ -1,4 +1,6 @@
 // Design system moderne Malo (Obsidian Slate sombre + Snow Slate clair, contrastes WCAG AA/AAA).
+// Jetons 2026 : typographie lisible (corps >= 13px, labels >= 12px), espacement xs→2xl,
+// rayons harmonisés et hiérarchie de surfaces canvas/surface/elevated/hover/active.
 export global Theme {
     in-out property <bool> dark-mode: true;
 
@@ -12,11 +14,18 @@ export global Theme {
     out property <color> surface-hover: dark-mode ? #232E45 : #E2E8F0;
     out property <color> input-bg: dark-mode ? #0D131F : #FFFFFF;
 
+    // Hiérarchie de surfaces moderne : canvas < surface < elevated, états hover/active.
+    out property <color> canvas: dark-mode ? #0B0F17 : #F8FAFC;
+    out property <color> elevated: dark-mode ? #1B2538 : #FFFFFF;
+    out property <color> active: dark-mode ? #232E45 : #E2E8F0;
+    // Voile plein écran des modales (confirmations destructrices).
+    out property <color> scrim: dark-mode ? #020617B3 : #0F172A8C;
+
     // Segmented control (rail profond + pilule active lumineuse)
     out property <color> segmented-rail: dark-mode ? #0A0E17 : #F1F5F9;
     out property <color> segmented-active: dark-mode ? #1F2A40 : #FFFFFF;
 
-    // Bordures & anneaux de focus (WCAG 1.4.11 contraste non-texte >= 3:1)
+    // Bordures subtiles & anneaux de focus (WCAG 1.4.11 contraste non-texte >= 3:1)
     out property <color> border-subtle: dark-mode ? #1F2B42 : #E2E8F0;
     out property <color> border-input: dark-mode ? #364766 : #94A3B8;
     out property <color> border-strong: dark-mode ? #556A90 : #475569;
@@ -65,7 +74,25 @@ export global Theme {
     out property <color> danger-border: dark-mode ? #881337 : #FECACA;
     out property <color> danger-fg: dark-mode ? #FDA4AF : #B91C1C;
 
+    // Échelle typographique lisible : corps >= 13px, labels >= 12px, titres hiérarchisés.
+    // (Aucune taille inférieure à 12px dans l'interface — suppression des micro-tailles 10,5px.)
+    out property <length> fs-caption: 12px;
+    out property <length> fs-label: 12px;
+    out property <length> fs-body: 13px;
+    out property <length> fs-body-lg: 14px;
+    out property <length> fs-title: 16px;
+    out property <length> fs-page: 20px;
+
+    // Échelle d'espacement harmonisée (4px de base)
+    out property <length> space-xs: 4px;
+    out property <length> space-sm: 8px;
+    out property <length> space-md: 12px;
+    out property <length> space-lg: 16px;
+    out property <length> space-xl: 24px;
+    out property <length> space-2xl: 32px;
+
     // Échelle de rayons modernes
+    out property <length> radius-xs: 6px;
     out property <length> radius-sm: 8px;
     out property <length> radius-md: 12px;
     out property <length> radius-lg: 16px;

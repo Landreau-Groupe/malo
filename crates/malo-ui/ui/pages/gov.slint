@@ -1,0 +1,126 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { FindingRow } from "../models.slint";
+import { PageHeader, PrimaryButton, SecondaryButton, TwBadge, TwCard, TwInput, TwSwitch } from "../components.slint";
+
+// Page Gouvernance Dépôts — check intégrité SHA-256 et synchronisation multi-agents.
+export component GovPage inherits VerticalLayout {
+    in-out property <string> repo-path: ".";
+    in-out property <bool> init-strict: false;
+    in property <string> gov-summary: "";
+    in property <int> gov-summary-level: 0;
+    in property <[FindingRow]> check-findings: [];
+    callback preview-init(string, bool);
+    callback apply-init(string, bool);
+    callback run-check(string);
+    callback shortcut-pressed();
+    callback escape-pressed();
+    spacing: 14px;
+
+    PageHeader {
+        icon-name: "git";
+        title: "Gouvernance Dépôts";
+        subtitle: "Synchronisation multi-agents (AGENTS.md, CLAUDE.md, GEMINI.md, Cursor, Copilot) et contrôle d'intégrité SHA-256.";
+    }
+
+    TwCard {
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                TwInput { shortcut-pressed => { root.shortcut-pressed(); } escape-pressed => { root.escape-pressed(); }
+                    text <=> root.repo-path;
+                    placeholder: "Chemin du dépôt cible";
+                    horizontal-stretch: 1;
+                    accepted => {
+                        if (root.repo-path != "") {
+                            root.run-check(root.repo-path);
+                        }
+                    }
+                }
+                TwSwitch { label: "Profil strict"; checked <=> root.init-strict; }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                PrimaryButton { text: "Lancer check intégrité"; compact: true; enabled: root.repo-path != ""; clicked => { root.run-check(root.repo-path); } }
+                SecondaryButton { text: "Prévisualiser (dry-run)"; compact: true; enabled: root.repo-path != ""; clicked => { root.preview-init(root.repo-path, root.init-strict); } }
+                SecondaryButton { text: "Synchroniser et sceller"; compact: true; enabled: root.repo-path != ""; clicked => { root.apply-init(root.repo-path, root.init-strict); } }
+            }
+            if root.gov-summary != "": Text {
+                text: root.gov-summary;
+                color: root.gov-summary-level == 2 ? Theme.danger-fg
+                    : root.gov-summary-level == 1 ? Theme.warning-fg
+                    : Theme.success-fg;
+                font-size: 13px;
+                font-weight: 500;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    TwCard {
+        vertical-stretch: 1;
+        ScrollView {
+            VerticalLayout {
+                width: parent.visible-width;
+                alignment: start;
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 0px;
+                if root.check-findings.length == 0: Text {
+                    text: "Aucune anomalie affichée. Lancez un contrôle intégrité sur un dépôt ci-dessus.";
+                    color: Theme.text-muted;
+                    font-size: 13px;
+                }
+                for f in root.check-findings: VerticalLayout {
+                    spacing: 0px;
+                    HorizontalLayout {
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 10px;
+                        Rectangle {
+                            width: 80px;
+                            background: transparent;
+                            HorizontalLayout {
+                                alignment: start;
+                                VerticalLayout {
+                                    alignment: center;
+                                    TwBadge {
+                                        max-width: 78px;
+                                        text: f.severity;
+                                        fg: f.severity == "Critique" ? #FFFFFF
+                                            : f.severity == "Élevé" ? Theme.danger-fg
+                                            : f.severity == "Moyen" ? Theme.warning-fg
+                                            : Theme.text-secondary;
+                                        bg: f.severity == "Critique" ? Theme.danger-solid
+                                            : f.severity == "Élevé" ? Theme.danger-bg
+                                            : f.severity == "Moyen" ? Theme.warning-bg
+                                            : Theme.surface-muted;
+                                        stroke: f.severity == "Critique" ? Theme.danger-solid
+                                            : f.severity == "Élevé" ? Theme.danger-border
+                                            : f.severity == "Moyen" ? Theme.warning-border
+                                            : Theme.border-subtle;
+                                    }
+                                }
+                            }
+                        }
+                        Text { text: f.rule-id; color: Theme.text; font-size: 12px; font-weight: 700; width: 118px; overflow: elide; vertical-alignment: center; }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: f.location; color: Theme.text; font-size: 12px; font-weight: 600; overflow: elide; }
+                            Text { text: f.message; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                        }
+                        Text { text: f.fingerprint; color: Theme.text-muted; font-size: 12px; width: 126px; overflow: elide; vertical-alignment: center; }
+                    }
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+                }
+            }
+        }
+    }
+}
