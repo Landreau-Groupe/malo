@@ -78,9 +78,9 @@ impl MeshData {
 impl MeshData {
     /// Checks that triangles wind the same way as their normals and that every index is valid.
     fn assert_sound(&self) {
-        assert!(!self.indices.is_empty());
+        assert_ne!(self.indices, [] as [u32; 0]);
         let (triangles, rest) = self.indices.as_chunks::<3>();
-        assert!(rest.is_empty());
+        assert_eq!(rest, [] as [u32; 0]);
         for tri in triangles {
             assert!(tri.iter().all(|&i| (i as usize) < self.vertices.len()));
             let corner = |i: u32| self.vertices.get(i as usize).copied().unwrap_or_default();
@@ -408,7 +408,7 @@ pub fn torus_arc(
             let b = (iu + 1) * stride + iv;
             let c = (iu + 1) * stride + iv + 1;
             let d = iu * stride + iv + 1;
-            m.push_quad(a, b, c, d);
+            m.push_quad(a, d, c, b);
         }
     }
     m
@@ -760,7 +760,7 @@ pub fn bezier_tube(
 /// overhanging upper circular balcony, and visible stepped overhead circular skylight oculus.
 #[must_use]
 pub fn chamber_rotunda() -> MeshData {
-    const SEGS: usize = 144;
+    const SEGS: usize = 96;
     // Depth and count of the shallow bays carved in the recessed walls
     const BAY: f32 = 0.14;
     const BAYS: f32 = 24.0;
@@ -953,7 +953,7 @@ pub fn volumetric_light_cone(top_r: f32, bot_r: f32, height: f32, segs: usize) -
             if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
                 (ra.get(i), ra.get(i + 1), rb.get(i), rb.get(i + 1))
             {
-                m.push_quad(a0, b0, b1, a1);
+                m.push_quad(a0, a1, b1, b0);
             }
         }
     }

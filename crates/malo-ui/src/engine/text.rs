@@ -101,6 +101,8 @@ pub struct TextEngine {
     row_h: u32,
     cache: HashMap<GlyphKey, GlyphInfo>,
     pub dirty: bool,
+    dirty_y_min: u32,
+    dirty_y_max: u32,
 }
 
 fn load_first_existing(candidates: &[&str]) -> Option<Face> {
@@ -162,13 +164,33 @@ impl TextEngine {
             cursor_y: 1,
             row_h: 0,
             cache: HashMap::new(),
-            dirty: true,
+            dirty: false,
+            dirty_y_min: u32::MAX,
+            dirty_y_max: 0,
         }
     }
 
     #[must_use]
     pub fn atlas_bytes(&self) -> &[u8] {
         &self.atlas
+    }
+
+    /// Returns the modified vertical atlas row range `[y_min, y_max)` since the last upload and
+    /// resets the dirty tracker so unchanged frames upload zero bytes.
+    pub fn take_dirty_rows(&mut self) -> Option<(u32, u32)> {
+        if !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        let y_min = self.dirty_y_min;
+        let y_max = self.dirty_y_max.min(self.atlas_size);
+        self.dirty_y_min = u32::MAX;
+        self.dirty_y_max = 0;
+        if y_min < y_max {
+            Some((y_min, y_max))
+        } else {
+            Some((0, self.atlas_size))
+        }
     }
 
     fn face(&self, style: FontStyle) -> Option<&Face> {
@@ -263,6 +285,8 @@ impl TextEngine {
             self.cursor_x = 1;
             self.cursor_y = 1;
             self.row_h = 0;
+            self.dirty_y_min = 0;
+            self.dirty_y_max = self.atlas_size;
         }
 
         let ox = self.cursor_x;
@@ -278,6 +302,9 @@ impl TextEngine {
         });
         self.cursor_x += gw + 2;
         self.row_h = self.row_h.max(gh);
+        let y_end = oy.saturating_add(gh).min(self.atlas_size);
+        self.dirty_y_min = self.dirty_y_min.min(oy);
+        self.dirty_y_max = self.dirty_y_max.max(y_end);
         self.dirty = true;
 
         let inv = 1.0 / self.atlas_size as f32;
@@ -452,5 +479,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dirty_rows_track_modified_atlas_bands() {
+        let mut text = TextEngine::new();
+        assert_eq!(text.take_dirty_rows(), None);
+        if text.regular.is_none() {
+            return;
+        }
+        let _ = text.glyph(FontStyle::Regular, 'A', 14.0);
+        let first = text.take_dirty_rows();
+        assert!(matches!(first, Some((y0, y1)) if y0 < y1 && y1 < text.atlas_size));
+        assert!(!text.dirty);
+        // Cache hit does not mark atlas dirty again.
+        let _ = text.glyph(FontStyle::Regular, 'A', 14.0);
+        assert_eq!(text.take_dirty_rows(), None);
+        // Manual dirty flag falls back to full atlas range.
+        text.dirty = true;
+        assert_eq!(text.take_dirty_rows(), Some((0, text.atlas_size)));
     }
 }

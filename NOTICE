@@ -5,12 +5,10 @@ NOTICE — Attributions tierces pour le binaire `malo`
    Licence : MIT OR Apache-2.0 (voir fichier `LICENSE`).
    Outil 100 % déterministe : zéro IA, zéro appel réseau sortant, zéro télémétrie.
 
-2. Slint (`slint`, `slint-build`, `slint-macros`, `i-slint-*`)
-   Licence utilisée pour la distribution binaire :
-   `LicenseRef-Slint-Royalty-free-2.0` (Royalty-free Desktop, Mobile, and Web
-   Applications License, v2.0 — https://slint.dev/terms-and-conditions).
-   Conformément aux termes de cette licence, cette notice atteste que
-   l'interface graphique de `malo` repose sur Slint (SixtyFPS GmbH).
+2. Interface graphique native (`wgpu`, `winit`, `ab_glyph`, `bytemuck`, `png`, `arboard`, `x11rb`)
+   Toutes les briques de rendu 3D et de fenêtrage sont publiées sous licences
+   permissives compatibles `MIT OR Apache-2.0` (et `Zlib`), sans aucun composant
+   Slint, WebView ni dépendance réseau.
 
 3. Dépendances Rust tierces
    Toutes les dépendances sont vérifiées en CI via `cargo-deny` (`deny.toml`)

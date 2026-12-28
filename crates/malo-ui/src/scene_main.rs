@@ -58,11 +58,18 @@ pub struct MainScene {
     vault_open_anim: f32,
     files_slide_anim: f32,
     pub hover_domain: Option<Domain>,
+    pub hover_ssh_alias: Option<String>,
     pub scroll_y: f32,
     pub max_scroll: f32,
     pub focused: Option<&'static str>,
     pub tab_order: Vec<&'static str>,
     pub last_clicked_cursor: Option<usize>,
+    last_hud_blocks_world: bool,
+    last_hud_interactive_hover: bool,
+    last_active_panel_rect: Option<Rect>,
+    last_dock_rect: Option<Rect>,
+    last_toast_rect: Option<Rect>,
+    last_interactive_rects: Vec<Rect>,
 
     // Toast feedback
     pub toast: Option<(String, ToastKind, Instant)>,
@@ -122,6 +129,9 @@ pub struct MainScene {
     ssh_node_hits: Vec<(String, String, Vec2, f32)>,
     dev_gauge_anchor: Option<Vec2>,
     ribbon_anchors: Vec<Vec2>,
+    // Cached SSH link bezier tubes keyed by (domain, host count, quantized positions)
+    ssh_link_cache_key: Option<(Domain, usize, Vec<[u32; 3]>)>,
+    ssh_link_cache: Vec<(MeshData, Vec3, Vec3)>,
 }
 
 /// Day and hour of a journal date (`2026-12-28T09:07:00Z` → `28/12 09:07`), short enough for its
@@ -150,8 +160,8 @@ impl MainScene {
             backend,
             snap,
             domain: Domain::Home,
-            cam_eye: Vec3::new(0.0, 0.70, 7.55),
-            cam_target: Vec3::new(0.0, 0.08, 0.0),
+            cam_eye: Vec3::new(0.0, 0.68, 8.45),
+            cam_target: Vec3::new(0.0, 0.02, 0.0),
             orbit_yaw: 0.0,
             orbit_pitch: 0.0,
             exploded: false,
@@ -159,11 +169,18 @@ impl MainScene {
             vault_open_anim: 0.34,
             files_slide_anim: 0.0,
             hover_domain: None,
+            hover_ssh_alias: None,
             scroll_y: 0.0,
             max_scroll: 0.0,
             focused: None,
             tab_order: Vec::new(),
             last_clicked_cursor: None,
+            last_hud_blocks_world: false,
+            last_hud_interactive_hover: false,
+            last_active_panel_rect: None,
+            last_dock_rect: None,
+            last_toast_rect: None,
+            last_interactive_rects: Vec::new(),
             toast,
             confirm: None,
             pending_demo: None,
@@ -211,6 +228,8 @@ impl MainScene {
             ssh_node_hits: Vec::new(),
             dev_gauge_anchor: None,
             ribbon_anchors: Vec::new(),
+            ssh_link_cache_key: None,
+            ssh_link_cache: Vec::new(),
         }
     }
 
@@ -329,7 +348,7 @@ impl MainScene {
         self.snap = self.backend.snapshot();
     }
 
-    pub fn is_animating(&self) -> bool {
+    pub fn is_transitioning(&self) -> bool {
         let (target_eye, target_tgt) = self.desired_camera();
         let cam_moving = (self.cam_eye - target_eye).length() > 0.015
             || (self.cam_target - target_tgt).length() > 0.015;
@@ -341,9 +360,13 @@ impl MainScene {
             0.34
         };
         let files_target = if self.domain == Domain::Files {
-            0.78
+            if self.rule_test_path.is_empty() {
+                0.76
+            } else {
+                1.0
+            }
         } else if self.hover_domain == Some(Domain::Files) {
-            0.42
+            0.44
         } else {
             0.0
         };
@@ -353,22 +376,52 @@ impl MainScene {
             || (self.files_slide_anim - files_target).abs() > 0.005
             || (self.explode_anim - exp_target).abs() > 0.005
             || self.toast.is_some()
-            || self.domain == Domain::Home
-            || self.domain == Domain::Vault
-            || self.domain == Domain::Ssh
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.is_transitioning() || matches!(self.domain, Domain::Home | Domain::Vault | Domain::Ssh)
+    }
+
+    #[must_use]
+    pub fn is_point_on_hud(&self, mx: f32, my: f32) -> bool {
+        self.confirm.is_some()
+            || self
+                .last_active_panel_rect
+                .is_some_and(|r| r.contains(mx, my))
+            || self.last_dock_rect.is_some_and(|r| r.contains(mx, my))
+            || self.last_toast_rect.is_some_and(|r| r.contains(mx, my))
+            || self
+                .last_interactive_rects
+                .iter()
+                .any(|r| r.contains(mx, my))
+    }
+
+    #[must_use]
+    pub const fn last_hud_blocks_world(&self) -> bool {
+        self.last_hud_blocks_world
+    }
+
+    #[must_use]
+    pub const fn is_hud_interactive_hover(&self) -> bool {
+        self.last_hud_interactive_hover
+    }
+
+    #[must_use]
+    pub const fn is_hovering_3d(&self) -> bool {
+        self.hover_domain.is_some() || self.hover_ssh_alias.is_some()
     }
 
     fn desired_camera(&self) -> (Vec3, Vec3) {
         let (base_eye, base_tgt) = match self.domain {
-            Domain::Home => (Vec3::new(0.0, 0.68, 7.55), Vec3::new(0.0, 0.04, 0.0)),
-            Domain::Files => (Vec3::new(-1.15, 0.56, 5.15), Vec3::new(-1.95, 0.36, -0.90)),
+            Domain::Home => (Vec3::new(0.0, 0.68, 8.45), Vec3::new(0.0, 0.02, 0.0)),
+            Domain::Files => (Vec3::new(-1.42, 0.78, 4.75), Vec3::new(-1.42, 0.74, -0.92)),
             Domain::Ssh | Domain::Grants => {
-                (Vec3::new(1.35, 0.62, 5.25), Vec3::new(2.05, 0.28, -0.82))
+                (Vec3::new(0.62, 0.38, 7.25), Vec3::new(0.62, 0.34, -0.82))
             }
-            Domain::Vault => (Vec3::new(-1.15, -0.22, 4.75), Vec3::new(-1.95, -0.45, 0.20)),
-            Domain::Gov => (Vec3::new(-0.20, 1.15, 6.20), Vec3::new(-0.15, 0.45, -1.60)),
+            Domain::Vault => (Vec3::new(-0.54, -0.22, 7.15), Vec3::new(-0.54, -0.25, 0.20)),
+            Domain::Gov => (Vec3::new(0.38, 0.36, 7.15), Vec3::new(0.38, 0.32, -1.60)),
             Domain::Audit => (Vec3::new(0.0, 0.35, 6.80), Vec3::new(0.0, 0.0, -0.50)),
-            Domain::Settings => (Vec3::new(0.42, 0.72, 5.85), Vec3::new(-0.42, 0.16, -0.25)),
+            Domain::Settings => (Vec3::new(0.40, 0.26, 8.05), Vec3::new(0.40, 0.22, -0.30)),
         };
         let yaw = if self.domain == Domain::Home {
             self.orbit_yaw
@@ -491,23 +544,37 @@ impl MainScene {
             return false;
         }
         if self.domain == Domain::Home {
-            for &(dom, pos, r) in &self.portal_hits {
-                let d = ((mx - pos.x).powi(2) + (my - pos.y).powi(2)).sqrt();
-                if d <= r {
-                    if dom == Domain::Home {
-                        self.exploded = !self.exploded;
-                    } else {
-                        self.switch_domain(dom);
-                    }
-                    return true;
+            let hit = self
+                .portal_hits
+                .iter()
+                .filter_map(|&(dom, pos, r)| {
+                    let d = ((mx - pos.x).powi(2) + (my - pos.y).powi(2)).sqrt();
+                    (d <= r).then_some((dom, d))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(dom, _)| dom);
+            if let Some(dom) = hit {
+                if dom == Domain::Home {
+                    self.switch_domain(Domain::Settings);
+                } else {
+                    self.switch_domain(dom);
                 }
+                return true;
             }
-        } else if self.domain == Domain::Ssh {
-            let hit = self.ssh_node_hits.iter().find_map(|(alias, _, pos, r)| {
-                let d = ((mx - pos.x).powi(2) + (my - pos.y).powi(2)).sqrt();
-                (d <= *r).then(|| alias.clone())
-            });
+        } else if self.domain == Domain::Ssh || self.domain == Domain::Grants {
+            let hit = self
+                .ssh_node_hits
+                .iter()
+                .filter_map(|(alias, _, pos, r)| {
+                    let d = ((mx - pos.x).powi(2) + (my - pos.y).powi(2)).sqrt();
+                    (d <= *r).then_some((alias.clone(), d))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(alias, _)| alias);
             if let Some(alias) = hit {
+                if self.domain == Domain::Grants {
+                    self.switch_domain(Domain::Ssh);
+                }
                 self.select_ssh_host_by_alias(&alias);
                 return true;
             }
@@ -516,14 +583,32 @@ impl MainScene {
     }
 
     pub fn update_hover_3d(&mut self, mx: f32, my: f32) {
-        if self.domain != Domain::Home {
+        if self.domain == Domain::Home {
+            self.hover_ssh_alias = None;
+            self.hover_domain = self
+                .portal_hits
+                .iter()
+                .filter_map(|&(dom, pos, r)| {
+                    let d = ((mx - pos.x).powi(2) + (my - pos.y).powi(2)).sqrt();
+                    (d <= r).then_some((dom, d))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(dom, _)| dom);
+        } else if self.domain == Domain::Ssh || self.domain == Domain::Grants {
             self.hover_domain = None;
-            return;
+            self.hover_ssh_alias = self
+                .ssh_node_hits
+                .iter()
+                .filter_map(|(alias, _, pos, r)| {
+                    let d = ((mx - pos.x).powi(2) + (my - pos.y).powi(2)).sqrt();
+                    (d <= *r).then_some((alias.clone(), d))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(alias, _)| alias);
+        } else {
+            self.hover_domain = None;
+            self.hover_ssh_alias = None;
         }
-        self.hover_domain = self.portal_hits.iter().find_map(|&(dom, pos, r)| {
-            let d = ((mx - pos.x).powi(2) + (my - pos.y).powi(2)).sqrt();
-            (d <= r).then_some(dom)
-        });
     }
 
     pub fn build_3d(
@@ -606,24 +691,25 @@ impl MainScene {
         } else {
             hex_linear(0xB8E4FF)
         };
+        let is_home = self.domain == Domain::Home;
         draws.push(
             DrawCall::volumetric_cone(
-                Mat4::translate(Vec3::new(0.0, floor_y, -0.80))
+                Mat4::translate(Vec3::new(0.0, floor_y, -1.05))
                     .mul(Mat4::rotate_y(time_secs * 0.02)),
                 cone_tint,
-                0.38,
-                0.38,
+                if is_home { 0.40 } else { 0.28 },
+                if is_home { 0.36 } else { 0.24 },
             )
             .with_sort_bias(18.0),
         );
         draws.push(
             DrawCall::volumetric_cone(
-                Mat4::translate(Vec3::new(0.0, floor_y, -0.45))
+                Mat4::translate(Vec3::new(0.0, floor_y, -0.22))
                     .mul(Mat4::rotate_y(-time_secs * 0.015 + 1.1))
-                    .mul(Mat4::scale(Vec3::new(0.66, 1.0, 0.66))),
+                    .mul(Mat4::scale(Vec3::new(0.56, 1.0, 0.56))),
                 glacier,
-                0.28,
-                0.30,
+                if is_home { 0.34 } else { 0.20 },
+                if is_home { 0.30 } else { 0.18 },
             )
             .with_sort_bias(16.0),
         );
@@ -762,7 +848,12 @@ impl MainScene {
         }
 
         // ── 2. LEFT WING: Sculpted Curved Optical Folder Plates + Sweeping Left Glass Ribbon ──
-        let files_pos = Vec3::new(-2.82, 0.74 + bob * 0.55, -0.92);
+        let files_y = if self.domain == Domain::Home {
+            0.94
+        } else {
+            0.74
+        };
+        let files_pos = Vec3::new(-2.82, files_y + bob * 0.55, -0.92);
         if self.domain == Domain::Home || self.domain == Domain::Files {
             // Floor grounding shadow beneath Files wing
             draws.push(DrawCall::contact_shadow(
@@ -821,29 +912,33 @@ impl MainScene {
                         ),
                 )
                 .mul(Mat4::rotate_y(0.44))
-                .mul(Mat4::rotate_x(-0.04))
+                .mul(Mat4::rotate_x(0.06))
                 .mul(Mat4::scale(Vec3::new(0.96, 0.94, 1.0)));
 
-                draws.push(
-                    DrawCall::etched_glass(
-                        MeshId::GlassMembrane,
-                        pm,
-                        if is_front {
-                            hex_linear(0x163957)
-                        } else {
-                            hex_linear(0x0B1E32)
-                        },
-                        0.14 + fi * 0.10,
-                        if is_front { glacier } else { cyan },
-                        0.34 + fi * 0.12 + if is_front { slide * 0.30 } else { 0.0 },
-                    )
-                    .with_sort_bias((2 - i) as f32 * 0.38),
-                );
+                let mut plate_dc = DrawCall::etched_glass(
+                    MeshId::GlassMembrane,
+                    pm,
+                    if is_front {
+                        hex_linear(0x11314F)
+                    } else {
+                        hex_linear(0x091A2E)
+                    },
+                    0.20 + fi * 0.07,
+                    if is_front {
+                        hex_linear(0x7FDDF6)
+                    } else {
+                        hex_linear(0x3D9BC2)
+                    },
+                    0.18 + fi * 0.06 + if is_front { slide * 0.14 } else { 0.0 },
+                )
+                .with_sort_bias((2 - i) as f32 * 0.38);
+                plate_dc.roughness = if is_front { 0.16 } else { 0.20 };
+                draws.push(plate_dc);
             }
             // Sleek curved satin-anodized titanium cradle rail resting beneath the folder stack
             let rail_m = Mat4::translate(files_pos + Vec3::new(-0.06, -0.50, -0.18))
                 .mul(Mat4::rotate_y(0.44))
-                .mul(Mat4::rotate_x(-0.04))
+                .mul(Mat4::rotate_x(0.06))
                 .mul(Mat4::scale(Vec3::new(0.95, 1.0, 1.0)));
             draws.push(DrawCall::pbr(
                 MeshId::MembraneClamp,
@@ -856,14 +951,14 @@ impl MainScene {
 
         // ── 3. LOWER-LEFT: Precision Mechanical Vault Orb (« Coffre ») ───────────
         let vault_pos = if self.domain == Domain::Vault {
-            Vec3::new(-2.35, -0.34 + bob * 0.38, 0.35)
+            Vec3::new(-2.35, -0.25 + bob * 0.38, 0.20)
         } else {
-            Vec3::new(-2.55, -0.88 + bob * 0.38, 0.48)
+            Vec3::new(-2.95, -0.58 + bob * 0.38, -0.10)
         };
         let open = self.vault_open_anim;
         if self.domain == Domain::Home || self.domain == Domain::Vault {
             let orb_sc = if self.domain == Domain::Vault {
-                0.98
+                0.84
             } else {
                 0.80
             };
@@ -1033,7 +1128,10 @@ impl MainScene {
         }
 
         // ── 4. RIGHT WING: Blown-Glass 3D SSH Constellation (« Garde SSH ») ───────
-        let ssh_origin = Vec3::new(2.75, 0.36 + bob * 0.42, -0.82);
+        let r_scale = (height / 800.0).clamp(0.75, 1.35);
+        let ssh_base_origin = Vec3::new(2.75, 0.36, -0.82);
+        let ssh_bob = Vec3::new(0.0, bob * 0.42, 0.0);
+        let ssh_origin = ssh_base_origin + ssh_bob;
         self.ssh_node_hits.clear();
         self.dev_gauge_anchor = None;
         if self.domain == Domain::Home
@@ -1062,32 +1160,74 @@ impl MainScene {
                 Vec3::new(1.18, 0.56, -0.46),
             ];
             if self.snap.hosts.is_empty() {
-                node_positions.push((ssh_origin + default_slots[0], "dev", "dev"));
-                node_positions.push((ssh_origin + default_slots[1], "staging", "staging"));
-                node_positions.push((ssh_origin + default_slots[2], "prod", "prod"));
+                if let Some(&s0) = default_slots.first() {
+                    node_positions.push((ssh_base_origin + s0, "dev", "dev"));
+                }
+                if let Some(&s1) = default_slots.get(1) {
+                    node_positions.push((ssh_base_origin + s1, "staging", "staging"));
+                }
+                if let Some(&s2) = default_slots.get(2) {
+                    node_positions.push((ssh_base_origin + s2, "prod", "prod"));
+                }
             } else {
                 for (i, h) in self.snap.hosts.iter().take(6).enumerate() {
                     let off = default_slots.get(i).copied().unwrap_or(Vec3::ZERO);
                     node_positions.push((
-                        ssh_origin + off,
+                        ssh_base_origin + off,
                         h.environment.as_str(),
                         h.alias.as_str(),
                     ));
                 }
             }
-            let hub_pos = node_positions.first().map_or(ssh_origin, |&(p, _, _)| p);
+            let hub_base = node_positions
+                .first()
+                .map_or(ssh_base_origin, |&(p, _, _)| p);
 
-            for (idx, &(np, env, alias)) in node_positions.iter().enumerate() {
+            // Rebuild cached bezier_tube meshes ONLY when domain or host layout changes
+            let cache_key = (
+                self.domain,
+                node_positions.len(),
+                node_positions
+                    .iter()
+                    .map(|&(p, _, _)| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+                    .collect::<Vec<_>>(),
+            );
+            let rise = Vec3::new(0.0, 0.46, 0.14);
+            if self.ssh_link_cache_key.as_ref() != Some(&cache_key) {
+                self.ssh_link_cache.clear();
+                for &(base_np, _, _) in &node_positions {
+                    if (base_np - hub_base).length_sq() > 1.0e-5 {
+                        let from = hub_base + Vec3::new(0.0, 0.10, 0.0);
+                        let to = base_np + Vec3::new(0.0, 0.10, 0.0);
+                        let (c1, c2) = (from + rise, to + rise * 0.85);
+                        for radius in [0.085_f32, 0.030_f32, 0.011_f32] {
+                            self.ssh_link_cache.push((
+                                bezier_tube(from, c1, c2, to, radius, 40, 12),
+                                from,
+                                to,
+                            ));
+                        }
+                    }
+                }
+                self.ssh_link_cache_key = Some(cache_key);
+            }
+
+            let link_bob_m = Mat4::translate(ssh_bob);
+            let mut link_idx = 0_usize;
+
+            for (idx, &(base_np, env, alias)) in node_positions.iter().enumerate() {
+                let np = base_np + ssh_bob;
                 if (self.domain == Domain::Ssh || self.domain == Domain::Grants)
                     && let Some((sp, _)) = project_to_screen(vp, np, width, height)
                 {
                     self.ssh_node_hits
-                        .push((alias.to_owned(), env.to_owned(), sp, 46.0));
+                        .push((alias.to_owned(), env.to_owned(), sp, 46.0 * r_scale));
                 }
                 let is_selected = self
                     .selected_ssh_alias
                     .as_deref()
                     .is_some_and(|a| a == alias);
+                let is_hovered = self.hover_ssh_alias.as_deref().is_some_and(|a| a == alias);
                 let n_col = match env {
                     "prod" => coral,
                     "staging" => amber,
@@ -1122,7 +1262,7 @@ impl MainScene {
                     n_col,
                     0.46,
                     n_col,
-                    1.05,
+                    if is_selected { 1.18 } else { 1.05 },
                 ));
                 draws.push(
                     DrawCall::soft_volumetric_aura(
@@ -1143,18 +1283,34 @@ impl MainScene {
                             0.96 * sc,
                         ))),
                         hex_linear(0x102438),
-                        if is_selected { glacier } else { n_col },
-                        if is_selected { 0.85 } else { 0.42 },
+                        if is_selected || is_hovered {
+                            glacier
+                        } else {
+                            n_col
+                        },
+                        if is_selected {
+                            0.78
+                        } else if is_hovered {
+                            0.64
+                        } else {
+                            0.42
+                        },
                     )
                     .with_sort_bias(-0.2),
                 );
 
-                // Selection halo when clicked in Garde SSH
+                // Subtle soft under-glow when selected in Garde SSH (no harsh flat horizontal ring!)
                 if is_selected {
-                    let halo_m = Mat4::translate(np + Vec3::new(0.0, -0.14, 0.0))
-                        .mul(Mat4::rotate_x(FRAC_PI_2))
-                        .mul(Mat4::scale(Vec3::new(0.58, 0.58, 1.0)));
-                    draws.push(DrawCall::optical_ribbon(halo_m, 0.070, glacier, 1.10, 0.72));
+                    draws.push(
+                        DrawCall::soft_volumetric_aura(
+                            Mat4::translate(np + Vec3::new(0.0, -0.16 * sc, 0.0))
+                                .mul(Mat4::scale(Vec3::new(0.50 * sc, 0.14 * sc, 0.50 * sc))),
+                            n_col,
+                            0.62,
+                            0.32,
+                        )
+                        .with_sort_bias(0.05),
+                    );
                 }
 
                 // Sleek upright luminous 60s gauge arc framing `dev` cleanly (open gap centered at 6 o'clock!)
@@ -1162,15 +1318,15 @@ impl MainScene {
                     let prog = (1.0 - ((time_secs * 0.05) % 0.25)).clamp(0.64, 0.70);
                     draws.push(
                         DrawCall::gauge_arc(
-                            Mat4::translate(np + Vec3::new(0.0, 0.04, 0.04))
-                                .mul(Mat4::rotate_y(-0.18))
-                                .mul(Mat4::rotate_z(2.13))
-                                .mul(Mat4::rotate_x(0.14))
-                                .mul(Mat4::scale(Vec3::new(0.55 * sc, 0.55 * sc, 0.55 * sc))),
-                            hex_linear(0x283E56),
-                            glacier,
+                            Mat4::translate(np + Vec3::new(0.0, 0.03, 0.04))
+                                .mul(Mat4::rotate_y(-0.14))
+                                .mul(Mat4::rotate_x(0.06))
+                                .mul(Mat4::rotate_z(2.136))
+                                .mul(Mat4::scale(Vec3::new(0.56 * sc, 0.56 * sc, 0.56 * sc))),
+                            hex_linear(0x1E3348),
+                            hex_linear(0xBCEEFF),
                             prog,
-                            0.96,
+                            0.86,
                         )
                         .with_sort_bias(-0.35),
                     );
@@ -1211,44 +1367,51 @@ impl MainScene {
                     );
                 }
 
-                // One organic stream of light per link: it rises from the lens of the hub and dives into
-                // the lens of the host, a fine core inside a wide halo that has no edge
-                if np != hub_pos {
-                    let from = hub_pos + Vec3::new(0.0, 0.10, 0.0);
-                    let to = np + Vec3::new(0.0, 0.10, 0.0);
-                    let sway = (time_secs * 0.6 + idx as f32 * 1.7).sin() * 0.035;
-                    let rise = Vec3::new(sway, 0.46, 0.14);
-                    let (c1, c2) = (from + rise, to + rise * 0.85);
-                    for (radius, colour, strength, alpha) in [
-                        (0.085_f32, n_col, 0.62_f32, 0.42_f32),
-                        (0.030, n_col, 1.05, 0.62),
-                        (0.011, glacier, 1.70, 0.80),
-                    ] {
-                        extras.push((
-                            bezier_tube(from, c1, c2, to, radius, 40, 12),
-                            DrawCall::light_stream(Mat4::IDENTITY, colour, strength, alpha),
-                        ));
+                // Reuse cached bezier_tube geometry with live emissive pulse + gliding photons
+                if (base_np - hub_base).length_sq() > 1.0e-5 {
+                    let pulse = 0.92 + 0.14 * (time_secs * 1.4 + idx as f32 * 1.1).sin();
+                    let layer_specs: [([f32; 3], f32, f32); 3] = [
+                        (n_col, 0.62 * pulse, 0.42),
+                        (n_col, 1.05 * pulse, 0.62),
+                        (glacier, 1.70 * pulse, 0.80),
+                    ];
+                    let base_slot = link_idx * 3;
+                    for (layer_i, (colour, strength, alpha)) in layer_specs.into_iter().enumerate()
+                    {
+                        if let Some((cached_mesh, _, _)) =
+                            self.ssh_link_cache.get(base_slot + layer_i)
+                        {
+                            extras.push((
+                                cached_mesh.clone(),
+                                DrawCall::light_stream(link_bob_m, colour, strength, alpha),
+                            ));
+                        }
                     }
-                    // Photons gliding along the stream
-                    for k in 0..2_usize {
-                        let run = time_secs * 0.22 + idx as f32 * 0.37 + k as f32 * 0.5;
-                        let t = (run % 1.0).clamp(0.08, 0.92);
-                        let at = crate::engine::math::cubic_bezier(from, c1, c2, to, t);
-                        let d = 0.12 * (t * PI).sin();
-                        draws.push(DrawCall::soft_volumetric_aura(
-                            Mat4::translate(at).mul(Mat4::scale(Vec3::new(d, d, d))),
-                            glacier,
-                            1.60,
-                            0.75,
-                        ));
+                    if let Some((_, from_base, to_base)) = self.ssh_link_cache.get(base_slot) {
+                        let from_w = *from_base + ssh_bob;
+                        let to_w = *to_base + ssh_bob;
+                        let (c1_w, c2_w) = (from_w + rise, to_w + rise * 0.85);
+                        for k in 0..2_usize {
+                            let run = time_secs * 0.22 + idx as f32 * 0.37 + k as f32 * 0.5;
+                            let t = (run % 1.0).clamp(0.08, 0.92);
+                            let at = crate::engine::math::cubic_bezier(from_w, c1_w, c2_w, to_w, t);
+                            let d = 0.12 * (t * PI).sin();
+                            draws.push(DrawCall::soft_volumetric_aura(
+                                Mat4::translate(at).mul(Mat4::scale(Vec3::new(d, d, d))),
+                                glacier,
+                                1.60,
+                                0.75,
+                            ));
+                        }
                     }
+                    link_idx += 1;
                 }
             }
         }
 
         // ── 5. GOVERNANCE CRYSTAL (Dépôts view) ──────────────────────────────────
         if self.domain == Domain::Gov {
-            let gov_pos = Vec3::new(-0.20, 1.05 + bob * 0.3, -2.55);
+            let gov_pos = Vec3::new(-1.90, 0.32 + bob * 0.3, -1.60);
             let gm = Mat4::translate(gov_pos).mul(Mat4::rotate_y(time_secs * 0.14));
             draws.push(DrawCall::thick_glass(
                 MeshId::HexPrism,
@@ -1267,7 +1430,7 @@ impl MainScene {
         // ── 6. LOWER FOREGROUND: Curved Optical Decision Ribbon (Accueil ONLY!) ──
         self.ribbon_anchors.clear();
         if self.domain == Domain::Home {
-            let rib_origin = Vec3::new(0.0, -1.26, 0.18);
+            let rib_origin = Vec3::new(0.0, -1.62, 0.18);
             let rib_m = Mat4::translate(rib_origin).mul(Mat4::rotate_x(0.06));
             draws.push(
                 DrawCall::glass(
@@ -1297,7 +1460,7 @@ impl MainScene {
             }
             // Project 3 exact world points ON the curved ribbon for the clickable audit pills!
             let rib_radius = 3.55_f32;
-            for &ang in &[-0.44_f32, 0.0_f32, 0.44_f32] {
+            for &ang in &[-0.43_f32, 0.0_f32, 0.43_f32] {
                 let (sa, ca) = ang.sin_cos();
                 let local_p =
                     Vec3::new(sa * rib_radius, 0.0, (1.0 - ca) * rib_radius * 0.65 + 0.03);
@@ -1316,13 +1479,17 @@ impl MainScene {
             }
         }
 
-        // Update clickable 3D portal anchors for Home view
+        // Update clickable 3D portal anchors for Home view (scaled smoothly with viewport height)
         self.portal_hits.clear();
         for (dom, world_p, radius_px) in [
-            (Domain::Home, core_pos, 108.0),
-            (Domain::Files, files_pos, 86.0),
-            (Domain::Vault, vault_pos, 80.0),
-            (Domain::Ssh, ssh_origin + Vec3::new(0.25, 0.04, 0.0), 112.0),
+            (Domain::Home, core_pos, 108.0 * r_scale),
+            (Domain::Files, files_pos, 86.0 * r_scale),
+            (Domain::Vault, vault_pos, 80.0 * r_scale),
+            (
+                Domain::Ssh,
+                ssh_origin + Vec3::new(0.25, 0.04, 0.0),
+                112.0 * r_scale,
+            ),
         ] {
             if let Some((sp, _)) = project_to_screen(vp, world_p, width, height) {
                 self.portal_hits.push((dom, sp, radius_px));
@@ -1341,301 +1508,396 @@ impl MainScene {
         vp: Mat4,
         show_wsl_bar: bool,
     ) -> (Vec<HudBatch>, bool) {
-        let mut ui = UiFrame::new(text, input);
-
-        // Minimal floating brand & security status (top-left)
-        ui.text_raw(
-            26.0,
-            20.0,
-            "Malo",
-            FontStyle::Bold,
-            21.0,
-            rgba_hex(palette::TEXT_PRIMARY, 0.98),
-        );
-        let brand_line = 20.0 + ui.ascent(FontStyle::Bold, 21.0);
-        ui.text_raw(
-            86.0,
-            brand_line - ui.ascent(FontStyle::Regular, 12.2),
-            &format!(
-                "Niveau {} · {}",
-                self.snap.security_level, self.snap.level_label
-            ),
-            FontStyle::Regular,
-            12.2,
-            rgba_hex(palette::TEXT_SECONDARY, 0.92),
-        );
-        let shield_col = if self.snap.system_shield_state == "active" {
-            palette::OK
-        } else if self.snap.alert_mode {
-            palette::CORAL
-        } else {
-            palette::TEXT_MUTED
+        let modal_open_at_start = self.confirm.is_some();
+        let neutralized_input = UiInput {
+            mouse_x: -10_000.0,
+            mouse_y: -10_000.0,
+            mouse_down: false,
+            mouse_clicked: false,
+            scroll_y: 0.0,
+            scale: input.scale,
+            focused_id: None,
+            cursor_char: 0,
+            select_all: false,
+            time_secs: input.time_secs,
         };
-        ui.pill_badge(
-            Rect::new(26.0, 48.0, 174.0, 22.0),
-            &format!("Bouclier N3 : {}", self.snap.system_shield_badge),
-            shield_col,
-            0x122234,
-            shield_col,
-        );
-        if self.snap.alert_mode {
-            ui.pill_badge(
-                Rect::new(208.0, 48.0, 128.0, 22.0),
-                "Alerte intégrité",
-                0xFFD2CD,
-                palette::CORAL_BG,
-                palette::CORAL,
-            );
-        }
+        let bg_input = if modal_open_at_start {
+            &neutralized_input
+        } else {
+            input
+        };
 
-        // Top-right action capsule + optional WSL window controls
-        let mut rx = width - 26.0;
-        if show_wsl_bar {
-            rx -= 30.0;
-            ui.button_glass(
-                "wsl_close",
-                Rect::new(rx, 18.0, 26.0, 26.0),
-                "×",
-                false,
-                false,
-            );
-            rx -= 34.0;
-            ui.button_glass(
-                "wsl_min",
-                Rect::new(rx, 18.0, 26.0, 26.0),
-                "−",
-                false,
-                false,
-            );
-            rx -= 12.0;
-        }
-        if ui.button_primary(
-            "top_demo",
-            Rect::new(rx - 158.0, 18.0, 158.0, 32.0),
-            "Tester une capsule",
-            false,
-            false,
-        ) {
-            self.pending_demo = Some(DemoRequest::Approval);
-        }
-
-        // Active domain overlay
-        match self.domain {
-            Domain::Home => self.hud_home(&mut ui, width, height, vp),
-            Domain::Files => self.hud_files(&mut ui, width, height),
-            Domain::Ssh => self.hud_ssh(&mut ui, width, height),
-            Domain::Grants => self.hud_grants(&mut ui, width, height),
-            Domain::Vault => self.hud_vault(&mut ui, width, height),
-            Domain::Gov => self.hud_gov(&mut ui, width, height),
-            Domain::Audit => self.hud_audit(&mut ui, width, height),
-            Domain::Settings => self.hud_settings(&mut ui, width, height),
-        }
-
-        // Floating frosted-glass navigation dock at bottom center
-        let nav_items: [(Domain, &'static str, &str, IconKind); 7] = [
-            (Domain::Home, "nav_0", "Accueil", IconKind::Home),
-            (Domain::Files, "nav_1", "Fichiers", IconKind::Files),
-            (Domain::Ssh, "nav_2", "SSH", IconKind::Ssh),
-            (Domain::Vault, "nav_3", "Coffre", IconKind::Vault),
-            (Domain::Gov, "nav_4", "Dépôts", IconKind::Git),
-            (Domain::Audit, "nav_5", "Journal", IconKind::Audit),
-            (Domain::Settings, "nav_6", "Réglages", IconKind::Settings),
-        ];
-        let nav_w = 574.0_f32.min(width - 36.0);
-        let nav_h = 54.0_f32;
-        let nav_r = Rect::new((width - nav_w) * 0.5, height - nav_h - 14.0, nav_w, nav_h);
-        ui.shadow(nav_r, nav_h * 0.5, 24.0, rgba_hex(0x030812, 0.54));
-        ui.frosted_panel(
-            nav_r,
-            nav_h * 0.5,
-            rgba_hex(0x111E30, 0.62),
-            rgba_hex(palette::GLASS_RIM, 0.42),
-            1.15,
-            0.80,
-            0.985,
-            0.42,
-        );
-        let slot_w = (nav_w - 12.0) / 7.0;
-        for (i, &(dom, id, lbl, icon)) in nav_items.iter().enumerate() {
-            let active =
-                self.domain == dom || (dom == Domain::Ssh && self.domain == Domain::Grants);
-            let sr = Rect::new(
-                nav_r.x + 6.0 + slot_w * i as f32,
-                nav_r.y + 5.0,
-                slot_w,
-                nav_h - 10.0,
-            );
-            let (hov, _, foc) = ui.hitbox(id, sr);
-            if active {
-                ui.shadow(
-                    sr,
-                    (nav_h - 10.0) * 0.5,
-                    10.0,
-                    rgba_hex(palette::CYAN, 0.25),
-                );
-                ui.glass_panel(
-                    sr,
-                    (nav_h - 10.0) * 0.5,
-                    rgba_hex(0x2B5976, 0.80),
-                    rgba_hex(palette::CYAN, 0.86),
-                    1.1,
-                    0.85,
-                );
-            } else if hov || foc {
-                ui.glass_panel(
-                    sr,
-                    (nav_h - 10.0) * 0.5,
-                    rgba_hex(0x21354E, 0.52),
-                    rgba_hex(
-                        if foc {
-                            palette::FOCUS_RING
-                        } else {
-                            palette::GLACIER
-                        },
-                        0.45,
-                    ),
-                    1.0,
-                    0.35,
-                );
+        let active_panel_rect = match self.domain {
+            Domain::Home => None,
+            Domain::Files | Domain::Vault | Domain::Gov | Domain::Settings => {
+                Some(self.side_pane(width, height, true))
             }
-            let ic_col = if active || hov {
-                rgba_hex(palette::TEXT_PRIMARY, 1.0)
-            } else {
-                rgba_hex(palette::TEXT_SECONDARY, 0.88)
-            };
-            ui.icon(icon, sr.x + sr.w * 0.5, sr.y + 15.0, 15.5, ic_col);
-            ui.text_centered(
-                Rect::new(sr.x, sr.y + 24.0, sr.w, 18.0),
-                lbl,
-                if active {
-                    FontStyle::Bold
-                } else {
-                    FontStyle::Regular
-                },
-                10.4,
-                ic_col,
-            );
-            if ui.clicked_id == Some(id) {
-                self.switch_domain(dom);
-            }
-        }
+            Domain::Ssh | Domain::Grants => Some(self.side_pane(width, height, false)),
+            Domain::Audit => Some(self.audit_pane(width, height)),
+        };
 
-        // Spatial frosted confirmation modal overlay (defaults to Cancel / Escape!)
-        if let Some((title, message, action)) = self.confirm.clone() {
-            ui.glass_panel(
-                Rect::new(0.0, 0.0, width, height),
-                0.0,
-                rgba_hex(0x050B14, 0.60),
-                rgba_hex(0, 0.0),
-                0.0,
-                0.0,
-            );
-            let mw = 468.0_f32.min(width - 48.0);
-            let mh = 216.0_f32;
-            let mr = Rect::new((width - mw) * 0.5, (height - mh) * 0.5, mw, mh);
-            ui.shadow(mr, 26.0, 30.0, rgba_hex(palette::CORAL, 0.28));
-            ui.frosted_panel(
-                mr,
+        let nav_w = 656.0_f32.min(width - 28.0);
+        let nav_h = 64.0_f32;
+        let nav_r = Rect::new((width - nav_w) * 0.5, height - 76.0, nav_w, nav_h);
+
+        let (
+            mut batches,
+            mut interactive_rects,
+            mut tab_order,
+            mut clicked_id,
+            mut clicked_cursor,
+            mut interactive_hover,
+        ) = {
+            let mut ui = UiFrame::new(text, bg_input);
+
+            // Minimal floating brand & security status (top-left)
+            ui.text_raw(
                 26.0,
-                rgba_hex(0x0E1828, 0.82),
-                rgba_hex(palette::CORAL, 0.74),
-                1.4,
-                0.78,
-                0.99,
-                0.55,
-            );
-            ui.pill_badge(
-                Rect::new(mr.x + (mw - 134.0) * 0.5, mr.y + 18.0, 134.0, 22.0),
-                "CONFIRMATION",
-                0xFFD5D0,
-                palette::CORAL_BG,
-                palette::CORAL,
-            );
-            ui.text_centered(
-                Rect::new(mr.x + 22.0, mr.y + 48.0, mw - 44.0, 24.0),
-                &title,
+                20.0,
+                "Malo",
                 FontStyle::Bold,
-                17.0,
-                rgba_hex(palette::TEXT_PRIMARY, 1.0),
+                21.0,
+                rgba_hex(palette::TEXT_PRIMARY, 0.98),
             );
-            ui.text_wrapped(
-                mr.x + 28.0,
-                mr.y + 82.0,
-                mw - 56.0,
-                &message,
+            let brand_line = 20.0 + ui.ascent(FontStyle::Bold, 21.0);
+            ui.text_raw(
+                86.0,
+                brand_line - ui.ascent(FontStyle::Regular, 12.4),
+                &format!(
+                    "Niveau {} · {}",
+                    self.snap.security_level, self.snap.level_label
+                ),
                 FontStyle::Regular,
-                12.5,
-                rgba_hex(palette::TEXT_SECONDARY, 1.0),
+                12.4,
+                rgba_hex(palette::TEXT_SECONDARY, 0.92),
             );
-            let bw = ((mw - 68.0) * 0.5).min(188.0);
-            if ui.button_glass(
-                "cfm_cancel",
-                Rect::new(mr.x + 26.0, mr.y + mh - 54.0, bw, 38.0),
-                "Annuler (Échap)",
-                false,
-                false,
-            ) {
-                self.confirm = None;
+            let shield_col = if self.snap.system_shield_state == "active" {
+                palette::OK
+            } else if self.snap.alert_mode {
+                palette::CORAL
+            } else {
+                palette::TEXT_MUTED
+            };
+            ui.pill_badge(
+                Rect::new(26.0, 48.0, 178.0, 22.0),
+                &format!("Bouclier N3 : {}", self.snap.system_shield_badge),
+                shield_col,
+                0x122234,
+                shield_col,
+            );
+            if self.snap.alert_mode {
+                ui.pill_badge(
+                    Rect::new(212.0, 48.0, 134.0, 22.0),
+                    "Alerte intégrité",
+                    0xFFD2CD,
+                    palette::CORAL_BG,
+                    palette::CORAL,
+                );
+            }
+
+            // Top-right action capsule + optional WSL window controls
+            let mut rx = width - 26.0;
+            if show_wsl_bar {
+                rx -= 30.0;
+                ui.button_glass(
+                    "wsl_close",
+                    Rect::new(rx, 18.0, 26.0, 26.0),
+                    "×",
+                    false,
+                    false,
+                );
+                rx -= 34.0;
+                ui.button_glass(
+                    "wsl_min",
+                    Rect::new(rx, 18.0, 26.0, 26.0),
+                    "−",
+                    false,
+                    false,
+                );
+                rx -= 12.0;
             }
             if ui.button_primary(
-                "cfm_ok",
-                Rect::new(mr.x + mw - bw - 26.0, mr.y + mh - 54.0, bw, 38.0),
-                "Confirmer",
+                "top_demo",
+                Rect::new(rx - 162.0, 18.0, 162.0, 32.0),
+                "Tester une capsule",
                 false,
-                true,
+                false,
             ) {
-                self.execute_confirm(action);
-                self.confirm = None;
+                self.pending_demo = Some(DemoRequest::Approval);
             }
-        }
 
-        // Toast floating capsule (top center)
-        if let Some((msg, kind, _)) = &self.toast {
-            let (bg, rim, fg) = match kind {
-                ToastKind::Success => (palette::OK_BG, palette::OK, 0xD2FFF0),
-                ToastKind::Warning => (palette::AMBER_BG, palette::AMBER, 0xFFE5BE),
-                ToastKind::Error => (palette::CORAL_BG, palette::CORAL, 0xFFD6D2),
-                ToastKind::Info => (0x14283D, palette::CYAN, palette::TEXT_PRIMARY),
-            };
-            let tw = (ui.text_width(msg, FontStyle::Bold, 11.8) + 66.0)
-                .clamp(220.0, 540.0)
-                .min(width - 260.0);
-            let tr = Rect::new((width - tw) * 0.5, 18.0, tw, 34.0);
-            ui.shadow(tr, 17.0, 16.0, rgba_hex(rim, 0.25));
+            // Active domain overlay
+            match self.domain {
+                Domain::Home => self.hud_home(&mut ui, width, height, vp),
+                Domain::Files => self.hud_files(&mut ui, width, height),
+                Domain::Ssh => self.hud_ssh(&mut ui, width, height),
+                Domain::Grants => self.hud_grants(&mut ui, width, height),
+                Domain::Vault => self.hud_vault(&mut ui, width, height),
+                Domain::Gov => self.hud_gov(&mut ui, width, height),
+                Domain::Audit => self.hud_audit(&mut ui, width, height),
+                Domain::Settings => self.hud_settings(&mut ui, width, height),
+            }
+
+            // Floating high-contrast frosted-glass navigation dock at bottom center
+            let nav_items: [(Domain, &'static str, &str, IconKind); 7] = [
+                (Domain::Home, "nav_0", "Accueil", IconKind::Home),
+                (Domain::Files, "nav_1", "Fichiers", IconKind::Files),
+                (Domain::Ssh, "nav_2", "SSH", IconKind::Ssh),
+                (Domain::Vault, "nav_3", "Coffre", IconKind::Vault),
+                (Domain::Gov, "nav_4", "Dépôts", IconKind::Git),
+                (Domain::Audit, "nav_5", "Journal", IconKind::Audit),
+                (Domain::Settings, "nav_6", "Réglages", IconKind::Settings),
+            ];
+            let slot_h = 54.0_f32;
+            ui.shadow(nav_r, nav_h * 0.5, 24.0, rgba_hex(0x030812, 0.62));
             ui.frosted_panel(
-                tr,
-                17.0,
-                rgba_hex(bg, 0.82),
-                rgba_hex(rim, 0.76),
-                1.2,
-                0.55,
-                0.98,
-                0.35,
+                nav_r,
+                nav_h * 0.5,
+                rgba_hex(0x0B1524, 0.82),
+                rgba_hex(palette::GLASS_RIM, 0.56),
+                1.0,
+                0.42,
+                0.985,
+                0.42,
             );
-            ui.text_left(
-                Rect::new(tr.x + 18.0, tr.y, tr.w - 54.0, tr.h),
-                msg,
-                FontStyle::Bold,
-                11.8,
-                rgba_hex(fg, 1.0),
-            );
-            if ui.button_glass(
-                "toast_x",
-                Rect::new(tr.x + tr.w - 28.0, tr.y + 6.0, 22.0, 22.0),
-                "×",
-                false,
-                false,
-            ) {
-                self.toast = None;
+            let slot_w = (nav_w - 12.0) / 7.0;
+            for (i, &(dom, id, lbl, icon)) in nav_items.iter().enumerate() {
+                let active =
+                    self.domain == dom || (dom == Domain::Ssh && self.domain == Domain::Grants);
+                let sr = Rect::new(
+                    nav_r.x + 6.0 + slot_w * i as f32,
+                    nav_r.y + (nav_h - slot_h) * 0.5,
+                    slot_w,
+                    slot_h,
+                );
+                let (hov, _, foc) = ui.hitbox(id, sr);
+                if active {
+                    ui.shadow(sr, slot_h * 0.5, 10.0, rgba_hex(palette::CYAN, 0.28));
+                    ui.glass_panel(
+                        sr,
+                        slot_h * 0.5,
+                        rgba_hex(0x2B5976, 0.84),
+                        rgba_hex(palette::CYAN, 0.90),
+                        1.1,
+                        0.85,
+                    );
+                } else if hov || foc {
+                    ui.glass_panel(
+                        sr,
+                        slot_h * 0.5,
+                        rgba_hex(0x21354E, 0.58),
+                        rgba_hex(
+                            if foc {
+                                palette::FOCUS_RING
+                            } else {
+                                palette::GLACIER
+                            },
+                            0.52,
+                        ),
+                        1.0,
+                        0.35,
+                    );
+                }
+                let ic_col = if active || hov {
+                    rgba_hex(palette::TEXT_PRIMARY, 1.0)
+                } else {
+                    rgba_hex(palette::TEXT_SECONDARY, 0.96)
+                };
+                ui.icon(icon, sr.x + sr.w * 0.5, sr.y + 17.5, 20.5, ic_col);
+                ui.text_centered(
+                    Rect::new(sr.x, sr.y + 32.0, sr.w, 20.0),
+                    lbl,
+                    if active {
+                        FontStyle::Bold
+                    } else {
+                        FontStyle::Regular
+                    },
+                    12.4,
+                    ic_col,
+                );
+                if ui.clicked_id == Some(id) {
+                    self.switch_domain(dom);
+                }
+            }
+
+            let rects: Vec<Rect> = ui.hits.iter().map(|h| h.rect).collect();
+            (
+                ui.batches,
+                rects,
+                ui.tab_order,
+                ui.clicked_id,
+                ui.clicked_text_cursor,
+                ui.any_hovered,
+            )
+        };
+
+        // Spatial frosted confirmation modal overlay (defaults to Cancel / Escape!) + toast capsule
+        let mut toast_rect: Option<Rect> = None;
+        if self.confirm.is_some() || self.toast.is_some() {
+            // If confirm was just opened on this frame by a background click, neutralize the modal
+            // input for this frame so that same click cannot immediately fire Confirmer/Annuler.
+            let fg_input = if self.confirm.is_some() && !modal_open_at_start {
+                &neutralized_input
+            } else {
+                input
+            };
+            let mut fg_ui = UiFrame::new(text, fg_input);
+
+            if let Some((title, message, action)) = self.confirm.clone() {
+                fg_ui.glass_panel(
+                    Rect::new(0.0, 0.0, width, height),
+                    0.0,
+                    rgba_hex(0x050B14, 0.64),
+                    rgba_hex(0, 0.0),
+                    0.0,
+                    0.0,
+                );
+                let mw = 468.0_f32.min(width - 48.0);
+                let mh = 216.0_f32;
+                let mr = Rect::new((width - mw) * 0.5, (height - mh) * 0.5, mw, mh);
+                fg_ui.shadow(mr, 26.0, 30.0, rgba_hex(palette::CORAL, 0.28));
+                fg_ui.frosted_panel(
+                    mr,
+                    26.0,
+                    rgba_hex(0x0E1828, 0.86),
+                    rgba_hex(palette::CORAL, 0.78),
+                    1.4,
+                    0.78,
+                    0.99,
+                    0.55,
+                );
+                fg_ui.pill_badge(
+                    Rect::new(mr.x + (mw - 134.0) * 0.5, mr.y + 18.0, 134.0, 22.0),
+                    "CONFIRMATION",
+                    0xFFD5D0,
+                    palette::CORAL_BG,
+                    palette::CORAL,
+                );
+                fg_ui.text_centered(
+                    Rect::new(mr.x + 22.0, mr.y + 48.0, mw - 44.0, 24.0),
+                    &title,
+                    FontStyle::Bold,
+                    17.0,
+                    rgba_hex(palette::TEXT_PRIMARY, 1.0),
+                );
+                fg_ui.text_wrapped(
+                    mr.x + 28.0,
+                    mr.y + 82.0,
+                    mw - 56.0,
+                    &message,
+                    FontStyle::Regular,
+                    12.5,
+                    rgba_hex(palette::TEXT_SECONDARY, 1.0),
+                );
+                let bw = ((mw - 68.0) * 0.5).min(188.0);
+                if fg_ui.button_glass(
+                    "cfm_cancel",
+                    Rect::new(mr.x + 26.0, mr.y + mh - 54.0, bw, 38.0),
+                    "Annuler (Échap)",
+                    false,
+                    false,
+                ) {
+                    self.confirm = None;
+                }
+                if fg_ui.button_primary(
+                    "cfm_ok",
+                    Rect::new(mr.x + mw - bw - 26.0, mr.y + mh - 54.0, bw, 38.0),
+                    "Confirmer",
+                    false,
+                    true,
+                ) {
+                    self.execute_confirm(action);
+                    self.confirm = None;
+                }
+            }
+
+            // Toast floating capsule (top center)
+            if let Some((msg, kind, _)) = &self.toast {
+                let (bg, rim, fg) = match kind {
+                    ToastKind::Success => (palette::OK_BG, palette::OK, 0xD2FFF0),
+                    ToastKind::Warning => (palette::AMBER_BG, palette::AMBER, 0xFFE5BE),
+                    ToastKind::Error => (palette::CORAL_BG, palette::CORAL, 0xFFD6D2),
+                    ToastKind::Info => (0x14283D, palette::CYAN, palette::TEXT_PRIMARY),
+                };
+                let tw = (fg_ui.text_width(msg, FontStyle::Bold, 12.2) + 68.0)
+                    .clamp(220.0, 560.0)
+                    .min(width - 260.0);
+                let tr = Rect::new((width - tw) * 0.5, 18.0, tw, 34.0);
+                toast_rect = Some(tr);
+                fg_ui.shadow(tr, 17.0, 16.0, rgba_hex(rim, 0.25));
+                fg_ui.frosted_panel(
+                    tr,
+                    17.0,
+                    rgba_hex(bg, 0.84),
+                    rgba_hex(rim, 0.78),
+                    1.2,
+                    0.55,
+                    0.98,
+                    0.35,
+                );
+                fg_ui.text_left(
+                    Rect::new(tr.x + 18.0, tr.y, tr.w - 54.0, tr.h),
+                    msg,
+                    FontStyle::Bold,
+                    12.2,
+                    rgba_hex(fg, 1.0),
+                );
+                if fg_ui.button_glass(
+                    "toast_x",
+                    Rect::new(tr.x + tr.w - 28.0, tr.y + 6.0, 22.0, 22.0),
+                    "×",
+                    false,
+                    false,
+                ) {
+                    self.toast = None;
+                }
+            }
+
+            batches.extend(fg_ui.batches);
+            if modal_open_at_start {
+                interactive_rects = fg_ui.hits.iter().map(|h| h.rect).collect();
+                tab_order = fg_ui.tab_order;
+                clicked_id = fg_ui.clicked_id;
+                clicked_cursor = fg_ui.clicked_text_cursor;
+                interactive_hover = fg_ui.any_hovered;
+            } else {
+                interactive_rects.extend(fg_ui.hits.iter().map(|h| h.rect));
+                tab_order.extend(fg_ui.tab_order);
+                if fg_ui.clicked_id.is_some() {
+                    clicked_id = fg_ui.clicked_id;
+                }
+                if fg_ui.clicked_text_cursor.is_some() {
+                    clicked_cursor = fg_ui.clicked_text_cursor;
+                }
+                interactive_hover |= fg_ui.any_hovered;
             }
         }
 
-        if let Some(cid) = ui.clicked_id {
+        if let Some(cid) = clicked_id {
             self.focused = Some(cid);
+        } else if input.mouse_clicked {
+            self.focused = None;
         }
-        self.last_clicked_cursor = ui.clicked_text_cursor;
-        self.tab_order = ui.tab_order;
-        (ui.batches, ui.any_hovered || self.hover_domain.is_some())
+        self.last_clicked_cursor = clicked_cursor;
+        self.tab_order = tab_order;
+
+        let mx = input.mouse_x;
+        let my = input.mouse_y;
+        let hud_blocks_world = interactive_hover
+            || active_panel_rect.is_some_and(|r| r.contains(mx, my))
+            || nav_r.contains(mx, my)
+            || toast_rect.is_some_and(|r| r.contains(mx, my))
+            || self.confirm.is_some()
+            || modal_open_at_start;
+
+        self.last_active_panel_rect = active_panel_rect;
+        self.last_dock_rect = Some(nav_r);
+        self.last_toast_rect = toast_rect;
+        self.last_interactive_rects = interactive_rects;
+        self.last_hud_interactive_hover = interactive_hover;
+        self.last_hud_blocks_world = hud_blocks_world;
+
+        (batches, hud_blocks_world)
     }
 
     fn execute_confirm(&mut self, action: ConfirmAction) {
@@ -1685,22 +1947,28 @@ impl MainScene {
             );
         }
 
-        // Pure floating spatial labels anchored directly to the real 3D sculptures
-        let anchors: [(Domain, Vec3, &str, String); 4] = [
+        // Pure floating spatial labels anchored directly to the real 3D sculptures (clickable!)
+        let anchors: [(Domain, Domain, &'static str, Vec3, &str, String); 4] = [
             (
                 Domain::Files,
-                Vec3::new(-2.82, 0.02, -0.92),
+                Domain::Files,
+                "home_lbl_files",
+                Vec3::new(-2.82, 0.24, -0.92),
                 "Fichiers",
                 format!("{} règles", self.snap.rules_count),
             ),
             (
                 Domain::Vault,
-                Vec3::new(-2.55, -1.78, 0.48),
+                Domain::Vault,
+                "home_lbl_vault",
+                Vec3::new(-2.95, -1.48, -0.10),
                 "Coffre",
                 format!("{} secrets", self.snap.vault_count),
             ),
             (
                 Domain::Ssh,
+                Domain::Ssh,
+                "home_lbl_ssh",
                 Vec3::new(2.58, -0.84, -0.68),
                 "SSH · dev",
                 format!(
@@ -1711,6 +1979,8 @@ impl MainScene {
             ),
             (
                 Domain::Home,
+                Domain::Settings,
+                "home_lbl_settings",
                 Vec3::new(0.0, -0.82, 0.25),
                 "",
                 format!(
@@ -1720,56 +1990,81 @@ impl MainScene {
                 ),
             ),
         ];
-        for (dom, wp, title, sub) in &anchors {
+        for (dom, target_dom, lbl_id, wp, title, sub) in &anchors {
             if let Some((sp, _)) = project_to_screen(vp, *wp, width, height) {
-                let hov = self.hover_domain == Some(*dom);
                 let half_w = ui
-                    .text_width(sub, FontStyle::Regular, 12.2)
-                    .max(ui.text_width(title, FontStyle::Bold, 14.2))
+                    .text_width(sub, FontStyle::Regular, 12.4)
+                    .max(ui.text_width(title, FontStyle::Bold, 14.4))
                     * 0.5;
                 let (top, tall) = if title.is_empty() {
-                    (-6.0, 14.0)
+                    (-11.0, 24.0)
                 } else {
-                    (-8.0, 30.0)
+                    (-14.0, 44.0)
                 };
+                let hit_r = Rect::new(
+                    sp.x - (half_w + 14.0),
+                    sp.y + top,
+                    (half_w + 14.0) * 2.0,
+                    tall,
+                );
+                let (lbl_hov, _, lbl_foc) = ui.hitbox(lbl_id, hit_r);
+                if lbl_hov {
+                    self.hover_domain = Some(*dom);
+                }
+                let hov = self.hover_domain == Some(*dom) || lbl_hov || lbl_foc;
                 ui.shadow(
-                    Rect::new(sp.x - half_w, sp.y + top, half_w * 2.0, tall),
+                    Rect::new(
+                        sp.x - (half_w + 10.0),
+                        sp.y + top + 2.0,
+                        (half_w + 10.0) * 2.0,
+                        tall - 2.0,
+                    ),
                     tall * 0.5,
-                    20.0,
-                    rgba_hex(0x050B15, 0.40),
+                    22.0,
+                    rgba_hex(0x050B15, 0.68),
                 );
                 if !title.is_empty() {
                     ui.text_centered(
-                        Rect::new(sp.x - 110.0, sp.y - 12.0, 220.0, 22.0),
+                        Rect::new(sp.x - 116.0, sp.y - 13.0, 232.0, 22.0),
                         title,
                         FontStyle::Bold,
-                        if hov { 15.5 } else { 14.2 },
+                        if hov { 15.5 } else { 14.4 },
                         rgba_hex(
                             if hov {
                                 palette::CYAN
                             } else {
                                 palette::TEXT_PRIMARY
                             },
-                            0.96,
+                            0.98,
                         ),
                     );
                 }
                 ui.text_centered(
                     Rect::new(
-                        sp.x - 130.0,
+                        sp.x - 140.0,
                         if title.is_empty() {
-                            sp.y - 8.0
+                            sp.y - 10.0
                         } else {
-                            sp.y + 8.0
+                            sp.y + 9.0
                         },
-                        260.0,
-                        18.0,
+                        280.0,
+                        20.0,
                     ),
                     sub,
                     FontStyle::Regular,
-                    if title.is_empty() { 12.2 } else { 11.0 },
-                    rgba_hex(palette::TEXT_SECONDARY, 0.90),
+                    12.4,
+                    rgba_hex(
+                        if hov && title.is_empty() {
+                            palette::CYAN
+                        } else {
+                            palette::TEXT_SECONDARY
+                        },
+                        0.96,
+                    ),
                 );
+                if ui.clicked_id == Some(*lbl_id) {
+                    self.switch_domain(*target_dom);
+                }
             }
         }
 
@@ -1782,14 +2077,14 @@ impl MainScene {
             .cloned()
             .collect::<Vec<_>>();
         let rib_ids = ["rib_0", "rib_1", "rib_2"];
-        let pw = (width * 0.168).clamp(162.0, 212.0);
-        let ribbon_y_cap = height - 98.0;
+        let pw = (width * 0.168).clamp(142.0, 206.0);
+        let ribbon_y_cap = height - 110.0;
         for (i, row) in pills.iter().enumerate() {
             let anchor = self.ribbon_anchors.get(i).copied().unwrap_or_else(|| {
                 let spacing = pw + 18.0;
                 Vec2::new(
                     width * 0.5 + (i as f32 - 1.0) * spacing,
-                    height - 124.0 - (i as f32 - 1.0).abs() * 8.0,
+                    height - 132.0 - (i as f32 - 1.0).abs() * 8.0,
                 )
             });
             let px = (anchor.x - pw * 0.5).clamp(16.0, width - pw - 16.0);
@@ -1815,24 +2110,42 @@ impl MainScene {
             }
         }
 
-        // Compact orbit hint only when there's generous horizontal room next to the bottom dock
-        if width >= 1040.0 {
-            ui.text_raw(
-                width - 252.0,
-                height - 26.0,
-                "Glisser : orbite · E : éclater · R : recentrer",
+        // Readable orbit hint inside a subtle smoked pill when horizontal room permits next to dock
+        let hint_txt = "Glisser : orbite · E : éclater · R : recentrer";
+        let hint_w = ui.text_width(hint_txt, FontStyle::Regular, 12.0) + 22.0;
+        let dock_w = 656.0_f32.min(width - 28.0);
+        let dock_right = f32::midpoint(width, dock_w);
+        if dock_right + hint_w + 26.0 <= width {
+            let hr = Rect::new(width - hint_w - 16.0, height - 56.0, hint_w, 26.0);
+            ui.glass_panel(
+                hr,
+                13.0,
+                rgba_hex(0x091322, 0.70),
+                rgba_hex(palette::GLASS_RIM, 0.28),
+                0.9,
+                0.24,
+            );
+            ui.text_centered(
+                hr,
+                hint_txt,
                 FontStyle::Regular,
-                10.2,
-                rgba_hex(palette::TEXT_MUTED, 0.72),
+                12.0,
+                rgba_hex(0xC6DAEC, 0.92),
             );
         }
     }
 
     fn side_pane(&self, width: f32, height: f32, right_side: bool) -> Rect {
         let pw = (width * 0.485).clamp(436.0, 592.0).min(width - 48.0);
-        let ph = (height - 168.0).max(340.0);
+        let ph = (height - 178.0).max(330.0);
         let x = if right_side { width - pw - 24.0 } else { 24.0 };
         Rect::new(x, 82.0, pw, ph)
+    }
+
+    fn audit_pane(&self, width: f32, height: f32) -> Rect {
+        let pw = 796.0_f32.min(width - 48.0);
+        let ph = (height - 178.0).max(330.0);
+        Rect::new((width - pw) * 0.5, 82.0, pw, ph)
     }
 
     fn draw_frosted_deck(&self, ui: &mut UiFrame<'_>, p: Rect, rim_hex: u32) {
@@ -1873,13 +2186,14 @@ impl MainScene {
             palette::CYAN,
         );
         y += 23.0;
-        ui.text_raw(
+        ui.text_elided(
             x,
             y,
+            iw,
             "Accès direct bloqué · Lecture unique via « malo guard request »",
             FontStyle::Regular,
-            11.8,
-            rgba_hex(palette::TEXT_SECONDARY, 0.90),
+            12.0,
+            rgba_hex(palette::TEXT_SECONDARY, 0.92),
         );
         y += 24.0;
 
@@ -1937,7 +2251,7 @@ impl MainScene {
                 siw - 4.0,
                 &self.rule_test_verdict,
                 FontStyle::Bold,
-                11.0,
+                12.0,
                 rgba_hex(col, 1.0),
             );
         }
@@ -2029,7 +2343,7 @@ impl MainScene {
 
         let list_r = Rect::new(x, y, iw, (p.y + p.h - y - 14.0).max(54.0));
         let rules = self.snap.rules.clone();
-        let content_h = rules.len() as f32 * 48.0;
+        let content_h = rules.len() as f32 * 52.0;
         self.max_scroll = (content_h - list_r.h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
 
@@ -2050,7 +2364,7 @@ impl MainScene {
         };
         let mut ry = list_r.y - self.scroll_y;
         for rule in &rules {
-            let rr = Rect::new(list_r.x, ry, row_w, 42.0);
+            let rr = Rect::new(list_r.x, ry, row_w, 46.0);
             if rr.y + rr.h >= list_r.y && rr.y <= list_r.y + list_r.h {
                 ui.glass_panel(
                     rr,
@@ -2066,12 +2380,12 @@ impl MainScene {
                     rr.w - 86.0,
                     &rule.pattern,
                     FontStyle::Mono,
-                    11.5,
+                    12.2,
                     rgba_hex(palette::TEXT_PRIMARY, 1.0),
                 );
                 ui.text_elided(
                     rr.x + 12.0,
-                    rr.y + 23.0,
+                    rr.y + 25.0,
                     rr.w - 86.0,
                     &format!(
                         "{} · {}{}",
@@ -2080,11 +2394,11 @@ impl MainScene {
                         if rule.strict { " · strict" } else { "" }
                     ),
                     FontStyle::Regular,
-                    10.4,
-                    rgba_hex(palette::TEXT_MUTED, 0.95),
+                    12.0,
+                    rgba_hex(palette::TEXT_MUTED, 0.96),
                 );
                 if ui.button_row(
-                    Rect::new(rr.x + rr.w - 66.0, rr.y + 9.0, 56.0, 24.0),
+                    Rect::new(rr.x + rr.w - 66.0, rr.y + 11.0, 56.0, 24.0),
                     "Retirer",
                 ) {
                     self.confirm = Some((
@@ -2100,45 +2414,13 @@ impl MainScene {
                     ));
                 }
             }
-            ry += 48.0;
+            ry += 52.0;
         }
         ui.pop_clip();
         ui.scrollbar(list_r, self.scroll_y, content_h);
     }
 
     fn hud_ssh(&mut self, ui: &mut UiFrame<'_>, width: f32, height: f32) {
-        // Interactive floating frosted badges directly below each 3D SSH server node!
-        let node_ids = [
-            "snode_0", "snode_1", "snode_2", "snode_3", "snode_4", "snode_5",
-        ];
-        let nodes = self.ssh_node_hits.clone();
-        for (i, (alias, env, sp, _)) in nodes.iter().enumerate() {
-            let fg = match env.as_str() {
-                "prod" => palette::CORAL,
-                "staging" => palette::AMBER,
-                _ => palette::CYAN,
-            };
-            let bg = match env.as_str() {
-                "prod" => palette::CORAL_BG,
-                "staging" => palette::AMBER_BG,
-                _ => 0x0E2235,
-            };
-            let is_sel = self.selected_ssh_alias.as_deref() == Some(alias.as_str());
-            let pw = (ui.text_width(alias, FontStyle::Bold, 11.2) + 28.0).clamp(76.0, 150.0);
-            let nid = node_ids.get(i).copied().unwrap_or("snode_0");
-            if ui.frosted_pill_button(
-                nid,
-                Rect::new(sp.x - pw * 0.5, sp.y + 32.0, pw, 22.0),
-                alias,
-                fg,
-                bg,
-                fg,
-                is_sel,
-            ) {
-                self.select_ssh_host_by_alias(alias);
-            }
-        }
-
         let p = self.side_pane(width, height, false);
         self.draw_frosted_deck(ui, p, palette::CYAN);
 
@@ -2219,7 +2501,7 @@ impl MainScene {
                 siw - 4.0,
                 &self.sim_result,
                 FontStyle::Bold,
-                11.0,
+                12.0,
                 rgba_hex(
                     if self.sim_blocked {
                         palette::CORAL
@@ -2234,7 +2516,7 @@ impl MainScene {
 
         // Stratum 2: Add / Edit Host Deck
         let is_editing = self.editing_host_idx.is_some();
-        let s2 = Rect::new(x, y, iw, 166.0);
+        let s2 = Rect::new(x, y, iw, 168.0);
         ui.section_deck(
             s2,
             if is_editing {
@@ -2265,7 +2547,7 @@ impl MainScene {
             fiw,
             &form_hdr,
             FontStyle::Bold,
-            10.8,
+            12.0,
             rgba_hex(
                 if is_editing {
                     palette::AMBER
@@ -2275,7 +2557,7 @@ impl MainScene {
                 0.96,
             ),
         );
-        fy += 18.0;
+        fy += 20.0;
 
         let env_w = 186.0_f32.min(fiw * 0.52);
         ui.text_input(
@@ -2422,7 +2704,7 @@ impl MainScene {
         // Scrollable Host List (clicking row or "Éditer" edits the host!)
         let list_r = Rect::new(x, y, iw, (p.y + p.h - y - 14.0).max(52.0));
         let hosts = self.snap.hosts.clone();
-        let content_h = hosts.len() as f32 * 52.0;
+        let content_h = hosts.len() as f32 * 56.0;
         self.max_scroll = (content_h - list_r.h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
 
@@ -2443,7 +2725,7 @@ impl MainScene {
         };
         let mut ry = list_r.y - self.scroll_y;
         for h in &hosts {
-            let rr = Rect::new(list_r.x, ry, row_w, 46.0);
+            let rr = Rect::new(list_r.x, ry, row_w, 50.0);
             if rr.y + rr.h >= list_r.y && rr.y <= list_r.y + list_r.h {
                 let is_ed = self.editing_host_idx == Some(h.index);
                 let badge_c = match h.environment.as_str() {
@@ -2485,25 +2767,25 @@ impl MainScene {
                     12.4,
                     rgba_hex(palette::TEXT_PRIMARY, 1.0),
                 );
-                ui.tag(rr.x + name_w + 22.0, rr.y + 14.5, &h.environment, badge_c);
+                ui.tag(rr.x + name_w + 22.0, rr.y + 15.0, &h.environment, badge_c);
                 ui.text_elided(
                     rr.x + 12.0,
-                    rr.y + 26.0,
+                    rr.y + 27.0,
                     rr.w - 138.0,
                     &format!("{} · {}", h.target, h.auth_label),
                     FontStyle::Mono,
-                    10.4,
-                    rgba_hex(palette::TEXT_SECONDARY, 0.92),
+                    12.0,
+                    rgba_hex(palette::TEXT_SECONDARY, 0.94),
                 );
                 let edit = ui.button_row(
-                    Rect::new(rr.x + rr.w - 118.0, rr.y + 11.0, 52.0, 24.0),
+                    Rect::new(rr.x + rr.w - 118.0, rr.y + 13.0, 52.0, 24.0),
                     "Éditer",
                 );
                 if edit || (row_hov && ui.input.mouse_clicked) {
                     self.begin_edit_host(h);
                 }
                 if ui.button_row(
-                    Rect::new(rr.x + rr.w - 62.0, rr.y + 11.0, 54.0, 24.0),
+                    Rect::new(rr.x + rr.w - 62.0, rr.y + 13.0, 54.0, 24.0),
                     "Retirer",
                 ) {
                     self.confirm = Some((
@@ -2513,10 +2795,43 @@ impl MainScene {
                     ));
                 }
             }
-            ry += 52.0;
+            ry += 56.0;
         }
         ui.pop_clip();
         ui.scrollbar(list_r, self.scroll_y, content_h);
+
+        // Interactive floating frosted badges drawn AFTER frosted deck so never hidden behind it!
+        let node_ids = [
+            "snode_0", "snode_1", "snode_2", "snode_3", "snode_4", "snode_5",
+        ];
+        let nodes = self.ssh_node_hits.clone();
+        for (i, (alias, env, sp, _)) in nodes.iter().enumerate() {
+            let fg = match env.as_str() {
+                "prod" => palette::CORAL,
+                "staging" => palette::AMBER,
+                _ => palette::CYAN,
+            };
+            let bg = match env.as_str() {
+                "prod" => palette::CORAL_BG,
+                "staging" => palette::AMBER_BG,
+                _ => 0x0E2235,
+            };
+            let is_sel = self.selected_ssh_alias.as_deref() == Some(alias.as_str());
+            let pw = (ui.text_width(alias, FontStyle::Bold, 12.0) + 28.0).clamp(78.0, 156.0);
+            let px = (sp.x - pw * 0.5).clamp(12.0, width - pw - 12.0);
+            let nid = node_ids.get(i).copied().unwrap_or("snode_0");
+            if ui.frosted_pill_button(
+                nid,
+                Rect::new(px, sp.y + 32.0, pw, 24.0),
+                alias,
+                fg,
+                bg,
+                fg,
+                is_sel,
+            ) {
+                self.select_ssh_host_by_alias(alias);
+            }
+        }
     }
 
     fn hud_grants(&mut self, ui: &mut UiFrame<'_>, width: f32, height: f32) {
@@ -2548,8 +2863,8 @@ impl MainScene {
         y += 30.0;
 
         let notice = "60 s min · Notification & audit obligatoires · Jamais en production.";
-        let notice_h = ui.wrapped_height(iw - 28.0, notice, FontStyle::Regular, 11.8);
-        let info_r = Rect::new(x, y, iw, notice_h + 17.0);
+        let notice_h = ui.wrapped_height(iw - 28.0, notice, FontStyle::Regular, 12.0);
+        let info_r = Rect::new(x, y, iw, notice_h + 18.0);
         ui.section_deck(info_r, palette::CYAN);
         ui.text_wrapped(
             info_r.x + 14.0,
@@ -2557,8 +2872,8 @@ impl MainScene {
             info_r.w - 28.0,
             notice,
             FontStyle::Regular,
-            11.8,
-            rgba_hex(palette::CYAN, 0.95),
+            12.0,
+            rgba_hex(palette::CYAN, 0.96),
         );
         y += info_r.h + 12.0;
 
@@ -2569,7 +2884,7 @@ impl MainScene {
                 iw,
                 &self.backend.grant_error,
                 FontStyle::Bold,
-                11.8,
+                12.0,
                 rgba_hex(palette::CORAL, 1.0),
             ) + 10.0;
         }
@@ -2604,7 +2919,7 @@ impl MainScene {
                 );
                 ui.text_elided(
                     rr.x + 14.0,
-                    rr.y + 10.0,
+                    rr.y + 9.0,
                     rr.w - 104.0,
                     &format!("{}  /  {}", g.alias, g.label),
                     FontStyle::Bold,
@@ -2621,7 +2936,7 @@ impl MainScene {
                         short_time(&g.time)
                     ),
                     FontStyle::Mono,
-                    10.5,
+                    12.0,
                     rgba_hex(palette::TEXT_MUTED, 1.0),
                 );
                 if ui.button_row(
@@ -2644,7 +2959,9 @@ impl MainScene {
         ui.scrollbar(list_r, self.scroll_y, content_h);
 
         // Clean security invariants card anchoring the bottom of the Grants deck when room permits
-        let card_h = 84.0;
+        let inv_body = "• Portée stricte par hôte et catégorie (lecture / SQL dev uniquement).\n• Révocation immédiate · Journalisation SHA-256 à chaque exécution · Jamais en prod.";
+        let inv_body_h = ui.wrapped_height(iw - 28.0, inv_body, FontStyle::Regular, 12.0);
+        let card_h = (inv_body_h + 44.0).max(88.0);
         if list_r.h > content_h + card_h + 24.0 {
             let inv_r = Rect::new(x, p.y + p.h - card_h - 16.0, iw, card_h);
             ui.section_deck(inv_r, palette::GLASS_RIM);
@@ -2653,17 +2970,17 @@ impl MainScene {
                 inv_r.y + 12.0,
                 "Garanties de sécurité · Accords dev",
                 FontStyle::Bold,
-                11.8,
+                12.4,
                 rgba_hex(palette::GLACIER, 0.96),
             );
             ui.text_wrapped(
                 inv_r.x + 14.0,
-                inv_r.y + 32.0,
+                inv_r.y + 33.0,
                 inv_r.w - 28.0,
-                "• Portée stricte par hôte et catégorie (lecture / SQL dev uniquement).\n• Révocation immédiate · Journalisation SHA-256 à chaque exécution · Jamais en prod.",
+                inv_body,
                 FontStyle::Regular,
-                10.6,
-                rgba_hex(palette::TEXT_SECONDARY, 0.90),
+                12.0,
+                rgba_hex(palette::TEXT_SECONDARY, 0.92),
             );
         }
     }
@@ -2694,13 +3011,14 @@ impl MainScene {
             self.pending_demo = Some(DemoRequest::Secret);
         }
         y += 24.0;
-        ui.text_raw(
+        ui.text_elided(
             x,
             y,
+            iw,
             "Injection aveugle ChaCha20-Poly1305 · Valeurs jamais réaffichées",
             FontStyle::Regular,
-            11.8,
-            rgba_hex(palette::CYAN, 0.92),
+            12.0,
+            rgba_hex(palette::CYAN, 0.94),
         );
         y += 22.0;
 
@@ -2791,7 +3109,7 @@ impl MainScene {
 
         let list_r = Rect::new(x, y, iw, (p.y + p.h - y - 14.0).max(52.0));
         let secrets = self.snap.secrets.clone();
-        let content_h = secrets.len() as f32 * 54.0;
+        let content_h = secrets.len() as f32 * 56.0;
         self.max_scroll = (content_h - list_r.h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
 
@@ -2812,7 +3130,7 @@ impl MainScene {
         };
         let mut ry = list_r.y - self.scroll_y;
         for s in &secrets {
-            let rr = Rect::new(list_r.x, ry, row_w, 48.0);
+            let rr = Rect::new(list_r.x, ry, row_w, 50.0);
             if rr.y + rr.h >= list_r.y && rr.y <= list_r.y + list_r.h {
                 ui.glass_panel(
                     rr,
@@ -2838,24 +3156,24 @@ impl MainScene {
                 );
                 ui.text_elided(
                     rr.x + name_w + 24.0,
-                    line - ui.ascent(FontStyle::Mono, 11.4),
+                    line - ui.ascent(FontStyle::Mono, 12.0),
                     rr.w - name_w - 124.0,
                     &format!("${}", s.env_var),
                     FontStyle::Mono,
-                    11.4,
-                    rgba_hex(palette::GLACIER, 0.82),
+                    12.0,
+                    rgba_hex(palette::GLACIER, 0.86),
                 );
                 ui.text_elided(
                     rr.x + 12.0,
-                    rr.y + 27.0,
+                    rr.y + 28.0,
                     rr.w - 106.0,
                     &format!("{} · {} · {}", s.kind, s.fingerprint, s.description),
                     FontStyle::Mono,
-                    10.2,
+                    12.0,
                     rgba_hex(palette::TEXT_MUTED, 1.0),
                 );
                 if ui.button_row(
-                    Rect::new(rr.x + rr.w - 84.0, rr.y + 12.0, 74.0, 24.0),
+                    Rect::new(rr.x + rr.w - 84.0, rr.y + 13.0, 74.0, 24.0),
                     "Supprimer",
                 ) {
                     self.confirm = Some((
@@ -2870,21 +3188,19 @@ impl MainScene {
                     ));
                 }
             }
-            ry += 54.0;
+            ry += 56.0;
         }
         ui.pop_clip();
         ui.scrollbar(list_r, self.scroll_y, content_h);
     }
 
     fn hud_gov(&mut self, ui: &mut UiFrame<'_>, width: f32, height: f32) {
-        let pw = 660.0_f32.min(width - 48.0);
-        let ph = (height - 168.0).max(340.0);
-        let p = Rect::new((width - pw) * 0.5, 82.0, pw, ph);
+        let p = self.side_pane(width, height, true);
         self.draw_frosted_deck(ui, p, palette::GLASS_RIM);
 
-        let x = p.x + 22.0;
-        let iw = p.w - 44.0;
-        let mut y = p.y + 20.0;
+        let x = p.x + 20.0;
+        let iw = p.w - 40.0;
+        let mut y = p.y + 18.0;
 
         ui.text_raw(
             x,
@@ -2895,21 +3211,24 @@ impl MainScene {
             rgba_hex(palette::TEXT_PRIMARY, 1.0),
         );
         y += 23.0;
-        ui.text_raw(
+        ui.text_elided(
             x,
             y,
-            "Règles déterministes multi-IA (.malo/rules.md, AGENTS.md, GEMINI.md, manifeste SHA-256)",
+            iw,
+            "Règles déterministes multi-IA (.malo/rules.md, AGENTS.md, manifeste SHA-256)",
             FontStyle::Regular,
-            11.8,
-            rgba_hex(palette::TEXT_SECONDARY, 0.90),
+            12.0,
+            rgba_hex(palette::TEXT_SECONDARY, 0.92),
         );
         y += 24.0;
 
-        // Stratum 1: Repository controls (responsive button widths for 860×620!)
-        let s1 = Rect::new(x, y, iw, 92.0);
+        // Stratum 1: Repository controls (responsive 4-wide or 2×2 grid for 860×620!)
+        let siw = iw - 24.0;
+        let two_rows = siw < 430.0;
+        let s1_h = if two_rows { 128.0 } else { 92.0 };
+        let s1 = Rect::new(x, y, iw, s1_h);
         ui.section_deck(s1, palette::CYAN);
         let sx = s1.x + 12.0;
-        let siw = s1.w - 24.0;
         ui.text_input(
             "repo_path",
             Rect::new(sx, s1.y + 10.0, siw, 32.0),
@@ -2919,11 +3238,29 @@ impl MainScene {
             None,
         );
         let gap = 8.0;
-        let bw = (siw - gap * 3.0) / 4.0;
-        let by = s1.y + 50.0;
+        let (r0, r1, r2, r3) = if two_rows {
+            let bw = (siw - gap) * 0.5;
+            let by1 = s1.y + 50.0;
+            let by2 = s1.y + 88.0;
+            (
+                Rect::new(sx, by1, bw, 30.0),
+                Rect::new(sx + bw + gap, by1, bw, 30.0),
+                Rect::new(sx, by2, bw, 30.0),
+                Rect::new(sx + bw + gap, by2, bw, 30.0),
+            )
+        } else {
+            let bw = (siw - gap * 3.0) / 4.0;
+            let by = s1.y + 50.0;
+            (
+                Rect::new(sx, by, bw, 30.0),
+                Rect::new(sx + bw + gap, by, bw, 30.0),
+                Rect::new(sx + (bw + gap) * 2.0, by, bw, 30.0),
+                Rect::new(sx + (bw + gap) * 3.0, by, bw, 30.0),
+            )
+        };
         if ui.button_glass(
             "btn_gov_strict",
-            Rect::new(sx, by, bw, 30.0),
+            r0,
             if self.init_strict {
                 "Profil : Strict"
             } else {
@@ -2934,38 +3271,20 @@ impl MainScene {
         ) {
             self.init_strict = !self.init_strict;
         }
-        if ui.button_glass(
-            "btn_gov_prev",
-            Rect::new(sx + bw + gap, by, bw, 30.0),
-            "Prévisualiser",
-            false,
-            false,
-        ) {
+        if ui.button_glass("btn_gov_prev", r1, "Prévisualiser", false, false) {
             let (m, l) = self.backend.preview_init(&self.repo_path, self.init_strict);
             self.gov_summary = m;
             self.gov_level = l;
             self.findings.clear();
         }
-        if ui.button_glass(
-            "btn_gov_apply",
-            Rect::new(sx + (bw + gap) * 2.0, by, bw, 30.0),
-            "Synchroniser",
-            false,
-            false,
-        ) {
+        if ui.button_glass("btn_gov_apply", r2, "Synchroniser", false, false) {
             let (m, l) = self.backend.apply_init(&self.repo_path, self.init_strict);
             self.gov_summary = m;
             self.gov_level = l;
             self.findings.clear();
             self.refresh_snap();
         }
-        if ui.button_primary(
-            "btn_gov_check",
-            Rect::new(sx + (bw + gap) * 3.0, by, bw, 30.0),
-            "Contrôler",
-            false,
-            false,
-        ) {
+        if ui.button_primary("btn_gov_check", r3, "Contrôler", false, false) {
             let (m, l, f) = self.backend.run_check(&self.repo_path);
             self.gov_summary = m;
             self.gov_level = l;
@@ -2985,22 +3304,18 @@ impl MainScene {
                 iw - 8.0,
                 &self.gov_summary,
                 FontStyle::Bold,
-                12.0,
+                12.2,
                 rgba_hex(col, 1.0),
             ) + 10.0;
         }
 
         let list_r = Rect::new(x, y, iw, (p.y + p.h - y - 14.0).max(60.0));
-        let content_h = self.findings.len() as f32 * 50.0;
+        let content_h = self.findings.len() as f32 * 54.0;
         self.max_scroll = (content_h - list_r.h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
 
         ui.push_clip(list_r);
         if self.findings.is_empty() && self.gov_summary.is_empty() {
-            let cards_h = 74.0;
-            let cy0 = list_r.y + 18.0;
-            let c_gap = 10.0;
-            let cw = (list_r.w - c_gap * 2.0) / 3.0;
             let pillars: [(&str, &str, u32); 3] = [
                 (".malo/rules.md", "Source canonique unique", palette::CYAN),
                 (
@@ -3014,26 +3329,59 @@ impl MainScene {
                     palette::OK,
                 ),
             ];
-            for (i, (t, sub, col)) in pillars.iter().enumerate() {
-                let cr = Rect::new(list_r.x + (cw + c_gap) * i as f32, cy0, cw, cards_h);
-                ui.section_deck(cr, *col);
-                ui.text_centered(
-                    Rect::new(cr.x + 8.0, cr.y + 16.0, cr.w - 16.0, 20.0),
-                    t,
-                    FontStyle::Bold,
-                    12.2,
-                    rgba_hex(*col, 0.96),
-                );
-                ui.text_centered(
-                    Rect::new(cr.x + 8.0, cr.y + 39.0, cr.w - 16.0, 18.0),
-                    sub,
-                    FontStyle::Regular,
-                    10.6,
-                    rgba_hex(palette::TEXT_SECONDARY, 0.90),
-                );
-            }
+            let next_y = if list_r.w < 460.0 {
+                let mut py = list_r.y + 8.0;
+                for (t, sub, col) in &pillars {
+                    let cr = Rect::new(list_r.x, py, list_r.w, 50.0);
+                    ui.section_deck(cr, *col);
+                    ui.text_elided(
+                        cr.x + 14.0,
+                        cr.y + 8.0,
+                        cr.w - 28.0,
+                        t,
+                        FontStyle::Bold,
+                        12.4,
+                        rgba_hex(*col, 0.96),
+                    );
+                    ui.text_elided(
+                        cr.x + 14.0,
+                        cr.y + 27.0,
+                        cr.w - 28.0,
+                        sub,
+                        FontStyle::Regular,
+                        12.0,
+                        rgba_hex(palette::TEXT_SECONDARY, 0.92),
+                    );
+                    py += 58.0;
+                }
+                py + 8.0
+            } else {
+                let cards_h = 78.0;
+                let cy0 = list_r.y + 16.0;
+                let c_gap = 10.0;
+                let cw = (list_r.w - c_gap * 2.0) / 3.0;
+                for (i, (t, sub, col)) in pillars.iter().enumerate() {
+                    let cr = Rect::new(list_r.x + (cw + c_gap) * i as f32, cy0, cw, cards_h);
+                    ui.section_deck(cr, *col);
+                    ui.text_centered(
+                        Rect::new(cr.x + 8.0, cr.y + 15.0, cr.w - 16.0, 22.0),
+                        t,
+                        FontStyle::Bold,
+                        12.4,
+                        rgba_hex(*col, 0.96),
+                    );
+                    ui.text_centered(
+                        Rect::new(cr.x + 8.0, cr.y + 40.0, cr.w - 16.0, 20.0),
+                        sub,
+                        FontStyle::Regular,
+                        12.0,
+                        rgba_hex(palette::TEXT_SECONDARY, 0.92),
+                    );
+                }
+                cy0 + cards_h + 24.0
+            };
             ui.text_centered(
-                Rect::new(list_r.x, cy0 + cards_h + 26.0, list_r.w, 22.0),
+                Rect::new(list_r.x, next_y, list_r.w, 22.0),
                 "Lancez « Prévisualiser » ou « Contrôler » pour auditer ce dépôt.",
                 FontStyle::Regular,
                 12.2,
@@ -3042,7 +3390,7 @@ impl MainScene {
         }
         let mut fy = list_r.y - self.scroll_y;
         for f in &self.findings {
-            let rr = Rect::new(list_r.x, fy, list_r.w, 44.0);
+            let rr = Rect::new(list_r.x, fy, list_r.w, 48.0);
             if rr.y + rr.h >= list_r.y && rr.y <= list_r.y + list_r.h {
                 ui.glass_panel(
                     rr,
@@ -3054,33 +3402,31 @@ impl MainScene {
                 );
                 ui.text_elided(
                     rr.x + 12.0,
-                    rr.y + 6.0,
+                    rr.y + 7.0,
                     rr.w - 24.0,
                     &format!("[{}] {} · {}", f.severity, f.rule_id, f.location),
                     FontStyle::Bold,
-                    11.2,
+                    12.0,
                     rgba_hex(palette::AMBER, 1.0),
                 );
                 ui.text_elided(
                     rr.x + 12.0,
-                    rr.y + 23.0,
+                    rr.y + 26.0,
                     rr.w - 24.0,
                     &f.message,
                     FontStyle::Regular,
-                    10.5,
+                    12.0,
                     rgba_hex(palette::TEXT_SECONDARY, 0.95),
                 );
             }
-            fy += 50.0;
+            fy += 54.0;
         }
         ui.pop_clip();
         ui.scrollbar(list_r, self.scroll_y, content_h);
     }
 
     fn hud_audit(&mut self, ui: &mut UiFrame<'_>, width: f32, height: f32) {
-        let pw = 796.0_f32.min(width - 48.0);
-        let ph = (height - 168.0).max(340.0);
-        let p = Rect::new((width - pw) * 0.5, 82.0, pw, ph);
+        let p = self.audit_pane(width, height);
         self.draw_frosted_deck(
             ui,
             p,
@@ -3143,14 +3489,14 @@ impl MainScene {
             iw,
             &self.snap.audit_status_detail,
             FontStyle::Regular,
-            11.2,
+            12.0,
             rgba_hex(
                 if self.snap.audit_ok {
                     palette::OK
                 } else {
                     palette::CORAL
                 },
-                0.95,
+                0.96,
             ),
         );
         y += 22.0;
@@ -3182,7 +3528,7 @@ impl MainScene {
             (60.0, "DÉCISION"),
             (158.0, "MODULE"),
             (228.0, "CIBLE / COMMANDE"),
-            (row_w - 76.0, "HEURE UTC"),
+            (row_w - 94.0, "HEURE UTC"),
         ] {
             ui.overline(
                 Rect::new(x + dx, head_y, 140.0, 20.0),
@@ -3232,7 +3578,7 @@ impl MainScene {
                     Rect::new(rr.x + 12.0, rr.y, 46.0, rr.h),
                     &format!("#{}", row.seq),
                     FontStyle::Mono,
-                    11.0,
+                    12.0,
                     rgba_hex(palette::TEXT_MUTED, 1.0),
                 );
                 ui.pill_badge(
@@ -3246,22 +3592,22 @@ impl MainScene {
                     Rect::new(rr.x + 158.0, rr.y, 64.0, rr.h),
                     row.category,
                     FontStyle::Regular,
-                    11.8,
+                    12.0,
                     rgba_hex(palette::TEXT_SECONDARY, 1.0),
                 );
                 ui.text_left(
-                    Rect::new(rr.x + 228.0, rr.y, (rr.w - 314.0).max(80.0), rr.h),
+                    Rect::new(rr.x + 228.0, rr.y, (rr.w - 332.0).max(80.0), rr.h),
                     &row.target,
                     FontStyle::Mono,
-                    11.8,
+                    12.0,
                     rgba_hex(palette::TEXT_PRIMARY, 1.0),
                 );
                 ui.text_left(
-                    Rect::new(rr.x + rr.w - 76.0, rr.y, 72.0, rr.h),
+                    Rect::new(rr.x + rr.w - 94.0, rr.y, 90.0, rr.h),
                     &short_time(&row.time),
                     FontStyle::Mono,
-                    10.4,
-                    rgba_hex(palette::TEXT_MUTED, 0.92),
+                    12.0,
+                    rgba_hex(palette::TEXT_MUTED, 0.96),
                 );
             }
             ry += 44.0;
@@ -3305,10 +3651,10 @@ impl MainScene {
         let preview_lines = ui.text.wrap(
             &self.level_preview_text,
             FontStyle::Regular,
-            11.8 * ui.scale,
+            12.0 * ui.scale,
             (inner_w - 24.0) * ui.scale,
         );
-        let preview_lh = ui.whole(16.0);
+        let preview_lh = ui.whole(16.5);
         let preview_h = (preview_lines.len() as f32 * preview_lh).max(40.0);
         let s1 = Rect::new(scroll_r.x, y, inner_w, 94.0 + preview_h);
         ui.section_deck(s1, palette::CYAN);
@@ -3331,8 +3677,8 @@ impl MainScene {
                 py,
                 line,
                 FontStyle::Regular,
-                11.8,
-                rgba_hex(palette::TEXT_SECONDARY, 0.95),
+                12.0,
+                rgba_hex(palette::TEXT_SECONDARY, 0.96),
             );
             py += preview_lh;
         }
@@ -3362,15 +3708,15 @@ impl MainScene {
         let mut oy = s2.y + 10.0;
 
         ui.text_left(
-            Rect::new(ox + 2.0, oy, 82.0, 28.0),
+            Rect::new(ox + 2.0, oy, 90.0, 28.0),
             "Timeout (s)",
             FontStyle::Bold,
-            11.8,
+            12.2,
             rgba_hex(palette::TEXT_SECONDARY, 1.0),
         );
         ui.text_input(
             "timeout_inp",
-            Rect::new(ox + 86.0, oy, 84.0, 28.0),
+            Rect::new(ox + 96.0, oy, 84.0, 28.0),
             &self.timeout_input,
             "120",
             false,
@@ -3378,7 +3724,7 @@ impl MainScene {
         );
         if ui.button_glass(
             "btn_save_to",
-            Rect::new(ox + 178.0, oy, 84.0, 28.0),
+            Rect::new(ox + 188.0, oy, 84.0, 28.0),
             "Sauver",
             false,
             false,
@@ -3468,7 +3814,11 @@ impl MainScene {
 
 #[cfg(test)]
 mod tests {
-    use super::short_time;
+    use super::{Domain, MainScene, short_time};
+    use crate::backend::MaloBackend;
+    use crate::engine::math::{Vec3, project_to_screen};
+    use crate::engine::text::TextEngine;
+    use crate::ui_canvas::UiInput;
 
     #[test]
     fn journal_dates_fit_their_column() {
@@ -3477,5 +3827,153 @@ mod tests {
         assert_eq!(short_time("09:07:00"), "09:07:00");
         assert_eq!(short_time("2026-é"), "2026-é");
         assert_eq!(short_time(""), "");
+    }
+
+    #[test]
+    fn home_3d_portals_navigate_and_are_not_vetoed_by_hud() {
+        let mut text = TextEngine::new();
+        let cases: [(Domain, Domain); 4] = [
+            (Domain::Files, Domain::Files),
+            (Domain::Vault, Domain::Vault),
+            (Domain::Ssh, Domain::Ssh),
+            (Domain::Home, Domain::Settings),
+        ];
+
+        for (portal_dom, expected_dom) in cases {
+            let mut scene = MainScene::new(MaloBackend::synthetic_demo());
+            for _ in 0..40 {
+                scene.tick(0.05);
+            }
+            let (_draws, _extras, vp) = scene.build_3d(1.0, 1280.0, 800.0);
+            let pos_opt = scene
+                .portal_hits
+                .iter()
+                .find_map(|&(d, p, _)| (d == portal_dom).then_some(p));
+            assert!(
+                pos_opt.is_some(),
+                "missing 3D portal anchor for {portal_dom:?}"
+            );
+            if let Some(pos) = pos_opt {
+                scene.update_hover_3d(pos.x, pos.y);
+                assert_eq!(scene.hover_domain, Some(portal_dom));
+                assert!(scene.is_hovering_3d());
+
+                let input = UiInput {
+                    mouse_x: pos.x,
+                    mouse_y: pos.y,
+                    mouse_down: false,
+                    mouse_clicked: true,
+                    scroll_y: 0.0,
+                    scale: 1.0,
+                    focused_id: None,
+                    cursor_char: 0,
+                    select_all: false,
+                    time_secs: 1.0,
+                };
+                let (_batches, hud_blocks_world) =
+                    scene.build_hud(&mut text, 1280.0, 800.0, &input, vp, false);
+                assert!(
+                    !hud_blocks_world,
+                    "HUD wrongly vetoed 3D portal click for {portal_dom:?}"
+                );
+                assert!(!scene.last_hud_blocks_world());
+                assert!(scene.handle_world_click(pos.x, pos.y));
+                assert_eq!(scene.domain, expected_dom);
+            }
+        }
+    }
+
+    #[test]
+    fn hero_3d_bounds_do_not_overlap_side_panels() {
+        let domains: [(Domain, bool, Vec3, Vec3); 5] = [
+            (
+                Domain::Files,
+                true,
+                Vec3::new(-2.82, 0.74, -0.92),
+                Vec3::new(0.75, 0.55, 0.45),
+            ),
+            (
+                Domain::Vault,
+                true,
+                Vec3::new(-2.35, -0.25, 0.20),
+                Vec3::new(1.05, 1.05, 1.05),
+            ),
+            (
+                Domain::Ssh,
+                false,
+                Vec3::new(3.10, 0.36, -0.82),
+                Vec3::new(1.40, 1.05, 0.90),
+            ),
+            (
+                Domain::Gov,
+                true,
+                Vec3::new(-1.90, 0.32, -1.60),
+                Vec3::new(1.25, 1.25, 1.25),
+            ),
+            (
+                Domain::Settings,
+                true,
+                Vec3::new(-1.82, 0.22, -0.30),
+                Vec3::new(1.45, 1.35, 0.60),
+            ),
+        ];
+
+        for (w, h) in [(1280.0_f32, 800.0_f32), (860.0_f32, 620.0_f32)] {
+            for (domain, right_side, center, ext) in domains {
+                let mut scene = MainScene::new(MaloBackend::synthetic_demo());
+                scene.switch_domain(domain);
+                for _ in 0..160 {
+                    scene.tick(0.05);
+                }
+                let (_draws, _extras, vp) = scene.build_3d(0.0, w, h);
+                let panel = scene.side_pane(w, h, right_side);
+
+                let center_proj = project_to_screen(vp, center, w, h);
+                assert!(
+                    center_proj.is_some(),
+                    "{domain:?} hero center behind camera at {w}x{h}"
+                );
+                if let Some((cp, _)) = center_proj {
+                    assert!(
+                        cp.x > 0.0 && cp.x < w && cp.y > 0.0 && cp.y < h,
+                        "{domain:?} hero center ({}, {}) out of viewport {w}x{h}",
+                        cp.x,
+                        cp.y
+                    );
+                }
+
+                let mut min_x = f32::MAX;
+                let mut max_x = f32::MIN;
+                for sx in [-1.0_f32, 1.0_f32] {
+                    for sy in [-1.0_f32, 1.0_f32] {
+                        for sz in [-1.0_f32, 1.0_f32] {
+                            let pt = Vec3::new(
+                                center.x + sx * ext.x,
+                                center.y + sy * ext.y,
+                                center.z + sz * ext.z,
+                            );
+                            if let Some((sp, _)) = project_to_screen(vp, pt, w, h) {
+                                min_x = min_x.min(sp.x);
+                                max_x = max_x.max(sp.x);
+                            }
+                        }
+                    }
+                }
+
+                if right_side {
+                    assert!(
+                        max_x < panel.x,
+                        "{domain:?} hero max_x={max_x:.1} overlaps right panel.x={:.1} at {w}x{h}",
+                        panel.x
+                    );
+                } else {
+                    assert!(
+                        min_x > panel.x + panel.w,
+                        "{domain:?} hero min_x={min_x:.1} overlaps left panel right={:.1} at {w}x{h}",
+                        panel.x + panel.w
+                    );
+                }
+            }
+        }
     }
 }

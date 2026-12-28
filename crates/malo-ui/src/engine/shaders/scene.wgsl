@@ -11,6 +11,7 @@ struct FrameUniform {
     point_light_pos: vec4<f32>,  // xyz = local cyan vault diamond light pos, w = intensity
     point_light_col: vec4<f32>,  // rgb = linear light color, w = radius
     viewport_fog: vec4<f32>,     // xy = physical viewport px, z = fog_density, w = shadow_strength
+    quality_shadow: vec4<f32>,   // x = shadow_texel (1 / shadow_size), y = software_tier (1.0 or 0.0), zw = reserved
 };
 
 struct DrawUniform {
@@ -121,6 +122,26 @@ fn studio_env(dir_in: vec3<f32>, roughness: f32, alert_mix: f32) -> vec3<f32> {
     return studio + ember * alert_mix;
 }
 
+// Fast analytic hemisphere irradiance matching mip-4 of the studio panorama (no atan2/acos/fetch).
+fn studio_irradiance(dir: vec3<f32>, alert_mix: f32) -> vec3<f32> {
+    let up = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+    let nadir = vec3<f32>(0.05, 0.08, 0.12);
+    let horizon = vec3<f32>(0.22, 0.28, 0.36);
+    let zenith = vec3<f32>(0.76, 0.91, 1.08);
+    var irr = select(
+        mix(nadir, horizon, up * 2.0),
+        mix(horizon, zenith, (up - 0.5) * 2.0),
+        up >= 0.5,
+    );
+    let front = clamp(dir.z, 0.0, 1.0) * smoothstep(-0.6, 0.6, dir.y);
+    irr += vec3<f32>(0.42, 0.52, 0.62) * front;
+    if alert_mix > 0.001 {
+        let flank = (1.0 - abs(dir.y)) * smoothstep(0.35, 0.95, abs(dir.x));
+        irr += vec3<f32>(0.22, 0.08, 0.06) * flank * alert_mix;
+    }
+    return irr;
+}
+
 // Split-sum environment reflectance (Karis' analytic fit).
 fn env_brdf(f0: vec3<f32>, roughness: f32, ndv: f32) -> vec3<f32> {
     let r = roughness * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
@@ -206,22 +227,39 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, world_normal: vec3<f32>) -> f32 {
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let depth = ndc.z - 0.0022;
     let in_bounds = uv.x >= 0.01 && uv.x <= 0.99 && uv.y >= 0.01 && uv.y <= 0.99 && depth > 0.0 && depth < 1.0;
+    if !in_bounds {
+        return 1.0;
+    }
 
-    let texel = 1.65 / 1024.0;
+    let texel = 1.65 * frame.quality_shadow.x;
+    let safe_uv = clamp(uv, vec2<f32>(0.005), vec2<f32>(0.995));
+    let safe_depth = clamp(depth, 0.0, 1.0);
+
+    // Software tier: 4-tap PCF kernel (2.25x fewer shadow comparisons).
+    if frame.quality_shadow.y > 0.5 {
+        let offsets4 = array<vec2<f32>, 4>(
+            vec2<f32>(-0.75, -0.75),
+            vec2<f32>( 0.75, -0.75),
+            vec2<f32>(-0.75,  0.75),
+            vec2<f32>( 0.75,  0.75),
+        );
+        var acc4 = 0.0;
+        for (var i = 0; i < 4; i = i + 1) {
+            acc4 += textureSampleCompareLevel(shadow_tex, shadow_samp, safe_uv + offsets4[i] * texel, safe_depth);
+        }
+        return mix(1.0, acc4 * 0.25, strength);
+    }
+
     var acc = 0.0;
     let offsets = array<vec2<f32>, 9>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0),
         vec2<f32>(-1.0,  0.0), vec2<f32>(0.0,  0.0), vec2<f32>(1.0,  0.0),
         vec2<f32>(-1.0,  1.0), vec2<f32>(0.0,  1.0), vec2<f32>(1.0,  1.0),
     );
-    let safe_uv = clamp(uv, vec2<f32>(0.005), vec2<f32>(0.995));
-    let safe_depth = clamp(depth, 0.0, 1.0);
     for (var i = 0; i < 9; i = i + 1) {
-        acc += textureSampleCompare(shadow_tex, shadow_samp, safe_uv + offsets[i] * texel, safe_depth);
+        acc += textureSampleCompareLevel(shadow_tex, shadow_samp, safe_uv + offsets[i] * texel, safe_depth);
     }
-    let vis = acc / 9.0;
-    let final_vis = select(1.0, vis, in_bounds);
-    return mix(1.0, final_vis, strength);
+    return mix(1.0, acc / 9.0, strength);
 }
 
 fn apply_chamber_fog(col: vec3<f32>, world_pos: vec3<f32>, alert_mix: f32) -> vec3<f32> {
@@ -284,12 +322,20 @@ fn safe_hdr(c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let mat_kind = draw.pbr_params.z;
+    let emissive_strength = draw.pbr_params.w;
+    let emissive_col = draw.emissive_hover.rgb;
+
+    // Kind 2 (opaque emissive, e.g., oculus skylight dome): skip normal/shadow work completely.
+    if mat_kind > 1.5 && mat_kind < 2.5 {
+        let r_uv = length(in.uv * 2.0 - 1.0);
+        let dome = mix(0.10, 1.0, pow(clamp(1.0 - r_uv * r_uv, 0.0, 1.0), 1.35));
+        return vec4<f32>(safe_hdr(emissive_col * emissive_strength * dome), 1.0);
+    }
+
     let base_col = draw.albedo_alpha.rgb;
     let base_alpha = draw.albedo_alpha.a;
     let metallic = clamp(draw.pbr_params.x, 0.0, 1.0);
     let roughness = clamp(draw.pbr_params.y, 0.08, 0.98);
-    let emissive_strength = draw.pbr_params.w;
-    let emissive_col = draw.emissive_hover.rgb;
     let hover = draw.emissive_hover.w;
     let alert_mix = frame.key_dir_alert.w;
     let ao = clamp(in.ao, 0.08, 1.0);
@@ -336,19 +382,16 @@ fn fs_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) v
         return vec4<f32>(safe_hdr(col), 1.0);
     }
 
-    // Kind 2 (opaque emissive, e.g., oculus skylight dome)
-    if mat_kind > 1.5 && mat_kind < 2.5 {
-        // Luminous sky dome: its light dies out towards the architectural ring around it
-        let r_uv = length(in.uv * 2.0 - 1.0);
-        let dome = mix(0.10, 1.0, pow(clamp(1.0 - r_uv * r_uv, 0.0, 1.0), 1.35));
-        return vec4<f32>(safe_hdr(emissive_col * emissive_strength * dome), 1.0);
-    }
-
     // Kind 0: machined metal, satin ceramic and architecture
-    let grain = brushed_grain(in.part_pos, in.part_normal, n, 0.016 + 0.050 * metallic);
-    let gn = grain.normal;
+    // Skip triplanar brushed metal grain on non-metallic walls/architecture (metallic < 0.25).
+    var gn = n;
+    var rough_eff = stable_roughness(roughness, n);
+    if metallic >= 0.25 {
+        let grain = brushed_grain(in.part_pos, in.part_normal, n, 0.016 + 0.050 * metallic);
+        gn = grain.normal;
+        rough_eff = clamp(rough_eff + grain.gloss * 0.09 * metallic, 0.08, 0.98);
+    }
     let gndv = clamp(dot(gn, v), 0.02, 1.0);
-    let rough_eff = clamp(stable_roughness(roughness, n) + grain.gloss * 0.09 * metallic, 0.08, 0.98);
     let f0 = mix(vec3<f32>(0.048), base_col, metallic);
     let alpha_r = rough_eff * rough_eff;
 
@@ -389,7 +432,7 @@ fn fs_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) v
     let spec_ao = clamp(pow(gndv + ao, exp2(-16.0 * rough_eff - 1.0)) - 1.0 + ao, 0.12, 1.0);
     let env_spec = studio_env(reflect(-v, gn), rough_eff, alert_mix)
         * env_brdf(f0, rough_eff, gndv) * spec_ao * (0.74 + 0.26 * shadow) * 0.94;
-    let env_diff = studio_env(gn, 1.0, alert_mix) * (1.0 - metallic) * base_col * 0.38 * ao;
+    let env_diff = studio_irradiance(gn, alert_mix) * (1.0 - metallic) * base_col * 0.38 * ao;
 
     // Server discs (hover > 1.5): three status lights at the bottom of the light channel, which
     // the AO channel marks, and a faint glow running all around it
@@ -457,12 +500,12 @@ fn fs_glass(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) ve
         let edge_fade = pow(ndv, 1.85);
         // Vertical attenuation from bright skylight top (v=0) into misty chamber bottom (v=1)
         let vert_fade = smoothstep(0.0, 0.14, in.uv.y) * pow(clamp(1.0 - in.uv.y, 0.0, 1.0), 1.45);
-        // Subtle layered volumetric light shafts streaming downward
+        // Subtle layered volumetric light shafts streaming downward (compensated for single-sided culling)
         let shaft = 0.56
             + 0.28 * pow(0.5 + 0.5 * sin(in.uv.x * 6.28318 * 5.0 + 0.6), 2.0)
             + 0.16 * pow(0.5 + 0.5 * cos(in.uv.x * 6.28318 * 9.0 - 0.8), 2.6);
-        let intensity = edge_fade * vert_fade * shaft * emissive_strength;
-        return vec4<f32>(safe_hdr(emissive_col * intensity), clamp(base_alpha * edge_fade * vert_fade, 0.0, 1.0));
+        let intensity = edge_fade * vert_fade * shaft * emissive_strength * 1.65;
+        return vec4<f32>(safe_hdr(emissive_col * intensity), clamp(base_alpha * 1.45 * edge_fade * vert_fade, 0.0, 1.0));
     }
 
     // Kind 4: Bold luminous graduated arc gauge (60s dev ring / calibration ring)
@@ -535,9 +578,10 @@ fn fs_glass(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) ve
         let pulse = 1.0 + 0.85 * exp(-pow((fract(in.uv.x - t * 0.26) - 0.5) * 7.0, 2.0));
         if hover < -0.5 {
             // Bright at heart, gone at its own silhouette: mist, bokeh or the halo of a light stream
+            // (slightly boosted to match two-sided energy with backface culling enabled)
             let heart = pow(ndv, 3.6) * end_fade;
-            let col = emissive_col * emissive_strength * heart * select(1.0, pulse, stream);
-            return vec4<f32>(safe_hdr(col), clamp(base_alpha * heart, 0.0, 1.0));
+            let col = emissive_col * (emissive_strength * 1.45) * heart * select(1.0, pulse, stream);
+            return vec4<f32>(safe_hdr(col), clamp(base_alpha * 1.30 * heart, 0.0, 1.0));
         }
         if hover < -0.1 {
             // Thin optical ribbon, uv.y across: both edges melt away
@@ -559,11 +603,16 @@ fn fs_glass(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) ve
     if mat_kind > 5.5 && mat_kind < 6.5 {
         let fresnel = pow(1.0 - ndv, 4.0);
         let far_facet = normalize(vec3<f32>(-n.x, 0.62 - 0.35 * n.y, -n.z));
-        let fire = vec3<f32>(
-            studio_env(reflect(refract(-v, n, 1.0 / 1.95), far_facet), 0.02, alert_mix).r,
-            studio_env(reflect(refract(-v, n, 1.0 / 2.15), far_facet), 0.02, alert_mix).g,
-            studio_env(reflect(refract(-v, n, 1.0 / 2.40), far_facet), 0.02, alert_mix).b,
-        );
+        var fire: vec3<f32>;
+        if frame.quality_shadow.y > 0.5 {
+            fire = studio_env(reflect(refract(-v, n, 1.0 / 2.15), far_facet), 0.02, alert_mix);
+        } else {
+            fire = vec3<f32>(
+                studio_env(reflect(refract(-v, n, 1.0 / 1.95), far_facet), 0.02, alert_mix).r,
+                studio_env(reflect(refract(-v, n, 1.0 / 2.15), far_facet), 0.02, alert_mix).g,
+                studio_env(reflect(refract(-v, n, 1.0 / 2.40), far_facet), 0.02, alert_mix).b,
+            );
+        }
         let skin = studio_env(refl, 0.02, alert_mix);
 
         let refr_vec = vec2<f32>(n.x, -n.y);
@@ -615,14 +664,19 @@ fn fs_glass(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) ve
     let bend_power = select(select(0.034, 0.014, is_etched), 0.020, is_bubble);
     let n_view = vec2<f32>(n.x, -n.y);
     let bend = n_view * bend_power * (0.40 + 0.95 * grazing);
-    let split = n_view * (0.0012 + 0.0085 * smoothstep(0.12, 0.80, grazing));
     let uv_min = vec2<f32>(0.002);
     let uv_max = vec2<f32>(0.998);
-    let refracted = vec3<f32>(
-        textureSampleLevel(opaque_tex, opaque_samp, clamp(screen_uv - bend - split, uv_min, uv_max), 0.0).r,
-        textureSampleLevel(opaque_tex, opaque_samp, clamp(screen_uv - bend, uv_min, uv_max), 0.0).g,
-        textureSampleLevel(opaque_tex, opaque_samp, clamp(screen_uv - bend + split, uv_min, uv_max), 0.0).b,
-    );
+    var refracted: vec3<f32>;
+    if frame.quality_shadow.y > 0.5 {
+        refracted = textureSampleLevel(opaque_tex, opaque_samp, clamp(screen_uv - bend, uv_min, uv_max), 0.0).rgb;
+    } else {
+        let split = n_view * (0.0012 + 0.0085 * smoothstep(0.12, 0.80, grazing));
+        refracted = vec3<f32>(
+            textureSampleLevel(opaque_tex, opaque_samp, clamp(screen_uv - bend - split, uv_min, uv_max), 0.0).r,
+            textureSampleLevel(opaque_tex, opaque_samp, clamp(screen_uv - bend, uv_min, uv_max), 0.0).g,
+            textureSampleLevel(opaque_tex, opaque_samp, clamp(screen_uv - bend + split, uv_min, uv_max), 0.0).b,
+        );
+    }
 
     // Beer-Lambert: the longer the way through the glass, the deeper its tint
     let thickness = 0.35 + grazing * 1.45;

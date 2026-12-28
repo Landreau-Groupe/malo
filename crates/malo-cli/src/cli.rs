@@ -86,7 +86,7 @@ pub enum Command {
     Level(LevelArgs),
     /// Diagnostic de l'environnement (permissions, fanotify/WSL2, audit, IPC, session graphique).
     Doctor,
-    /// Ouvre l'interface graphique native Slint (initialisation paresseuse).
+    /// Ouvre l'interface graphique spatiale 3D native `wgpu` (initialisation paresseuse).
     Gui,
     /// Ouvre un pop-up compact fail-closed (`--stdio-approval`, `--stdio-approval-notify`, `--stdio-secret-prompt`, `--stdio-ssh-host-prompt`, `--demo-secret`, `--demo-ssh-host`).
     Popup(PopupArgs),

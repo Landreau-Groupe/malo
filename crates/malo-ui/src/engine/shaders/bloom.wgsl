@@ -49,7 +49,14 @@ fn vs_fullscreen(@builtin(vertex_index) idx: u32) -> VsOut {
 
 @fragment
 fn fs_bright(in: VsOut) -> @location(0) vec4<f32> {
-    let raw = textureSample(tex_in, samp, in.uv).rgb;
+    // 4-tap bilinear box downsample (covers 4x4 full-res texels cleanly into W/4 x H/4 without shimmer).
+    let d = u.dir_params.xy;
+    let raw = (
+        textureSample(tex_in, samp, in.uv + vec2<f32>(-d.x, -d.y)).rgb
+        + textureSample(tex_in, samp, in.uv + vec2<f32>( d.x, -d.y)).rgb
+        + textureSample(tex_in, samp, in.uv + vec2<f32>(-d.x,  d.y)).rgb
+        + textureSample(tex_in, samp, in.uv + vec2<f32>( d.x,  d.y)).rgb
+    ) * 0.25;
     let c = clamp(select(vec3<f32>(0.0), raw, raw == raw), vec3<f32>(0.0), vec3<f32>(2.4));
     let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
     let thresh = u.dir_params.z;
@@ -62,22 +69,18 @@ fn fs_bright(in: VsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     let step_uv = u.dir_params.xy;
-    // Continuous smooth 9-tap separable Gaussian kernel (zero blocky sparse-tap artifacts!)
-    let w0 = 0.227027;
-    let w1 = 0.1945946;
-    let w2 = 0.1216216;
-    let w3 = 0.054054;
-    let w4 = 0.016216;
+    // Bilinear-paired 5-tap separable Gaussian (exact 9-tap Gaussian equivalent, 44% fewer fetches).
+    let w0 = 0.22702703;
+    let w1 = 0.31621622;
+    let w2 = 0.07027027;
+    let o1 = 1.3846154;
+    let o2 = 3.2307692;
 
     var acc = textureSample(tex_in, samp, in.uv) * w0;
-    acc += textureSample(tex_in, samp, in.uv + step_uv * 1.15) * w1;
-    acc += textureSample(tex_in, samp, in.uv - step_uv * 1.15) * w1;
-    acc += textureSample(tex_in, samp, in.uv + step_uv * 2.35) * w2;
-    acc += textureSample(tex_in, samp, in.uv - step_uv * 2.35) * w2;
-    acc += textureSample(tex_in, samp, in.uv + step_uv * 3.65) * w3;
-    acc += textureSample(tex_in, samp, in.uv - step_uv * 3.65) * w3;
-    acc += textureSample(tex_in, samp, in.uv + step_uv * 5.05) * w4;
-    acc += textureSample(tex_in, samp, in.uv - step_uv * 5.05) * w4;
+    acc += textureSample(tex_in, samp, in.uv + step_uv * o1) * w1;
+    acc += textureSample(tex_in, samp, in.uv - step_uv * o1) * w1;
+    acc += textureSample(tex_in, samp, in.uv + step_uv * o2) * w2;
+    acc += textureSample(tex_in, samp, in.uv - step_uv * o2) * w2;
     return acc;
 }
 
@@ -159,7 +162,7 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(body_out * cov + hue_out * veil, cov + veil) * fade;
 }
 
-// Outputs linear ACES-mapped scene into half-res Rgba16Float to seed the frosted glass backdrop blur.
+// Outputs linear ACES-mapped scene into quarter-res Rgba8Unorm to seed the frosted glass backdrop blur.
 @fragment
 fn fs_backdrop_seed(in: VsOut) -> @location(0) vec4<f32> {
     let scene = textureSample(scene_tex, comp_samp, in.uv);

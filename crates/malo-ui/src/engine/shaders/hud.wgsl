@@ -41,6 +41,8 @@ struct VsOut {
     @location(4) border: vec4<f32>,
     @location(5) params: vec4<f32>,
     @location(6) glass_opts: vec4<f32>,
+    @location(7) fill_lin: vec4<f32>,   // rgb = srgb_to_linear(fill.rgb), w = glyph lift exponent
+    @location(8) border_lin: vec3<f32>, // rgb = srgb_to_linear(border.rgb)
 };
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
@@ -124,24 +126,28 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
     out.border = inst.border;
     out.params = inst.params;
     out.glass_opts = inst.uv_rect;
+    let fill_clamped = clamp(inst.fill.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let border_clamped = clamp(inst.border.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let ink = dot(inst.fill.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let glyph_lift = mix(1.0, 0.84, smoothstep(0.25, 0.65, ink));
+    out.fill_lin = vec4<f32>(srgb_to_linear(fill_clamped), glyph_lift);
+    out.border_lin = srgb_to_linear(border_clamped);
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let kind = in.params.z;
+    let encode_srgb = hud.viewport.z > 0.5;
 
     // Kind 1: Crisp glyph from atlas
     if kind > 0.5 && kind < 1.5 {
-        // Light ink on dark glass looks thinner than it is: lift it slightly, leave dark ink alone
-        let ink = dot(in.fill.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let lift = mix(1.0, 0.84, smoothstep(0.25, 0.65, ink));
-        let cov = pow(textureSample(atlas_tex, atlas_samp, in.uv).r, lift);
+        let cov = pow(textureSampleLevel(atlas_tex, atlas_samp, in.uv, 0.0).r, in.fill_lin.w);
         let alpha = in.fill.a * cov;
         if alpha <= 0.002 {
             discard;
         }
-        let col = srgb_to_target(in.fill.rgb);
+        let col = select(in.fill_lin.xyz, clamp(in.fill.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), encode_srgb);
         return vec4<f32>(col * alpha, alpha);
     }
 
@@ -161,7 +167,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if a <= 0.001 {
             discard;
         }
-        let col = srgb_to_target(in.fill.rgb);
+        let col = select(in.fill_lin.xyz, clamp(in.fill.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), encode_srgb);
         return vec4<f32>(col * a, a);
     }
 
@@ -219,8 +225,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // 5. Subtle spherical depth curvature darkening ONLY right at the outer 14% rim
         let rim_dark = smoothstep(0.82, 0.995, rr) * vig_str * 0.34 * bolt_clear;
 
-        let coral_col = srgb_to_target(in.fill.rgb);
-        let glacier_col = srgb_to_target(in.border.rgb);
+        let coral_col = select(in.fill_lin.xyz, clamp(in.fill.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), encode_srgb);
+        let glacier_col = select(in.border_lin, clamp(in.border.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), encode_srgb);
 
         let light_add = (glacier_col * (zenith_arc * 0.38 * zenith_str + top_crescent * 0.58 * zenith_str + outer_wall * 0.50 * rim_str + inner_wall * 0.24 * rim_str + bot_bounce * 0.44 * rim_str)
             + coral_col * (flank_band * 0.40 * flank_str + flank_inner_glow * 0.22 * flank_str)) * bolt_clear;
@@ -248,12 +254,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let frac = select(angle / 6.2831853, (angle + 6.2831853) / 6.2831853, angle < 0.0);
         let ratio = clamp(in.params.w, 0.0, 1.0);
         let is_on = select(0.22, 1.0, frac <= ratio);
-        let col_srgb = mix(in.border.rgb, in.fill.rgb, is_on);
         let alpha = cov * mix(in.border.a, in.fill.a, is_on);
         if alpha <= 0.002 {
             discard;
         }
-        let col = srgb_to_target(col_srgb);
+        let col_lin = mix(in.border_lin, in.fill_lin.xyz, is_on);
+        let col_srgb = clamp(mix(in.border.rgb, in.fill.rgb, is_on), vec3<f32>(0.0), vec3<f32>(1.0));
+        let col = select(col_lin, col_srgb, encode_srgb);
         return vec4<f32>(col * alpha, alpha);
     }
 
@@ -316,33 +323,43 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let inner_recess = in.glass_opts.w;
 
     if frost_mix > 0.01 {
-        // ── TRUE VISIONOS FROSTED OPTICAL GLASS (samples Dual-Kawase blurred 3D backdrop!) ──
+        // ── TRUE VISIONOS FROSTED OPTICAL GLASS (samples blurred 3D backdrop!) ──
         let screen_uv = in.pos.xy / max(hud.viewport.xy, vec2<f32>(1.0));
-        // Subtle lens refraction near the curved bezel edge
+        // Subtle lens refraction near the curved bezel edge; 1 tap across the flat interior,
+        // 3-tap RGB chromatic dispersion only along the curved bevel rim.
         let edge_band = clamp(1.0 + d / max(min(half_s.x, half_s.y) * 0.22, 12.0), 0.0, 1.0);
-        let dir_from_center = normalize(p + vec2<f32>(0.0001));
-        let ref_off = dir_from_center * (edge_band * edge_band * refract_amt * 0.014);
-        let uv_b = clamp(screen_uv + ref_off, vec2<f32>(0.002), vec2<f32>(0.998));
-
-        // Tiny chromatic dispersion only right at the curved optical glass bevel edge
-        let disp = dir_from_center * (edge_band * edge_band * refract_amt * 0.0026);
-        let bg_r = textureSample(backdrop_tex, atlas_samp, clamp(uv_b + disp, vec2<f32>(0.002), vec2<f32>(0.998)));
-        let bg_g = textureSample(backdrop_tex, atlas_samp, uv_b);
-        let bg_b = textureSample(backdrop_tex, atlas_samp, clamp(uv_b - disp, vec2<f32>(0.002), vec2<f32>(0.998)));
-        // The backdrop is premultiplied (alpha is 1.0 everywhere in an opaque window).
-        var glass_lin = vec3<f32>(
-            bg_r.r / max(bg_r.a, 0.02),
-            bg_g.g / max(bg_g.a, 0.02),
-            bg_b.b / max(bg_b.a, 0.02),
-        );
+        let uv_min = vec2<f32>(0.002);
+        let uv_max = vec2<f32>(0.998);
+        var glass_lin: vec3<f32>;
+        var bg_alpha: f32;
+        if edge_band > 0.005 && refract_amt > 0.01 {
+            let dir_from_center = normalize(p + vec2<f32>(0.0001));
+            let eb2 = edge_band * edge_band * refract_amt;
+            let ref_off = dir_from_center * (eb2 * 0.014);
+            let uv_b = clamp(screen_uv + ref_off, uv_min, uv_max);
+            let disp = dir_from_center * (eb2 * 0.0026);
+            let bg_r = textureSampleLevel(backdrop_tex, atlas_samp, clamp(uv_b + disp, uv_min, uv_max), 0.0);
+            let bg_g = textureSampleLevel(backdrop_tex, atlas_samp, uv_b, 0.0);
+            let bg_b = textureSampleLevel(backdrop_tex, atlas_samp, clamp(uv_b - disp, uv_min, uv_max), 0.0);
+            glass_lin = vec3<f32>(
+                bg_r.r / max(bg_r.a, 0.02),
+                bg_g.g / max(bg_g.a, 0.02),
+                bg_b.b / max(bg_b.a, 0.02),
+            );
+            bg_alpha = bg_g.a;
+        } else {
+            let bg = textureSampleLevel(backdrop_tex, atlas_samp, clamp(screen_uv, uv_min, uv_max), 0.0);
+            glass_lin = bg.rgb / max(bg.a, 0.02);
+            bg_alpha = bg.a;
+        }
 
         // Dampen extreme background highlights so white typography stays effortlessly legible
         glass_lin = glass_lin / (vec3<f32>(1.0) + glass_lin * 0.34);
 
         // Blend smoked slate-indigo glass body tint over the blurred backdrop (linear space)
-        let tint_lin = srgb_to_linear(in.fill.rgb);
+        let tint_lin = in.fill_lin.xyz;
         // Where nothing of the 3D scene lies behind the panel, only its own smoked tint is left.
-        glass_lin = mix(tint_lin, glass_lin, clamp(bg_g.a, 0.0, 1.0));
+        glass_lin = mix(tint_lin, glass_lin, clamp(bg_alpha, 0.0, 1.0));
         var out_lin = mix(glass_lin, tint_lin, in.fill.a);
 
         // Overhead frosted skylight sheen + subtle vertical glass depth gradient
@@ -358,16 +375,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Ultra-fine frosted glass micro-grain (eliminates any subtle banding!)
         out_lin += vec3<f32>(hash_grain(floor(in.pos.xy)) * 0.008);
 
-        // Double specular visionOS hairline rim (razor-sharp glacier top edge fading smoothly down!)
+        // Double specular visionOS hairline rim (only evaluated on the actual border band!)
         let bw = in.params.y;
         if bw > 0.01 {
             let inner_cov = clamp(0.5 - (d + bw) / aa, 0.0, 1.0);
             let border_mix = clamp(1.0 - inner_cov, 0.0, 1.0);
-            let top_catch = pow(clamp(1.0 - y_norm * 1.6, 0.0, 1.0), 1.8);
-            let dir_lit = clamp(0.68 + top_catch * 0.68 - abs(x_norm - 0.5) * 0.22, 0.45, 1.40);
-            let top_glacier = mix(in.border.rgb, vec3<f32>(0.90, 0.97, 1.0), top_catch * 0.42);
-            let b_lin = srgb_to_linear(clamp(top_glacier * dir_lit, vec3<f32>(0.0), vec3<f32>(1.0)));
-            out_lin = mix(out_lin, b_lin, border_mix * clamp(in.border.a * 1.28, 0.0, 1.0));
+            if border_mix > 0.001 {
+                let top_catch = pow(clamp(1.0 - y_norm * 1.6, 0.0, 1.0), 1.8);
+                let dir_lit = clamp(0.68 + top_catch * 0.68 - abs(x_norm - 0.5) * 0.22, 0.45, 1.40);
+                let glacier_lin = vec3<f32>(0.7874, 0.9301, 1.0);
+                let top_glacier_lin = mix(in.border_lin, glacier_lin, top_catch * 0.42);
+                let b_lin = clamp(top_glacier_lin * (dir_lit * dir_lit), vec3<f32>(0.0), vec3<f32>(1.0));
+                out_lin = mix(out_lin, b_lin, border_mix * clamp(in.border.a * 1.28, 0.0, 1.0));
+            }
         }
 
         // Soft radial feathering for seamless spherical capsule interior (inner_recess < -0.1!)
@@ -390,10 +410,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Standard nested glass / recessed trough / pill without backdrop resampling
+    let bw = in.params.y;
+    var border_mix = 0.0;
+    if bw > 0.01 {
+        let inner_cov = clamp(0.5 - (d + bw) / aa, 0.0, 1.0);
+        border_mix = clamp(1.0 - inner_cov, 0.0, 1.0);
+    }
+    // Fast path for flat interior pixels without sheen, recess, or border (avoids per-pixel pow(2.4)).
+    if in.params.w <= 0.001 && inner_recess <= 0.01 && border_mix <= 0.001 {
+        let final_a = shape_cov * in.fill.a;
+        let col = select(in.fill_lin.xyz, clamp(in.fill.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), encode_srgb);
+        return vec4<f32>(col * final_a, final_a);
+    }
+
     var rgb_srgb = in.fill.rgb;
     var a_base = in.fill.a;
-    let sheen_top = pow(clamp(1.0 - y_norm * 2.8, 0.0, 1.0), 2.0) * in.params.w;
-    rgb_srgb += vec3<f32>(0.86, 0.95, 1.0) * sheen_top * 0.14;
+    if in.params.w > 0.001 {
+        let sheen_top = pow(clamp(1.0 - y_norm * 2.8, 0.0, 1.0), 2.0) * in.params.w;
+        rgb_srgb += vec3<f32>(0.86, 0.95, 1.0) * sheen_top * 0.14;
+    }
     // Carved troughs: a soft shadow falls from the upper lip and hugs its corners, a thin line of
     // light rests on the lower lip. Both are measured in hairlines, whatever the height.
     if inner_recess > 0.01 {
@@ -405,12 +440,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         a_base = min(a_base + 0.22 * under_lip, 1.0);
     }
 
-    let bw = in.params.y;
     var out_rgb = rgb_srgb;
     var out_a = a_base;
-    if bw > 0.01 {
-        let inner_cov = clamp(0.5 - (d + bw) / aa, 0.0, 1.0);
-        let border_mix = clamp(1.0 - inner_cov, 0.0, 1.0);
+    if border_mix > 0.001 {
         let top_catch = pow(clamp(1.0 - y_norm * 1.7, 0.0, 1.0), 1.6);
         let dir_lit = clamp(0.70 + top_catch * 0.56 - abs(x_norm - 0.5) * 0.16, 0.46, 1.32);
         let b_rgb = clamp(in.border.rgb * dir_lit, vec3<f32>(0.0), vec3<f32>(1.0));

@@ -421,7 +421,7 @@ pub fn clamp_bolts() -> MeshData {
     for i in 0..6_u8 {
         let a0 = f32::from(i) / 6.0 * TAU;
         let a1 = f32::from(i + 1) / 6.0 * TAU;
-        let mid = (a0 + a1) * 0.5;
+        let mid = f32::midpoint(a0, a1);
         let flank = Vec3::new(mid.cos(), 0.0, mid.sin());
         let at = |a: f32, r: f32, y: f32| Vec3::new(a.cos() * r, y, a.sin() * r);
         let slope = flank * FRAC_1_SQRT_2 + Vec3::UP * FRAC_1_SQRT_2;

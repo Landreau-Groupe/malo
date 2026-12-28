@@ -19,7 +19,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Icon, Window, WindowAttributes, WindowId, WindowLevel};
+use winit::window::{CursorIcon, Icon, Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::backend::MaloBackend;
 use crate::engine::renderer::{SceneFrame, SpatialRenderer};
@@ -176,6 +176,11 @@ struct MaloRunner {
     win: Option<WindowState>,
     started_at: Instant,
     last_frame: Instant,
+    next_frame_at: Instant,
+    redraw_pending: bool,
+    window_focused: bool,
+    pressed_on_hud: bool,
+    last_cursor: CursorIcon,
     mouse_x: f32,
     mouse_y: f32,
     mouse_down: bool,
@@ -215,6 +220,11 @@ impl MaloRunner {
             win: None,
             started_at: now,
             last_frame: now,
+            next_frame_at: now,
+            redraw_pending: false,
+            window_focused: true,
+            pressed_on_hud: false,
+            last_cursor: CursorIcon::Default,
             mouse_x: 0.0,
             mouse_y: 0.0,
             mouse_down: false,
@@ -342,17 +352,56 @@ impl MaloRunner {
         }
     }
 
-    fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+    fn request_redraw_coalesced(&mut self) {
+        if !self.redraw_pending
+            && let Some(ws) = self.win.as_ref()
+        {
+            self.redraw_pending = true;
+            ws.window.request_redraw();
+        }
+    }
+
+    fn has_active_prompt_countdown(&self) -> bool {
+        self.app.is_prompt() || self.has_overlay()
+    }
+
+    fn has_unfocused_work(&self) -> bool {
+        if self.has_active_prompt_countdown() {
+            return true;
+        }
+        match &self.app {
+            ActiveApp::Main(s) => s.is_transitioning(),
+            ActiveApp::Approval(_) | ActiveApp::Secret(_) | ActiveApp::SshHost(_) => true,
+        }
+    }
+
+    fn frame_interval(&self) -> Duration {
+        if !self.window_focused && self.has_unfocused_work() {
+            return Duration::from_millis(120);
+        }
+        let is_sw = self
+            .win
+            .as_ref()
+            .is_some_and(|ws| ws.renderer.is_software_renderer());
+        if is_sw {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(16)
+        }
+    }
+
+    fn render_frame(&mut self, event_loop: &ActiveEventLoop) -> bool {
         self.sync_cursor_on_focus_change();
         let focused = self.current_focused();
         let cursor_char = self.text_cursor_char;
         let select_all = self.text_select_all;
+        let has_overlay = self.has_overlay();
 
         let Some(ws) = self.win.as_mut() else {
-            return;
+            return false;
         };
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.08);
+        let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.12);
         self.last_frame = now;
         let t = (now - self.started_at).as_secs_f32();
         let width_px = ws.config.width.max(1);
@@ -378,20 +427,24 @@ impl MaloRunner {
 
         let mut close_now = false;
         let mut launch_demo: Option<DemoRequest> = None;
+        let mut need_followup_redraw = input.mouse_clicked;
         let clicked_cursor_update: Option<usize>;
+        let pointer_interactive: bool;
 
         let surface_tex = match ws.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 ws.surface.configure(ws.renderer.device(), &ws.config);
-                return;
+                return false;
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return false;
+            }
             wgpu::CurrentSurfaceTexture::Validation => {
                 self.err = Some("erreur surface wgpu validation".to_owned());
                 event_loop.exit();
-                return;
+                return false;
             }
         };
         let view = surface_tex
@@ -402,8 +455,9 @@ impl MaloRunner {
             if let Some(ov) = self.overlay_approval.as_mut() {
                 let (ratio, secs) = ov.tick(dt);
                 let (draws, cam_pos, vp, bm) = ov.build_3d(t, ratio, lw, lh);
-                let (hud, _) = ov.build_hud(&mut ws.renderer.text, lw, lh, &input, ratio, secs);
+                let (hud, hov) = ov.build_hud(&mut ws.renderer.text, lw, lh, &input, ratio, secs);
                 clicked_cursor_update = ov.last_clicked_cursor.take();
+                pointer_interactive = hov;
                 (
                     bm,
                     0.0,
@@ -418,14 +472,16 @@ impl MaloRunner {
             } else if let Some(ov) = self.overlay_secret.as_mut() {
                 let (ratio, secs) = ov.tick();
                 let (draws, cam_pos, vp, bm) = ov.build_3d(t, ratio, lw, lh);
-                let (hud, _) = ov.build_hud(&mut ws.renderer.text, lw, lh, &input, ratio, secs);
+                let (hud, hov) = ov.build_hud(&mut ws.renderer.text, lw, lh, &input, ratio, secs);
                 clicked_cursor_update = ov.last_clicked_cursor.take();
+                pointer_interactive = hov;
                 (bm, 0.0, 0.0, 0.0, cam_pos, vp, draws, Vec::new(), hud)
             } else if let Some(ov) = self.overlay_ssh.as_mut() {
                 let (ratio, secs) = ov.tick();
                 let (draws, cam_pos, vp, bm) = ov.build_3d(t, ratio, lw, lh);
-                let (hud, _) = ov.build_hud(&mut ws.renderer.text, lw, lh, &input, ratio, secs);
+                let (hud, hov) = ov.build_hud(&mut ws.renderer.text, lw, lh, &input, ratio, secs);
                 clicked_cursor_update = ov.last_clicked_cursor.take();
+                pointer_interactive = hov;
                 (
                     bm,
                     0.0,
@@ -441,18 +497,19 @@ impl MaloRunner {
                 match &mut self.app {
                     ActiveApp::Main(s) => {
                         s.tick(dt);
-                        s.update_hover_3d(input.mouse_x, input.mouse_y);
                         let (draws, extras, vp) = s.build_3d(t, lw, lh);
+                        s.update_hover_3d(input.mouse_x, input.mouse_y);
                         let (hud, hud_hit) =
                             s.build_hud(&mut ws.renderer.text, lw, lh, &input, vp, false);
                         clicked_cursor_update = s.last_clicked_cursor.take();
                         if input.mouse_clicked
-                            && !self.dragging
                             && !hud_hit
-                            && (s.domain == Domain::Home || s.domain == Domain::Ssh)
+                            && matches!(s.domain, Domain::Home | Domain::Ssh | Domain::Grants)
+                            && s.handle_world_click(input.mouse_x, input.mouse_y)
                         {
-                            let _ = s.handle_world_click(input.mouse_x, input.mouse_y);
+                            need_followup_redraw = true;
                         }
+                        pointer_interactive = s.is_hud_interactive_hover() || s.is_hovering_3d();
                         launch_demo = s.pending_demo.take();
                         let am = if s.snap.alert_mode { 1.0 } else { 0.0 };
                         (
@@ -471,9 +528,10 @@ impl MaloRunner {
                         s.floating = floating;
                         let (ratio, secs) = s.tick(dt);
                         let (draws, cam_pos, vp, bm) = s.build_3d(t, ratio, lw, lh);
-                        let (hud, _) =
+                        let (hud, hov) =
                             s.build_hud(&mut ws.renderer.text, lw, lh, &input, ratio, secs);
                         clicked_cursor_update = s.last_clicked_cursor.take();
+                        pointer_interactive = hov;
                         if s.decision.is_some() {
                             close_now = true;
                         }
@@ -493,9 +551,10 @@ impl MaloRunner {
                         s.floating = floating;
                         let (ratio, secs) = s.tick();
                         let (draws, cam_pos, vp, bm) = s.build_3d(t, ratio, lw, lh);
-                        let (hud, _) =
+                        let (hud, hov) =
                             s.build_hud(&mut ws.renderer.text, lw, lh, &input, ratio, secs);
                         clicked_cursor_update = s.last_clicked_cursor.take();
+                        pointer_interactive = hov;
                         if s.decision.is_some() {
                             close_now = true;
                         }
@@ -505,9 +564,10 @@ impl MaloRunner {
                         s.floating = floating;
                         let (ratio, secs) = s.tick();
                         let (draws, cam_pos, vp, bm) = s.build_3d(t, ratio, lw, lh);
-                        let (hud, _) =
+                        let (hud, hov) =
                             s.build_hud(&mut ws.renderer.text, lw, lh, &input, ratio, secs);
                         clicked_cursor_update = s.last_clicked_cursor.take();
+                        pointer_interactive = hov;
                         if s.decision.is_some() {
                             close_now = true;
                         }
@@ -525,6 +585,18 @@ impl MaloRunner {
                     }
                 }
             };
+
+        let desired_cursor = if self.dragging && !self.app.is_prompt() && !has_overlay {
+            CursorIcon::Grabbing
+        } else if pointer_interactive {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        };
+        if desired_cursor != self.last_cursor {
+            ws.window.set_cursor(desired_cursor);
+            self.last_cursor = desired_cursor;
+        }
 
         // Without window alpha, a prompt stands on a plain dark stage instead of the radar backdrop.
         let opaque_prompt = self.app.is_prompt() && !floating;
@@ -561,6 +633,7 @@ impl MaloRunner {
             .and_then(|o| o.decision.clone())
         {
             self.overlay_approval = None;
+            need_followup_redraw = true;
             if let ActiveApp::Main(s) = &mut self.app {
                 s.notify_approval_demo(done.decision, &done.human_reason);
             }
@@ -571,18 +644,21 @@ impl MaloRunner {
             .and_then(|o| o.decision.clone())
         {
             self.overlay_secret = None;
+            need_followup_redraw = true;
             if let ActiveApp::Main(s) = &mut self.app {
                 s.notify_secret_demo(done.decision, &done.human_reason);
             }
         }
         if let Some(done) = self.overlay_ssh.as_ref().and_then(|o| o.decision.clone()) {
             self.overlay_ssh = None;
+            need_followup_redraw = true;
             if let ActiveApp::Main(s) = &mut self.app {
                 s.notify_ssh_demo(done.decision, &done.alias);
             }
         }
 
         if let Some(demo) = launch_demo {
+            need_followup_redraw = true;
             match demo {
                 DemoRequest::Approval => {
                     if let Ok(req) = crate::popup::demo_popup_request() {
@@ -605,7 +681,9 @@ impl MaloRunner {
 
         if close_now {
             event_loop.exit();
+            return false;
         }
+        need_followup_redraw
     }
 
     fn needs_continuous_animation(&self) -> bool {
@@ -669,6 +747,12 @@ impl ApplicationHandler for MaloRunner {
         };
         let size = window.inner_size();
         let scale_factor = window.scale_factor() as f32;
+        let caps = surface.get_capabilities(&gpu.adapter);
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
         let mut renderer = gpu.into_renderer(setup.format);
         renderer.set_straight_alpha_output(setup.alpha == WindowAlpha::Straight);
         let config = wgpu::SurfaceConfiguration {
@@ -677,8 +761,8 @@ impl ApplicationHandler for MaloRunner {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 2,
+            present_mode,
+            desired_maximum_frame_latency: 1,
             alpha_mode: setup.alpha_mode,
             view_formats: vec![],
         };
@@ -695,6 +779,9 @@ impl ApplicationHandler for MaloRunner {
             #[cfg(target_os = "linux")]
             wayland_clip,
         });
+        self.next_frame_at = Instant::now();
+        self.redraw_pending = false;
+        self.request_redraw_coalesced();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -702,10 +789,13 @@ impl ApplicationHandler for MaloRunner {
             WindowEvent::CloseRequested => {
                 if let Some(ov) = self.overlay_approval.as_mut() {
                     ov.finish_deny("simulation fermée");
+                    self.request_redraw_coalesced();
                 } else if let Some(ov) = self.overlay_secret.as_mut() {
                     ov.finish_deny("simulation fermée");
+                    self.request_redraw_coalesced();
                 } else if let Some(ov) = self.overlay_ssh.as_mut() {
                     ov.finish_deny("simulation fermée");
+                    self.request_redraw_coalesced();
                 } else {
                     match &mut self.app {
                         ActiveApp::Main(s) => s.wipe_secrets(),
@@ -722,19 +812,34 @@ impl ApplicationHandler for MaloRunner {
                     event_loop.exit();
                 }
             }
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if focused {
+                    self.request_redraw_coalesced();
+                }
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(ws) = self.win.as_mut() {
                     ws.config.width = new_size.width.max(1);
                     ws.config.height = new_size.height.max(1);
                     ws.surface.configure(ws.renderer.device(), &ws.config);
-                    ws.window.request_redraw();
                 }
+                self.request_redraw_coalesced();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let new_scale = scale_factor as f32;
                 if let Some(ws) = self.win.as_mut() {
-                    ws.scale_factor = scale_factor as f32;
-                    ws.window.request_redraw();
+                    let old_scale = ws.scale_factor;
+                    if old_scale > 0.0 && new_scale > 0.0 {
+                        let ratio = old_scale / new_scale;
+                        self.mouse_x *= ratio;
+                        self.mouse_y *= ratio;
+                        self.drag_start.0 *= ratio;
+                        self.drag_start.1 *= ratio;
+                    }
+                    ws.scale_factor = new_scale;
                 }
+                self.request_redraw_coalesced();
             }
             WindowEvent::ModifiersChanged(m) => {
                 self.mods = m.state();
@@ -744,6 +849,7 @@ impl ApplicationHandler for MaloRunner {
                 self.mouse_x = position.x as f32 / scale;
                 self.mouse_y = position.y as f32 / scale;
                 if self.mouse_down
+                    && !self.pressed_on_hud
                     && !self.has_overlay()
                     && let ActiveApp::Main(s) = &mut self.app
                 {
@@ -753,11 +859,15 @@ impl ApplicationHandler for MaloRunner {
                         self.dragging = true;
                         s.orbit_yaw = (self.drag_orbit.0 + dx * 0.005).clamp(-0.65, 0.65);
                         s.orbit_pitch = (self.drag_orbit.1 - dy * 0.004).clamp(-0.35, 0.35);
+                        if self.last_cursor != CursorIcon::Grabbing
+                            && let Some(ws) = self.win.as_ref()
+                        {
+                            ws.window.set_cursor(CursorIcon::Grabbing);
+                            self.last_cursor = CursorIcon::Grabbing;
+                        }
                     }
                 }
-                if let Some(ws) = self.win.as_ref() {
-                    ws.window.request_redraw();
-                }
+                self.request_redraw_coalesced();
             }
             WindowEvent::MouseInput {
                 state,
@@ -768,10 +878,15 @@ impl ApplicationHandler for MaloRunner {
                     ElementState::Pressed => {
                         self.mouse_down = true;
                         self.dragging = false;
+                        self.pressed_on_hud = false;
                         self.drag_start = (self.mouse_x, self.mouse_y);
                         self.pressed_control = self.prompt_control_under_pointer();
+                        let has_overlay = self.has_overlay();
                         if let ActiveApp::Main(s) = &self.app {
-                            self.drag_orbit = (s.orbit_yaw, s.orbit_pitch);
+                            if !has_overlay {
+                                self.drag_orbit = (s.orbit_yaw, s.orbit_pitch);
+                                self.pressed_on_hud = s.is_point_on_hud(self.mouse_x, self.mouse_y);
+                            }
                         } else if self.pressed_control.is_none()
                             && let Some(ws) = self.win.as_ref()
                             && ws.window.drag_window().is_ok()
@@ -793,12 +908,11 @@ impl ApplicationHandler for MaloRunner {
                         }
                         self.mouse_down = false;
                         self.dragging = false;
+                        self.pressed_on_hud = false;
                         self.pressed_control = None;
                     }
                 }
-                if let Some(ws) = self.win.as_ref() {
-                    ws.window.request_redraw();
-                }
+                self.request_redraw_coalesced();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
@@ -819,33 +933,48 @@ impl ApplicationHandler for MaloRunner {
                         _ => {}
                     }
                 }
-                if let Some(ws) = self.win.as_ref() {
-                    ws.window.request_redraw();
-                }
+                self.request_redraw_coalesced();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.handle_key(&event.logical_key);
-                if let Some(ws) = self.win.as_ref() {
-                    ws.window.request_redraw();
-                }
+                self.request_redraw_coalesced();
             }
             WindowEvent::RedrawRequested => {
-                self.render_frame(event_loop);
+                self.redraw_pending = false;
+                let frame_start = Instant::now();
+                let interval = self.frame_interval();
+                let followup = self.render_frame(event_loop);
+                let now = Instant::now();
+                self.next_frame_at = (frame_start + interval).max(now + Duration::from_millis(4));
+                if followup {
+                    self.request_redraw_coalesced();
+                }
             }
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(ws) = self.win.as_ref() {
-            if self.needs_continuous_animation() {
-                ws.window.request_redraw();
+        if self.win.is_none() {
+            return;
+        }
+        let continuous =
+            self.needs_continuous_animation() && (self.window_focused || self.has_unfocused_work());
+        if continuous {
+            let now = Instant::now();
+            let interval = self.frame_interval();
+            if self.redraw_pending {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + Duration::from_millis(16),
+                    self.next_frame_at.max(now + interval),
                 ));
+            } else if now >= self.next_frame_at {
+                self.request_redraw_coalesced();
+                event_loop.set_control_flow(ControlFlow::WaitUntil(now + interval));
             } else {
-                event_loop.set_control_flow(ControlFlow::Wait);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
             }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }
@@ -1134,6 +1263,7 @@ fn run_loop(mut runner: MaloRunner) -> Result<(), String> {
 }
 
 pub fn run_main_gui(backend: MaloBackend) -> Result<(), String> {
+    crate::engine::prefer_wsl_hardware_gl();
     let runner = MaloRunner::new(
         "Malo — Chambre Holographique",
         (1240.0, 820.0),
@@ -1145,6 +1275,7 @@ pub fn run_main_gui(backend: MaloBackend) -> Result<(), String> {
 }
 
 pub fn run_approval_window(req: ApprovalRequest) -> Result<Option<ApprovalResponse>, String> {
+    crate::engine::prefer_wsl_hardware_gl();
     let is_crit = req.kind.is_critical();
     let title = if is_crit {
         "Malo — ACTION CRITIQUE REQUISE"
@@ -1179,6 +1310,7 @@ pub fn run_approval_window(req: ApprovalRequest) -> Result<Option<ApprovalRespon
 }
 
 pub fn run_secret_window(req: SecretPromptRequest) -> Result<Option<SecretPromptResponse>, String> {
+    crate::engine::prefer_wsl_hardware_gl();
     let mut runner = MaloRunner::new(
         "Malo — Saisie sécurisée d'un secret",
         (680.0, 620.0),
@@ -1202,6 +1334,7 @@ pub fn run_secret_window(req: SecretPromptRequest) -> Result<Option<SecretPrompt
 pub fn run_ssh_host_window(
     req: SshHostPromptRequest,
 ) -> Result<Option<SshHostPromptResponse>, String> {
+    crate::engine::prefer_wsl_hardware_gl();
     let mut runner = MaloRunner::new(
         "Malo — Enregistrement d'un hôte SSH",
         (700.0, 660.0),

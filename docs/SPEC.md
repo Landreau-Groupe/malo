@@ -1,8 +1,8 @@
 # Spécification d'architecture — Suite SI `malo`
 
-> **Statut** : v0.1.0 — Implémentation complète & auditée · **Cible** : Binaire unique `malo` (Rust 2024 + Slint)  
+> **Statut** : v0.1.0 — Implémentation complète & auditée · **Cible** : Binaire unique `malo` (Rust 2024 + `wgpu` / `winit`)  
 > **Posture** : 100 % déterministe, zéro IA/LLM, zéro appel réseau sortant, zéro télémétrie, zéro pilote noyau tiers.  
-> **Licence** : Code original sous `MIT OR Apache-2.0`. L'exécutable lié à Slint est distribuable selon la licence `LicenseRef-Slint-Royalty-free-2.0` (attribution requise dans les notices de distribution).
+> **Licence** : Code original et binaire final sous `MIT OR Apache-2.0` (voir `LICENSE` et `NOTICE`).
 
 ---
 
@@ -13,9 +13,9 @@
 1. **Défense en profondeur** : filtre lexical déterministe avant pop-up, canonisation `realpath` + contrôle `fstat`/`O_NOFOLLOW`, journal d'audit chaîné SHA-256, `manifest.sha256` sur les instructions IA et `malo.toml`.
 2. **Moindre privilège** : Niveau 1 portable sans élévation ; permissions `0700`/`0600` sur répertoires, sockets et journaux ; au Niveau 3, confinement systemd (`NoNewPrivileges`, `ProtectSystem`) et abandon de toutes les capabilities hors `CAP_SYS_ADMIN` requis par `fanotify`.
 3. **Échec sécurisé (fail-closed)** : timeout pop-up → refus, erreur de règle ou chemin non-UTF-8 → refus, absence de `DISPLAY`/`WAYLAND_DISPLAY` (Linux) ou session non interactive sans serveur graphique (macOS/Windows) pour `malo popup` → refus, `security_level = 3` sans backend actif → refus de démarrage (zéro rétrogradation silencieuse), profil SSH `prod` bloqué par défaut, focus clavier initial sur **Refuser**.
-4. **Séparation des privilèges** : seul `crates/malo-os` autorise des blocs `unsafe` minimaux documentés par `// SAFETY:`. Les crates `malo-core`, `malo-ipc` et `malo-cli` imposent `#![forbid(unsafe_code)]` ; `malo-ui` impose `#![deny(unsafe_code)]` à la racine avec `#[forbid(unsafe_code)]` sur chaque module manuscrit (seul `mod generated` isolé pour `slint-build` lève la restriction). Tous interdisent `print_stdout`/`print_stderr` hors `malo-cli`.
+4. **Séparation des privilèges** : seul `crates/malo-os` autorise des blocs `unsafe` minimaux documentés par `// SAFETY:`. Les crates `malo-core`, `malo-ipc` et `malo-cli` imposent `#![forbid(unsafe_code)]` ; `malo-ui` impose `#![deny(unsafe_code)]` à la racine avec `#[forbid(unsafe_code)]` sur chaque module applicatif (seul `engine/mod.rs` isolé contient un `RawWaker` noop standard et l'initialisation WSL2 `GALLIUM_DRIVER=d3d12` avant démarrage de la boucle d'événements). Tous interdisent `print_stdout`/`print_stderr` hors `malo-cli`.
 5. **Traçabilité inaltérable** : journal JSONL append-only chaîné par SHA-256 avec verrouillage concurrent (`flock` / `LockFileEx`), `O_APPEND | O_NOFOLLOW`, `0600`, `fsync` et rotation bornée.
-6. **Sobriété & transparence** : binaire unique `malo`, zéro dépendance réseau/WebView/IA (bloqué par `deny.toml`), zéro port TCP ouvert, renderer logiciel Slint unique (zéro dépendance OpenGL/GPU requise), initialisation paresseuse de la couche graphique uniquement pour `gui` et `popup`.
+6. **Sobriété & transparence** : binaire unique `malo`, zéro dépendance réseau/WebView/IA (bloqué par `deny.toml`), zéro port TCP ouvert, moteur 3D natif `wgpu` + `winit` + `ab_glyph` (GPU matériel avec repli logiciel adaptatif), initialisation paresseuse de la couche graphique uniquement pour `gui` et `popup`.
 7. **Vérification déterministe** : aucune heuristique probabiliste ; toutes les décisions de filtrage, de gouvernance et de politique sont reproductibles et testables.
 
 ### Matrice STRIDE (ENISA v0.4) et limites résiduelles assumées
@@ -38,7 +38,7 @@ malo (workspace Cargo — édition 2024)
 ├── crates/malo-core   [#![forbid(unsafe_code)]]  Domaine pur, zéro dépendance OS/GUI
 ├── crates/malo-os     [unsafe minimal // SAFETY:] Intégrations Linux (fanotify, SO_PEERCRED), macOS, Windows
 ├── crates/malo-ipc    [#![forbid(unsafe_code)]]  IPC local authentifié, 0 port TCP
-├── crates/malo-ui     [#![deny(unsafe_code)] / #[forbid] manuscrit]  Slint logiciel natif + icônes SVG vectorielles (init paresseuse)
+├── crates/malo-ui     [#![deny(unsafe_code)] / #[forbid] applicatif]  Moteur 3D spatial natif wgpu + winit + ab_glyph (init paresseuse)
 └── crates/malo-cli    [#![forbid(unsafe_code)]]  Point d'entrée unique : [[bin]] name = "malo"
 ```
 
@@ -47,14 +47,14 @@ malo (workspace Cargo — édition 2024)
 - `malo-core` → *(aucune dépendance workspace)*
 - `malo-os` → `malo-core` *(types d'erreurs et modèle de chemins uniquement)*
 - `malo-ipc` → `malo-core`, `malo-os` *(authentification pair OS, sécurité filesystem)*
-- `malo-ui` → `malo-core`, `malo-ipc`, `malo-os`, `slint`
+- `malo-ui` → `malo-core`, `malo-ipc`, `malo-os`, `wgpu`, `winit`, `ab_glyph`
 - `malo-cli` → `malo-core`, `malo-ipc`, `malo-os`, `malo-ui`, `clap`
 
 ### Choix du renderer graphique & chargement CLI
 
-- `malo-ui` utilise uniquement `renderer-software` (avec `backend-default`, `accessibility`, `compat-1-2`) afin d'éviter la double empreinte `femtovg` + `software` et tout besoin de pilote OpenGL/EGL (fonctionnement garanti sous WSL2/VM sans GPU).
-- La couche Slint n'est instanciée que par `malo gui` et `malo popup` ; les sous-commandes CLI n'ouvrent aucune connexion display.
-- Le Jalon 5 vérifie explicitement `ldd target/release/malo` pour confirmer la compatibilité headless et mesure la taille binaire finale ainsi que la latence CLI.
+- `malo-ui` utilise `wgpu` + `winit` + `ab_glyph` (100 % local, zéro WebView, zéro réseau) avec sélection automatique du GPU matériel (Vulkan, Metal, DX12, ou Mesa EGL/GLES `d3d12` sous WSL2/WSLg lorsque `/dev/dxg` est présent sans `/dev/dri`) et profil adaptatif léger (MSAA 1×, ombres `512×512`, cadence 30 FPS) en cas de repli sur un rasteriseur logiciel CPU (`llvmpipe`/Lavapipe/WARP).
+- La couche graphique n'est instanciée que par `malo gui` et `malo popup` ; les sous-commandes CLI n'ouvrent aucune connexion display ni GPU.
+- La boucle d'événements cadence proprement les animations (`ControlFlow::WaitUntil`) et revient à `ControlFlow::Wait` (`0 %` CPU) au repos ou hors focus.
 
 ### Mode portable vs répertoires standards OS (anti-détournement)
 
@@ -263,7 +263,7 @@ Avant tout affichage de pop-up (fail-closed) :
 
 ## 10. Interface graphique `malo gui` et `malo popup`
 
-- **Design system moderne Obsidian Slate / Snow Slate (`crates/malo-ui/ui/`)** : thème sombre par défaut (**Obsidian Slate** `#0B0F17`) + thème clair (**Snow Slate** `#F8FAFC`) synchronisés avec les bordures/barres de titre OS (`winit::window::Theme::Dark/Light` sous Wayland/WSLg), contrastes WCAG AA/AAA, contrôles 100 % custom (`TwInput` avec pastille `Esc`, `TwSegmented*`, `TwSwitch`, `TwCard`, `TwBadge`, `PrimaryButton`, `SecondaryButton`, `DangerButton`) sans `LineEdit`/`ComboBox`/`CheckBox` système, emblème officiel Malo (icône fenêtre, barre des tâches, notifications OS et `Malo.icns` macOS), et 13 icônes SVG vectorielles monochromes (`crates/malo-ui/assets/icons/*.svg`, ~4 Kio au total, `0 %` CPU au repos, zéro 3D, zéro timer d'animation).
+- **Interface spatiale 3D « Chambre Holographique » (`crates/malo-ui/src/`)** : moteur natif `wgpu` + `winit` + `ab_glyph` (zéro WebView, zéro réseau), chambre architecturale 3D avec éclairage studio précalculé (`ibl.rs`), verre optique réfractif deux passes, ombres portées PCF, panneaux en verre dépoli (`Rgba8Unorm` 3 passes), typographie suréchantillonnée 2× et contrastes WCAG AA (`≥ 4,5:1`), dock inférieur à icônes vectorielles SDF 20 px, clics directs sur les objets 3D et leurs libellés (avec cadrage latéral sans chevauchement), et pop-ups d'autorisation flottantes sans bordure sur fond transparent (repli opaque automatique sans compositeur).
 - **Notifications système natives multi-OS (`crates/malo-os/src/notify.rs`, `#![forbid(unsafe_code)]`)** : avant d'ouvrir une fenêtre d'approbation/saisie lorsque `guard.notify_before_popup = true`, déclenche une notification système native signée **Malo** avec icône Malo et **zéro bouton interne** (WinRT `ToastNotification` + délégué pur CLR `MaloToastSink` + `HKCU` `Malo.Security` hors mode `--portable` sous Windows/WSL2 ; D-Bus `notify-send --app-name=Malo --action=default` + repli `< 0.8` sous Linux bureau ; `terminal-notifier` / `osascript` sous macOS) dont le clic ouvre la fenêtre Malo.
 - **7 vues câblées à `malo-core`** : Accueil, Protection Fichiers & Dossiers, Garde SSH, Coffre Secrets, Gouvernance Dépôts, Journal d'Audit, Paramètres & Niveaux.
 - **`malo popup`** :

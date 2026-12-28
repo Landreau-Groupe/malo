@@ -14,6 +14,44 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use renderer::SpatialRenderer;
 
+/// On WSL2 (where `/dev/dxg` exists without `/dev/dri`), defaults Mesa's Gallium driver to
+/// hardware-accelerated `d3d12` if the user has not explicitly configured `GALLIUM_DRIVER`.
+///
+/// Must be called once at process startup before `winit`/`wgpu` spawn worker threads.
+pub fn prefer_wsl_hardware_gl() {
+    #[cfg(target_os = "linux")]
+    {
+        if std::path::Path::new("/dev/dxg").exists()
+            && !std::path::Path::new("/dev/dri").exists()
+            && std::env::var_os("GALLIUM_DRIVER").is_none()
+        {
+            #[allow(
+                unsafe_code,
+                reason = "env mutation happens once at startup before winit/wgpu spawn threads"
+            )]
+            // SAFETY: Called single-threaded at process startup before winit/wgpu spawn worker
+            // threads; no concurrent environment reads or writes occur.
+            unsafe {
+                std::env::set_var("GALLIUM_DRIVER", "d3d12");
+            }
+        }
+    }
+}
+
+/// Returns `true` when `info` describes a CPU/software rasterizer (Lavapipe, llvmpipe,
+/// SwiftShader, Microsoft Basic Render Driver, etc.).
+#[must_use]
+pub fn is_software_adapter(info: &wgpu::AdapterInfo) -> bool {
+    if info.device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let name = info.name.to_ascii_lowercase();
+    name.contains("llvmpipe")
+        || name.contains("lavapipe")
+        || name.contains("swiftshader")
+        || name.contains("basic render")
+}
+
 /// Zero-dependency synchronous poll helper for `wgpu`'s native instant futures.
 fn noop_waker() -> Waker {
     // SAFETY: noop vtable never dereferences the null pointer.
@@ -172,6 +210,7 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     pub adapter_name: String,
     pub backend_name: String,
+    pub software_renderer: bool,
 }
 
 impl GpuContext {
@@ -185,6 +224,10 @@ impl GpuContext {
     ///
     /// On Windows only a DirectComposition swapchain (DX12) blends a window with the desktop, so a
     /// see-through window tries DX12 alone first, then every backend with an opaque surface.
+    ///
+    /// On Linux (notably WSL2 with Mesa D3D12 GLES), if primary backend selection yields a CPU
+    /// software adapter on a non-GL backend while GL is enabled, retries with `Backends::GL` and
+    /// keeps the GL result when it provides a hardware-accelerated adapter.
     pub fn create_for_window(
         make_desc: impl Fn() -> wgpu::InstanceDescriptor,
         make_surface: impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>, String>,
@@ -198,12 +241,37 @@ impl GpuContext {
                 return Ok(ready);
             }
         }
-        let mut desc = make_desc();
-        desc.backends = wgpu::Backends::VULKAN
+        let backends = wgpu::Backends::VULKAN
             | wgpu::Backends::DX12
             | wgpu::Backends::METAL
             | wgpu::Backends::GL;
-        Self::open_surface(desc, &make_surface, intent)
+        let mut desc = make_desc();
+        desc.backends = backends;
+        let first = Self::open_surface(desc, &make_surface, intent)?;
+
+        #[cfg(target_os = "linux")]
+        if first.0.software_renderer
+            && backends.contains(wgpu::Backends::GL)
+            && first.0.adapter.get_info().backend != wgpu::Backend::Gl
+        {
+            // Release the non-GL surface/device before attaching an EGL surface to the same window.
+            drop(first);
+            let gl_try = {
+                let mut gl_desc = make_desc();
+                gl_desc.backends = wgpu::Backends::GL;
+                Self::open_surface(gl_desc, &make_surface, intent)
+            };
+            match gl_try {
+                Ok(gl_ready) if !gl_ready.0.software_renderer => return Ok(gl_ready),
+                Ok(gl_soft) => drop(gl_soft),
+                Err(_) => {}
+            }
+            let mut fallback_desc = make_desc();
+            fallback_desc.backends = backends;
+            return Self::open_surface(fallback_desc, &make_surface, intent);
+        }
+
+        Ok(first)
     }
 
     fn open_surface(
@@ -241,6 +309,7 @@ impl GpuContext {
         .map_err(|e| format!("aucun adaptateur GPU/Lavapipe compatible : {e}"))?;
 
         let info = adapter.get_info();
+        let software_renderer = is_software_adapter(&info);
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("malo_3d_device"),
             required_features: wgpu::Features::empty(),
@@ -259,30 +328,47 @@ impl GpuContext {
             queue,
             adapter_name: info.name,
             backend_name: format!("{:?}", info.backend),
+            software_renderer,
         })
     }
 
     #[must_use]
     pub fn into_renderer(self, format: wgpu::TextureFormat) -> SpatialRenderer {
-        let hdr_flags = self
-            .adapter
-            .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
-            .flags;
-        let depth_flags = self
-            .adapter
-            .get_texture_format_features(wgpu::TextureFormat::Depth32Float)
-            .flags;
-        let msaa_samples = if hdr_flags.contains(
-            wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
-                | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE,
-        ) && depth_flags
-            .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
-        {
-            4
-        } else {
+        let msaa_samples = if self.software_renderer {
             1
+        } else {
+            let hdr_flags = self
+                .adapter
+                .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
+                .flags;
+            let depth_flags = self
+                .adapter
+                .get_texture_format_features(wgpu::TextureFormat::Depth32Float)
+                .flags;
+            if hdr_flags.contains(
+                wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
+                    | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE,
+            ) && depth_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+            {
+                4
+            } else {
+                1
+            }
         };
-        SpatialRenderer::new(self.device, self.queue, format, msaa_samples)
+        if std::env::var_os("MALO_GPU_INFO").is_some() {
+            let line = format!(
+                "[malo-gpu] adapter=\"{}\" backend={} software={} msaa={msaa_samples} format={format:?}\n",
+                self.adapter_name, self.backend_name, self.software_renderer,
+            );
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        }
+        SpatialRenderer::new_with_tier(
+            self.device,
+            self.queue,
+            format,
+            msaa_samples,
+            self.software_renderer,
+        )
     }
 }
 
@@ -344,11 +430,13 @@ pub fn save_rgba_png(
 
 #[cfg(test)]
 mod tests {
-    use wgpu::{Backend, CompositeAlphaMode as Mode, TextureFormat as Format};
+    use wgpu::{
+        AdapterInfo, Backend, CompositeAlphaMode as Mode, DeviceType, TextureFormat as Format,
+    };
 
     use super::{
-        SurfaceIntent, WindowAlpha, composite_over_rgba8, negotiate_surface, pick_window_alpha,
-        unpremultiply_rgba8,
+        SurfaceIntent, WindowAlpha, composite_over_rgba8, is_software_adapter, negotiate_surface,
+        pick_window_alpha, unpremultiply_rgba8,
     };
 
     const SEE_THROUGH: SurfaceIntent = SurfaceIntent {
@@ -439,5 +527,31 @@ mod tests {
         let back = [200, 210, 220, 255, 9, 9, 9, 255, 255, 255, 255, 255];
         let expected = [200_u8, 210, 220, 255, 100, 50, 0, 255, 178, 178, 178, 255];
         assert_eq!(composite_over_rgba8(&front, &back), expected);
+    }
+
+    #[test]
+    fn is_software_adapter_detects_cpu_and_known_software_drivers() {
+        let mut cpu = AdapterInfo::new(DeviceType::Cpu, Backend::Vulkan);
+        cpu.name = "Some Generic Renderer".to_owned();
+        assert!(is_software_adapter(&cpu));
+
+        for sw_name in [
+            "llvmpipe (LLVM 19.1.0, 256 bits)",
+            "Lavapipe",
+            "SwiftShader Device",
+            "Microsoft Basic Render Driver",
+        ] {
+            let mut info = AdapterInfo::new(DeviceType::Other, Backend::Gl);
+            info.name = sw_name.to_owned();
+            assert!(is_software_adapter(&info), "{sw_name} should be software");
+        }
+
+        let mut d3d12_gl = AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Gl);
+        d3d12_gl.name = "D3D12 (NVIDIA GeForce RTX 4070)".to_owned();
+        assert!(!is_software_adapter(&d3d12_gl));
+
+        let mut igpu = AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Vulkan);
+        igpu.name = "Intel(R) Iris(R) Xe Graphics".to_owned();
+        assert!(!is_software_adapter(&igpu));
     }
 }

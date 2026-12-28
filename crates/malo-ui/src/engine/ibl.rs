@@ -139,9 +139,8 @@ fn studio_level(level: u32) -> (u32, u32, Vec<u8>) {
 
 /// Random value of a lattice corner, between 0 and 1.
 fn lattice(x: u32, y: u32, seed: u32) -> f32 {
-    let mut h = x.wrapping_mul(0x9E37_79B1)
-        ^ y.wrapping_mul(0x85EB_CA77)
-        ^ seed.wrapping_mul(0xC2B2_AE3D);
+    let mut h =
+        x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77) ^ seed.wrapping_mul(0xC2B2_AE3D);
     h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
     h = (h ^ (h >> 12)).wrapping_mul(0x297A_2D39);
     (h ^ (h >> 15)) as f32 / u32::MAX as f32
@@ -382,9 +381,8 @@ mod tests {
     #[test]
     fn studio_keeps_bright_ceiling_and_dark_horizon() {
         let boxes = studio_boxes();
-        let seen = |dir: Vec3, roughness: f32| {
-            luminance(studio_light(dir.normalize(), roughness, &boxes))
-        };
+        let seen =
+            |dir: Vec3, roughness: f32| luminance(studio_light(dir.normalize(), roughness, &boxes));
         let (up, side) = (Vec3::UP, Vec3::new(1.0, -0.03, 0.0));
         assert!(seen(up, 0.0) > 3.0);
         assert!(seen(side, 0.0) < 0.1);

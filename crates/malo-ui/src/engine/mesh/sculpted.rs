@@ -214,7 +214,7 @@ impl MeshData {
 #[must_use]
 pub fn crystal_block(outline: &[(f32, f32)], half: f32, bevel: f32, dome: f32) -> MeshData {
     const LIP: f32 = 0.009;
-    const RINGS: u16 = 12;
+    const RINGS: u16 = 8;
     let mut reach = 0.1_f32;
     let (mut low, mut high) = (Vec2::new(f32::MAX, f32::MAX), Vec2::new(f32::MIN, f32::MIN));
     for &(x, y) in outline {
@@ -424,8 +424,8 @@ pub fn vault_petal(outer_r: f32, thickness: f32, half_lon: f32, half_lat: f32) -
     };
     let inside = |u: f32, v: f32| (shell.point(u, v, inner_r), 0.42);
     let creases = [CHAMFER, LINE - LINE_HALF, LINE, LINE + LINE_HALF];
-    let us = shell.lines(half_lon, &creases, &[], 14);
-    let vs = shell.lines(half_lat, &creases, &[], 28);
+    let us = shell.lines(half_lon, &creases, &[], 8);
+    let vs = shell.lines(half_lat, &creases, &[], 16);
 
     let mut m = MeshData::default();
     m.skin(&us, &vs, &outside, false);
@@ -472,8 +472,8 @@ pub fn vault_petal_liner(radius: f32, half_lon: f32, half_lat: f32) -> MeshData 
     let frame = [0.010, 0.018, 0.054, 0.062];
     let ribs_u = around(rib_u, 0.012).concat();
     let ribs_v = [around(rib_v, 0.014).concat(), vec![0.014, 0.014 + FLANK]].concat();
-    let us = shell.lines(half_lon, &frame, &ribs_u, 12);
-    let vs = shell.lines(half_lat, &frame, &ribs_v, 24);
+    let us = shell.lines(half_lon, &frame, &ribs_u, 6);
+    let vs = shell.lines(half_lat, &frame, &ribs_v, 14);
     let mut m = MeshData::default();
     m.skin(&us, &vs, &at, true);
     m
@@ -495,7 +495,7 @@ pub fn vault_polar_cap(outer_r: f32, thickness: f32, min_lat: f32) -> MeshData {
     profile.push(at(1.430, outer_r + 0.003, 0.95));
     profile.push(at(1.442, outer_r + 0.009, 1.0));
     profile.push((0.0, outer_r + 0.010, 1.0));
-    turned_part(&profile, 72)
+    turned_part(&profile, 48)
 }
 
 /// Bearing hub around +Z: stepped flange, raised inner ring, open bore and six fasteners.
@@ -527,7 +527,7 @@ pub fn lock_hinge_ring(outer_r: f32, bore_r: f32, depth: f32) -> MeshData {
                 (bore_r, 0.006 - h, 0.35),
                 (bore_r + 0.006, -h, 0.45),
             ],
-            72,
+            48,
         ),
         upright,
     );
@@ -538,7 +538,7 @@ pub fn lock_hinge_ring(outer_r: f32, bore_r: f32, depth: f32) -> MeshData {
             (0.0070, 0.0075, 1.0),
             (0.0, 0.0075, 1.0),
         ],
-        14,
+        10,
     );
     let orbit = f32::midpoint(ring_r, outer_r) - step * 0.3;
     for i in 0..6_u8 {
@@ -608,7 +608,7 @@ pub fn server_disc(radius: f32, height: f32) -> MeshData {
             (r * 0.80, h - 0.024, 0.45),
             (0.0, h - 0.024, 0.55),
         ],
-        72,
+        48,
     )
 }
 
@@ -622,11 +622,11 @@ pub fn lens(radius: f32, edge: f32, dome: f32) -> MeshData {
         (radius, c, 0.90),
         (radius, edge - c, 1.0),
     ];
-    profile.extend((0..=12_u8).map(|i| {
-        let t = 1.0 - f32::from(i) / 12.0;
+    profile.extend((0..=10_u8).map(|i| {
+        let t = 1.0 - f32::from(i) / 10.0;
         ((radius - c) * t, edge + dome * (1.0 - t * t), 1.0)
     }));
-    turned_part(&profile, 64)
+    turned_part(&profile, 48)
 }
 
 #[cfg(test)]
@@ -677,10 +677,12 @@ mod tests {
     #[test]
     fn ribs_stand_proud_of_the_liner() {
         let depth = |m: &MeshData| {
-            m.vertices.iter().fold((f32::MAX, 0.0_f32), |(low, high), v| {
-                let r = Vec3::new(v.pos[0], v.pos[1], v.pos[2]).length();
-                (low.min(r), high.max(r))
-            })
+            m.vertices
+                .iter()
+                .fold((f32::MAX, 0.0_f32), |(low, high), v| {
+                    let r = Vec3::new(v.pos[0], v.pos[1], v.pos[2]).length();
+                    (low.min(r), high.max(r))
+                })
         };
         let (rib, skin) = depth(&vault_petal_liner(0.684, 0.470, 1.19));
         assert!((skin - 0.684).abs() < 1.0e-3);

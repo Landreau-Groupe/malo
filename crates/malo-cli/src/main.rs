@@ -69,7 +69,7 @@ fn main() {
 fn dispatch(cli: &Cli) -> Result<i32> {
     match &cli.command {
         Command::Gui => {
-            // Lazy Slint initialization: only runs for `gui`. Uses `resolve_paths_for_gui` so
+            // Lazy GUI initialization: only runs for `gui`. Uses `resolve_paths_for_gui` so
             // invalid user `malo.toml` opens in read-only alert mode instead of exiting rc=2.
             let paths = context::resolve_paths_for_gui(cli.portable, cli.config.as_deref())?;
             malo_ui::run_gui(&paths)?;

@@ -14,8 +14,10 @@ use super::mesh::{self, MeshData, Vertex};
 use super::text::TextEngine;
 
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const BACKDROP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const SHADOW_SIZE: u32 = 1024;
+const SHADOW_SIZE_HW: u32 = 1024;
+const SHADOW_SIZE_SW: u32 = 512;
 const DRAW_ALIGN: u64 = 256;
 const MAX_DRAWS: usize = 768;
 
@@ -37,6 +39,7 @@ struct FrameUniform {
     point_light_pos: [f32; 4],
     point_light_col: [f32; 4],
     viewport_fog: [f32; 4],
+    quality_shadow: [f32; 4],
 }
 
 #[repr(C)]
@@ -110,6 +113,7 @@ pub enum MeshId {
     ProdShieldGlass,
     HexPrism,
     Sphere,
+    AuraSphere,
     CapsuleCrown,
     DecisionRibbon,
     DecisionRibbonRail,
@@ -121,6 +125,60 @@ pub enum MeshId {
     JawBolt,
     JawStatusRing,
     Quad,
+}
+
+impl MeshId {
+    const COUNT: usize = 38;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::ChamberRotunda => 0,
+            Self::ChamberFloor => 1,
+            Self::ChamberOculus => 2,
+            Self::VolumetricCone => 3,
+            Self::ShieldFrame => 4,
+            Self::ShieldGlass => 5,
+            Self::ShieldChevron => 6,
+            Self::HaloBand => 7,
+            Self::TorusThin => 8,
+            Self::CountdownRing => 9,
+            Self::GaugeArcRibbon => 10,
+            Self::GlassMembrane => 11,
+            Self::MembraneClamp => 12,
+            Self::LeftSweepRibbon => 13,
+            Self::LeftSweepRailTop => 14,
+            Self::LeftSweepRailBot => 15,
+            Self::VaultPetal => 16,
+            Self::VaultPetalLiner => 17,
+            Self::VaultPolarCap => 18,
+            Self::VaultHingeRing => 19,
+            Self::SecretShard => 20,
+            Self::SshCapsule => 21,
+            Self::SshLid => 22,
+            Self::ProdShieldGlass => 23,
+            Self::HexPrism => 24,
+            Self::Sphere => 25,
+            Self::AuraSphere => 26,
+            Self::CapsuleCrown => 27,
+            Self::DecisionRibbon => 28,
+            Self::DecisionRibbonRail => 29,
+            Self::JawClampArc => 30,
+            Self::JawInlay => 31,
+            Self::JawShoulder => 32,
+            Self::JawStrut => 33,
+            Self::BoltSocket => 34,
+            Self::JawBolt => 35,
+            Self::JawStatusRing => 36,
+            Self::Quad => 37,
+        }
+    }
+
+    const fn is_chamber_backdrop(self) -> bool {
+        matches!(
+            self,
+            Self::ChamberRotunda | Self::ChamberFloor | Self::ChamberOculus
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -355,7 +413,7 @@ impl DrawCall {
     /// Silky soft volumetric mist sphere (bright center, fades to 0.0 at silhouette — zero hard ball edge!).
     #[must_use]
     pub fn soft_volumetric_aura(model: Mat4, rgb: [f32; 3], strength: f32, alpha: f32) -> Self {
-        let mut dc = Self::additive_emissive(MeshId::Sphere, model, rgb, strength, alpha);
+        let mut dc = Self::additive_emissive(MeshId::AuraSphere, model, rgb, strength, alpha);
         dc.hover_or_ratio = -1.0;
         dc
     }
@@ -614,6 +672,126 @@ impl GpuMesh {
     }
 }
 
+struct PooledMesh {
+    vbuf: wgpu::Buffer,
+    vcap: u64,
+    ibuf: wgpu::Buffer,
+    icap: u64,
+    index_count: u32,
+    v_fingerprint: u64,
+    i_fingerprint: u64,
+    v_len: usize,
+    i_len: usize,
+}
+
+fn fingerprint_bytes(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = (bytes.len() as u64).wrapping_mul(K) ^ 0x9e37_79b9_7f4a_7c15;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0_u8; 8];
+        if let Some(dst) = tail.get_mut(..rem.len()) {
+            dst.copy_from_slice(rem);
+        }
+        h = (h.rotate_left(5) ^ u64::from_ne_bytes(tail)).wrapping_mul(K);
+    }
+    h ^ (h >> 33)
+}
+
+fn upload_pooled_mesh(
+    pool: &mut Vec<PooledMesh>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    slot_idx: usize,
+    data: &MeshData,
+) {
+    let vbytes: &[u8] = bytemuck::cast_slice(&data.vertices);
+    let ibytes: &[u8] = bytemuck::cast_slice(&data.indices);
+    let v_fp = fingerprint_bytes(vbytes);
+    let i_fp = fingerprint_bytes(ibytes);
+    let index_count = u32::try_from(data.indices.len()).unwrap_or(0);
+
+    if let Some(slot) = pool.get_mut(slot_idx) {
+        let v_need = vbytes.len() as u64;
+        if v_need > slot.vcap {
+            slot.vcap = v_need.next_power_of_two().max(4096);
+            slot.vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dyn_vbuf"),
+                size: slot.vcap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if !vbytes.is_empty() {
+                queue.write_buffer(&slot.vbuf, 0, vbytes);
+            }
+            slot.v_fingerprint = v_fp;
+            slot.v_len = vbytes.len();
+        } else if (slot.v_len != vbytes.len() || slot.v_fingerprint != v_fp) && !vbytes.is_empty() {
+            queue.write_buffer(&slot.vbuf, 0, vbytes);
+            slot.v_fingerprint = v_fp;
+            slot.v_len = vbytes.len();
+        }
+
+        let i_need = ibytes.len() as u64;
+        if i_need > slot.icap {
+            slot.icap = i_need.next_power_of_two().max(4096);
+            slot.ibuf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dyn_ibuf"),
+                size: slot.icap,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if !ibytes.is_empty() {
+                queue.write_buffer(&slot.ibuf, 0, ibytes);
+            }
+            slot.i_fingerprint = i_fp;
+            slot.i_len = ibytes.len();
+        } else if (slot.i_len != ibytes.len() || slot.i_fingerprint != i_fp) && !ibytes.is_empty() {
+            queue.write_buffer(&slot.ibuf, 0, ibytes);
+            slot.i_fingerprint = i_fp;
+            slot.i_len = ibytes.len();
+        }
+        slot.index_count = index_count;
+        return;
+    }
+
+    let vcap = (vbytes.len() as u64).next_power_of_two().max(4096);
+    let icap = (ibytes.len() as u64).next_power_of_two().max(4096);
+    let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("dyn_vbuf"),
+        size: vcap,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let ibuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("dyn_ibuf"),
+        size: icap,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !vbytes.is_empty() {
+        queue.write_buffer(&vbuf, 0, vbytes);
+    }
+    if !ibytes.is_empty() {
+        queue.write_buffer(&ibuf, 0, ibytes);
+    }
+    pool.push(PooledMesh {
+        vbuf,
+        vcap,
+        ibuf,
+        icap,
+        index_count,
+        v_fingerprint: v_fp,
+        i_fingerprint: i_fp,
+        v_len: vbytes.len(),
+        i_len: ibytes.len(),
+    });
+}
+
 struct RenderTargets {
     width: u32,
     height: u32,
@@ -625,7 +803,6 @@ struct RenderTargets {
     depth_view: wgpu::TextureView,
     bloom_a_view: wgpu::TextureView,
     bloom_b_view: wgpu::TextureView,
-    backdrop_half_view: wgpu::TextureView,
     backdrop_q_a_view: wgpu::TextureView,
     backdrop_q_b_view: wgpu::TextureView,
 
@@ -634,10 +811,8 @@ struct RenderTargets {
     bg_blur_h: wgpu::BindGroup,
     bg_blur_v: wgpu::BindGroup,
     bg_comp: wgpu::BindGroup,
-    bg_backdrop_down: wgpu::BindGroup,
     bg_backdrop_h: wgpu::BindGroup,
     bg_backdrop_v: wgpu::BindGroup,
-    bg_backdrop_up: wgpu::BindGroup,
     hud_bind: wgpu::BindGroup,
     /// Premultiplied image to convert when the window compositor expects straight alpha.
     premul_out: Option<(wgpu::TextureView, wgpu::BindGroup)>,
@@ -650,8 +825,18 @@ pub struct SpatialRenderer {
     encode_srgb_manually: bool,
     straight_alpha: bool,
     msaa_samples: u32,
+    software_renderer: bool,
+    shadow_size: u32,
 
-    meshes: Vec<(MeshId, GpuMesh)>,
+    meshes: Vec<Option<GpuMesh>>,
+    dyn_pool: Vec<PooledMesh>,
+    staging_buf: Vec<u8>,
+    draw_records: Vec<DrawRec>,
+    opaque_fg: Vec<DrawRec>,
+    opaque_bg: Vec<DrawRec>,
+    trans_list: Vec<DrawRec>,
+    all_hud: Vec<HudInstance>,
+    batch_ranges: Vec<(Option<[u32; 4]>, u32, u32)>,
 
     bg_pipeline: wgpu::RenderPipeline,
     bg_ubo: wgpu::Buffer,
@@ -676,15 +861,12 @@ pub struct SpatialRenderer {
     bloom_bgl: wgpu::BindGroupLayout,
     bloom_bright: wgpu::RenderPipeline,
     bloom_blur: wgpu::RenderPipeline,
-    kawase_down: wgpu::RenderPipeline,
-    kawase_up: wgpu::RenderPipeline,
+    backdrop_blur: wgpu::RenderPipeline,
     bloom_bright_ubo: wgpu::Buffer,
     bloom_h_ubo: wgpu::Buffer,
     bloom_v_ubo: wgpu::Buffer,
-    backdrop_down_ubo: wgpu::Buffer,
     backdrop_h_ubo: wgpu::Buffer,
     backdrop_v_ubo: wgpu::Buffer,
-    backdrop_up_ubo: wgpu::Buffer,
 
     comp_bgl: wgpu::BindGroupLayout,
     comp_pipeline: wgpu::RenderPipeline,
@@ -706,11 +888,12 @@ pub struct SpatialRenderer {
     pub text: TextEngine,
 }
 
-fn create_hdr_tex(
+fn create_tex_2d(
     device: &wgpu::Device,
     w: u32,
     h: u32,
     sample_count: u32,
+    format: wgpu::TextureFormat,
     usage: wgpu::TextureUsages,
     label: &str,
 ) -> (wgpu::Texture, wgpu::TextureView) {
@@ -724,7 +907,7 @@ fn create_hdr_tex(
         mip_level_count: 1,
         sample_count,
         dimension: wgpu::TextureDimension::D2,
-        format: HDR_FORMAT,
+        format,
         usage,
         view_formats: &[],
     });
@@ -732,12 +915,23 @@ fn create_hdr_tex(
     (tex, view)
 }
 
-fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
+fn create_hdr_tex(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+    sample_count: u32,
+    usage: wgpu::TextureUsages,
+    label: &str,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    create_tex_2d(device, w, h, sample_count, HDR_FORMAT, usage, label)
+}
+
+fn build_meshes(device: &wgpu::Device) -> Vec<Option<GpuMesh>> {
     let shield_out = mesh::malo_shield_outline();
     let prod_out = mesh::prod_shield_outline();
     let hex_out = mesh::regular_polygon(1.0, 6);
 
-    let specs: [(MeshId, MeshData, &str); 37] = [
+    let specs: [(MeshId, MeshData, &str); MeshId::COUNT] = [
         (
             MeshId::ChamberRotunda,
             mesh::chamber_rotunda(),
@@ -745,7 +939,7 @@ fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
         ),
         (
             MeshId::ChamberFloor,
-            mesh::chamber_floor(13.5, 16, 72),
+            mesh::chamber_floor(13.5, 12, 56),
             "chamber_floor",
         ),
         (
@@ -755,7 +949,7 @@ fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
         ),
         (
             MeshId::VolumetricCone,
-            mesh::volumetric_light_cone(2.65, 5.10, 5.20, 64),
+            mesh::volumetric_light_cone(2.65, 5.10, 5.20, 48),
             "volumetric_cone",
         ),
         (
@@ -773,20 +967,20 @@ fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
             mesh::engraved_chevron(0.105),
             "shield_chevron",
         ),
-        (MeshId::HaloBand, mesh::halo_band(160), "halo_band"),
+        (MeshId::HaloBand, mesh::halo_band(96), "halo_band"),
         (
             MeshId::TorusThin,
-            mesh::torus_arc(1.0, 0.0070, std::f32::consts::TAU, 0.0, 128, 10, 1.0),
+            mesh::torus_arc(1.0, 0.0070, std::f32::consts::TAU, 0.0, 72, 8, 1.0),
             "torus_thin",
         ),
         (
             MeshId::CountdownRing,
-            mesh::torus_arc(1.0, 0.015, std::f32::consts::TAU, 0.0, 128, 12, 0.35),
+            mesh::torus_arc(1.0, 0.015, std::f32::consts::TAU, 0.0, 72, 10, 0.35),
             "countdown_ring",
         ),
         (
             MeshId::GaugeArcRibbon,
-            mesh::gauge_arc_ribbon(1.0, 0.052, 0.026, 96),
+            mesh::gauge_arc_ribbon(1.0, 0.052, 0.026, 72),
             "gauge_arc_ribbon",
         ),
         (
@@ -855,10 +1049,11 @@ fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
             mesh::extruded_bevel(&hex_out, 0.24, 0.055, 0.08),
             "hex_prism",
         ),
-        (MeshId::Sphere, mesh::sphere(0.5, 64, 40), "sphere"),
+        (MeshId::Sphere, mesh::sphere(0.5, 36, 22), "sphere"),
+        (MeshId::AuraSphere, mesh::sphere(0.5, 16, 10), "aura_sphere"),
         (
             MeshId::CapsuleCrown,
-            mesh::glass_crown(1.0, 0.46, 0.055, 128),
+            mesh::glass_crown(1.0, 0.46, 0.055, 84),
             "capsule_crown",
         ),
         (
@@ -884,10 +1079,13 @@ fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
         ),
         (MeshId::Quad, mesh::unit_quad(), "quad"),
     ];
-    specs
-        .into_iter()
-        .map(|(id, data, lbl)| (id, GpuMesh::upload(device, &data, lbl)))
-        .collect()
+    let mut table: Vec<Option<GpuMesh>> = (0..MeshId::COUNT).map(|_| None).collect();
+    for (id, data, lbl) in specs {
+        if let Some(slot) = table.get_mut(id.index()) {
+            *slot = Some(GpuMesh::upload(device, &data, lbl));
+        }
+    }
+    table
 }
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -984,14 +1182,35 @@ impl SpatialRenderer {
     }
 
     #[must_use]
+    pub fn is_software_renderer(&self) -> bool {
+        self.software_renderer
+    }
+
+    #[must_use]
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
         target_format: wgpu::TextureFormat,
         msaa_samples: u32,
     ) -> Self {
+        Self::new_with_tier(device, queue, target_format, msaa_samples, false)
+    }
+
+    #[must_use]
+    pub fn new_with_tier(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        msaa_samples: u32,
+        software_renderer: bool,
+    ) -> Self {
         let encode_srgb_manually = !target_format.is_srgb();
         let msaa_samples = if msaa_samples >= 4 { 4 } else { 1 };
+        let shadow_size = if software_renderer {
+            SHADOW_SIZE_SW
+        } else {
+            SHADOW_SIZE_HW
+        };
         let text = TextEngine::new();
         let meshes = build_meshes(&device);
 
@@ -1055,7 +1274,7 @@ impl SpatialRenderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -1068,12 +1287,12 @@ impl SpatialRenderer {
             cache: None,
         });
 
-        // Shadow map texture & comparison sampler (1024×1024 Depth32Float PCF)
+        // Shadow map texture & comparison sampler (1024×1024 HW / 512×512 SW Depth32Float PCF)
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadow_map_tex"),
             size: wgpu::Extent3d {
-                width: SHADOW_SIZE,
-                height: SHADOW_SIZE,
+                width: shadow_size,
+                height: shadow_size,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -1189,7 +1408,7 @@ impl SpatialRenderer {
             fragment: None,
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
+                cull_mode: Some(wgpu::Face::Back),
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -1348,7 +1567,7 @@ impl SpatialRenderer {
             &opaque_layout,
             "fs_opaque",
             wgpu::BlendState::REPLACE,
-            None,
+            Some(wgpu::Face::Back),
             true,
             msaa_samples,
             "scene_opaque",
@@ -1392,7 +1611,7 @@ impl SpatialRenderer {
             &glass_layout,
             "fs_glass",
             additive_blend,
-            None,
+            Some(wgpu::Face::Back),
             false,
             msaa_samples,
             "scene_additive",
@@ -1468,8 +1687,7 @@ impl SpatialRenderer {
         };
         let bloom_bright = make_bloom_pipe("fs_bright", HDR_FORMAT, "bloom_bright");
         let bloom_blur = make_bloom_pipe("fs_blur", HDR_FORMAT, "bloom_blur");
-        let kawase_down = make_bloom_pipe("fs_kawase_down", HDR_FORMAT, "kawase_down");
-        let kawase_up = make_bloom_pipe("fs_kawase_up", HDR_FORMAT, "kawase_up");
+        let backdrop_blur = make_bloom_pipe("fs_blur", BACKDROP_FORMAT, "backdrop_blur");
         let unpremul_pipeline =
             make_bloom_pipe("fs_unpremultiply", target_format, "unpremul_pipeline");
 
@@ -1484,10 +1702,8 @@ impl SpatialRenderer {
         let bloom_bright_ubo = make_bloom_ubo("bloom_bright_ubo");
         let bloom_h_ubo = make_bloom_ubo("bloom_h_ubo");
         let bloom_v_ubo = make_bloom_ubo("bloom_v_ubo");
-        let backdrop_down_ubo = make_bloom_ubo("backdrop_down_ubo");
         let backdrop_h_ubo = make_bloom_ubo("backdrop_h_ubo");
         let backdrop_v_ubo = make_bloom_ubo("backdrop_v_ubo");
-        let backdrop_up_ubo = make_bloom_ubo("backdrop_up_ubo");
 
         let comp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("comp_bgl"),
@@ -1563,8 +1779,11 @@ impl SpatialRenderer {
             })
         };
         let comp_pipeline = make_comp_pipe("fs_composite", target_format, "comp_pipeline");
-        let backdrop_seed_pipeline =
-            make_comp_pipe("fs_backdrop_seed", HDR_FORMAT, "backdrop_seed_pipeline");
+        let backdrop_seed_pipeline = make_comp_pipe(
+            "fs_backdrop_seed",
+            BACKDROP_FORMAT,
+            "backdrop_seed_pipeline",
+        );
         let comp_ubo = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("comp_ubo"),
             size: size_of::<CompositeUniform>() as u64,
@@ -1714,7 +1933,17 @@ impl SpatialRenderer {
             encode_srgb_manually,
             straight_alpha: false,
             msaa_samples,
+            software_renderer,
+            shadow_size,
             meshes,
+            dyn_pool: Vec::with_capacity(24),
+            staging_buf: vec![0_u8; MAX_DRAWS * DRAW_ALIGN as usize],
+            draw_records: Vec::with_capacity(256),
+            opaque_fg: Vec::with_capacity(128),
+            opaque_bg: Vec::with_capacity(8),
+            trans_list: Vec::with_capacity(192),
+            all_hud: Vec::with_capacity(1024),
+            batch_ranges: Vec::with_capacity(32),
             bg_pipeline,
             bg_ubo,
             bg_bind,
@@ -1735,15 +1964,12 @@ impl SpatialRenderer {
             bloom_bgl,
             bloom_bright,
             bloom_blur,
-            kawase_down,
-            kawase_up,
+            backdrop_blur,
             bloom_bright_ubo,
             bloom_h_ubo,
             bloom_v_ubo,
-            backdrop_down_ubo,
             backdrop_h_ubo,
             backdrop_v_ubo,
-            backdrop_up_ubo,
             comp_bgl,
             comp_pipeline,
             backdrop_seed_pipeline,
@@ -1782,8 +2008,6 @@ impl SpatialRenderer {
         {
             return;
         }
-        let bw = (w / 2).max(1);
-        let bh = (h / 2).max(1);
         let qw = (w / 4).max(1);
         let qh = (h / 4).max(1);
 
@@ -1840,12 +2064,71 @@ impl SpatialRenderer {
 
         let rt_usage =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let bloom_a_view = create_hdr_tex(&self.device, bw, bh, 1, rt_usage, "bloom_a").1;
-        let bloom_b_view = create_hdr_tex(&self.device, bw, bh, 1, rt_usage, "bloom_b").1;
-        let backdrop_half_view =
-            create_hdr_tex(&self.device, bw, bh, 1, rt_usage, "backdrop_half").1;
-        let backdrop_q_a_view = create_hdr_tex(&self.device, qw, qh, 1, rt_usage, "backdrop_q_a").1;
-        let backdrop_q_b_view = create_hdr_tex(&self.device, qw, qh, 1, rt_usage, "backdrop_q_b").1;
+        // Pass 2 bloom runs at W/4 × H/4 (4× fewer pixels, same smooth soft glow).
+        let bloom_a_view = create_hdr_tex(&self.device, qw, qh, 1, rt_usage, "bloom_a").1;
+        let bloom_b_view = create_hdr_tex(&self.device, qw, qh, 1, rt_usage, "bloom_b").1;
+        // Pass 3 frosted backdrop runs at W/4 × H/4 in Rgba8Unorm (ACES LDR [0, 1], 2× less bandwidth).
+        let backdrop_q_a_view = create_tex_2d(
+            &self.device,
+            qw,
+            qh,
+            1,
+            BACKDROP_FORMAT,
+            rt_usage,
+            "backdrop_q_a",
+        )
+        .1;
+        let backdrop_q_b_view = create_tex_2d(
+            &self.device,
+            qw,
+            qh,
+            1,
+            BACKDROP_FORMAT,
+            rt_usage,
+            "backdrop_q_b",
+        )
+        .1;
+
+        // Write resize-dependent post-process UBOs once per resize (instead of every frame).
+        let wf = w as f32;
+        let hf = h as f32;
+        let qwf = qw as f32;
+        let qhf = qh as f32;
+        self.queue.write_buffer(
+            &self.bloom_bright_ubo,
+            0,
+            bytemuck::bytes_of(&BloomUniform {
+                dir_params: [1.0 / wf, 1.0 / hf, 0.94, 0.0],
+            }),
+        );
+        self.queue.write_buffer(
+            &self.bloom_h_ubo,
+            0,
+            bytemuck::bytes_of(&BloomUniform {
+                dir_params: [0.90 / qwf, 0.0, 1.0, 0.0],
+            }),
+        );
+        self.queue.write_buffer(
+            &self.bloom_v_ubo,
+            0,
+            bytemuck::bytes_of(&BloomUniform {
+                dir_params: [0.0, 0.90 / qhf, 1.0, 0.0],
+            }),
+        );
+        self.queue.write_buffer(
+            &self.backdrop_h_ubo,
+            0,
+            bytemuck::bytes_of(&BloomUniform {
+                dir_params: [1.35 / qwf, 0.0, 1.0, 0.0],
+            }),
+        );
+        self.queue.write_buffer(
+            &self.backdrop_v_ubo,
+            0,
+            bytemuck::bytes_of(&BloomUniform {
+                dir_params: [0.0, 1.35 / qhf, 1.0, 0.0],
+            }),
+        );
 
         let [studio_tex_bind, studio_samp_bind, grain_tex_bind] = self.studio.bind_entries();
         let frame_glass_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1902,14 +2185,8 @@ impl SpatialRenderer {
         let bg_bright = make_bg("bg_bright", &hdr_view, &self.bloom_bright_ubo);
         let bg_blur_h = make_bg("bg_blur_h", &bloom_a_view, &self.bloom_h_ubo);
         let bg_blur_v = make_bg("bg_blur_v", &bloom_b_view, &self.bloom_v_ubo);
-        let bg_backdrop_down = make_bg(
-            "bg_backdrop_down",
-            &backdrop_half_view,
-            &self.backdrop_down_ubo,
-        );
         let bg_backdrop_h = make_bg("bg_backdrop_h", &backdrop_q_a_view, &self.backdrop_h_ubo);
         let bg_backdrop_v = make_bg("bg_backdrop_v", &backdrop_q_b_view, &self.backdrop_v_ubo);
-        let bg_backdrop_up = make_bg("bg_backdrop_up", &backdrop_q_a_view, &self.backdrop_up_ubo);
 
         let bg_comp = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg_comp"),
@@ -1934,6 +2211,7 @@ impl SpatialRenderer {
             ],
         });
 
+        // Bind quarter-res blurred backdrop directly: hardware linear filtering upsamples for free.
         let hud_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hud_bind"),
             layout: &self.hud_bgl,
@@ -1952,7 +2230,7 @@ impl SpatialRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&backdrop_half_view),
+                    resource: wgpu::BindingResource::TextureView(&backdrop_q_a_view),
                 },
             ],
         });
@@ -1988,7 +2266,6 @@ impl SpatialRenderer {
             depth_view,
             bloom_a_view,
             bloom_b_view,
-            backdrop_half_view,
             backdrop_q_a_view,
             backdrop_q_b_view,
             frame_glass_bind,
@@ -1996,54 +2273,62 @@ impl SpatialRenderer {
             bg_blur_h,
             bg_blur_v,
             bg_comp,
-            bg_backdrop_down,
             bg_backdrop_h,
             bg_backdrop_v,
-            bg_backdrop_up,
             hud_bind,
             premul_out,
         });
     }
 
     fn upload_atlas_if_dirty(&mut self) {
-        if !self.text.dirty {
+        let Some((y_min, y_max)) = self.text.take_dirty_rows() else {
+            return;
+        };
+        let rows = y_max.saturating_sub(y_min);
+        if rows == 0 {
             return;
         }
         let s = self.text.atlas_size;
+        let stride = s as usize;
+        let start = y_min as usize * stride;
+        let end = y_max as usize * stride;
+        let Some(slice) = self.text.atlas_bytes().get(start..end) else {
+            return;
+        };
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.hud_atlas_tex,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: y_min,
+                    z: 0,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
-            self.text.atlas_bytes(),
+            slice,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(s),
-                rows_per_image: Some(s),
+                rows_per_image: Some(rows),
             },
             wgpu::Extent3d {
                 width: s,
-                height: s,
+                height: rows,
                 depth_or_array_layers: 1,
             },
         );
-        self.text.dirty = false;
     }
 
     fn lookup_mesh(&self, id: MeshId) -> Option<&GpuMesh> {
-        self.meshes.iter().find(|(k, _)| *k == id).map(|(_, m)| m)
+        self.meshes.get(id.index()).and_then(Option::as_ref)
     }
 
     /// Renders a full 3D Shadow Map + MSAA 4× Opaque + Two-Pass Refractive Glass + Bloom +
-    /// Dual-Kawase Frosted Backdrop + ACES + SDF HUD Optical Lens Fusion frame.
+    /// Frosted Backdrop + ACES + SDF HUD Optical Lens Fusion frame.
     pub fn render_to_view(&mut self, target_view: &wgpu::TextureView, frame: &SceneFrame<'_>) {
         self.ensure_targets(frame.width, frame.height);
         self.upload_atlas_if_dirty();
-        let Some(targets) = self.targets.as_ref() else {
-            return;
-        };
 
         let w = frame.width.max(1) as f32;
         let h = frame.height.max(1) as f32;
@@ -2115,63 +2400,15 @@ impl SpatialRenderer {
                     if is_chamber { 0.44 } else { 0.0 },
                     if is_chamber { 0.72 } else { 0.65 },
                 ],
+                quality_shadow: [
+                    1.0 / self.shadow_size as f32,
+                    f32::from(self.software_renderer),
+                    0.0,
+                    0.0,
+                ],
             }),
         );
 
-        let bw = (frame.width / 2).max(1) as f32;
-        let bh = (frame.height / 2).max(1) as f32;
-        let qw = (frame.width / 4).max(1) as f32;
-        let qh = (frame.height / 4).max(1) as f32;
-
-        self.queue.write_buffer(
-            &self.bloom_bright_ubo,
-            0,
-            bytemuck::bytes_of(&BloomUniform {
-                dir_params: [0.0, 0.0, 0.94, 0.0],
-            }),
-        );
-        self.queue.write_buffer(
-            &self.bloom_h_ubo,
-            0,
-            bytemuck::bytes_of(&BloomUniform {
-                dir_params: [1.0 / bw, 0.0, 1.0, 0.0],
-            }),
-        );
-        self.queue.write_buffer(
-            &self.bloom_v_ubo,
-            0,
-            bytemuck::bytes_of(&BloomUniform {
-                dir_params: [0.0, 1.0 / bh, 1.0, 0.0],
-            }),
-        );
-        self.queue.write_buffer(
-            &self.backdrop_down_ubo,
-            0,
-            bytemuck::bytes_of(&BloomUniform {
-                dir_params: [0.5 / bw, 0.5 / bh, 1.85, 0.0],
-            }),
-        );
-        self.queue.write_buffer(
-            &self.backdrop_h_ubo,
-            0,
-            bytemuck::bytes_of(&BloomUniform {
-                dir_params: [1.55 / qw, 0.0, 1.0, 0.0],
-            }),
-        );
-        self.queue.write_buffer(
-            &self.backdrop_v_ubo,
-            0,
-            bytemuck::bytes_of(&BloomUniform {
-                dir_params: [0.0, 1.55 / qh, 1.0, 0.0],
-            }),
-        );
-        self.queue.write_buffer(
-            &self.backdrop_up_ubo,
-            0,
-            bytemuck::bytes_of(&BloomUniform {
-                dir_params: [0.5 / qw, 0.5 / qh, 1.45, 0.0],
-            }),
-        );
         self.queue.write_buffer(
             &self.comp_ubo,
             0,
@@ -2197,9 +2434,10 @@ impl SpatialRenderer {
             }),
         );
 
-        let mut draw_records: Vec<DrawRec> =
-            Vec::with_capacity(frame.draws.len() + frame.extra_meshes.len());
-        let mut staging = vec![0_u8; MAX_DRAWS * DRAW_ALIGN as usize];
+        self.draw_records.clear();
+        self.opaque_fg.clear();
+        self.opaque_bg.clear();
+        self.trans_list.clear();
         let mut slot = 0_usize;
         let write_draw = |staging: &mut [u8], slot: &mut usize, d: &DrawCall| -> Option<usize> {
             if *slot >= MAX_DRAWS {
@@ -2222,10 +2460,10 @@ impl SpatialRenderer {
         };
 
         for d in frame.draws {
-            if let Some(s) = write_draw(&mut staging, &mut slot, d) {
+            if let Some(s) = write_draw(&mut self.staging_buf, &mut slot, d) {
                 let p = d.model.transform_point(Vec3::ZERO);
                 let dist = (p - frame.cam_pos).length_sq() + d.sort_depth;
-                draw_records.push(DrawRec {
+                let rec = DrawRec {
                     slot: s,
                     transparent: d.transparent,
                     two_pass: d.two_pass_glass,
@@ -2234,19 +2472,27 @@ impl SpatialRenderer {
                     dist,
                     mesh_id: Some(d.mesh),
                     dyn_idx: 0,
-                });
+                };
+                self.draw_records.push(rec);
+                if rec.transparent {
+                    self.trans_list.push(rec);
+                } else if d.mesh.is_chamber_backdrop() {
+                    self.opaque_bg.push(rec);
+                } else {
+                    self.opaque_fg.push(rec);
+                }
             }
         }
-        let mut dyn_meshes: Vec<GpuMesh> = Vec::with_capacity(frame.extra_meshes.len());
+        let mut dyn_count = 0_usize;
         for (md, d) in frame.extra_meshes {
             if md.indices.is_empty() {
                 continue;
             }
-            dyn_meshes.push(GpuMesh::upload(&self.device, md, "dyn_mesh"));
-            if let Some(s) = write_draw(&mut staging, &mut slot, d) {
+            upload_pooled_mesh(&mut self.dyn_pool, &self.device, &self.queue, dyn_count, md);
+            if let Some(s) = write_draw(&mut self.staging_buf, &mut slot, d) {
                 let p = d.model.transform_point(Vec3::ZERO);
                 let dist = (p - frame.cam_pos).length_sq() + d.sort_depth;
-                draw_records.push(DrawRec {
+                let rec = DrawRec {
                     slot: s,
                     transparent: d.transparent,
                     two_pass: d.two_pass_glass,
@@ -2254,18 +2500,28 @@ impl SpatialRenderer {
                     cast_shadow: d.cast_shadow,
                     dist,
                     mesh_id: None,
-                    dyn_idx: dyn_meshes.len() - 1,
-                });
+                    dyn_idx: dyn_count,
+                };
+                self.draw_records.push(rec);
+                if rec.transparent {
+                    self.trans_list.push(rec);
+                } else {
+                    self.opaque_fg.push(rec);
+                }
             }
+            dyn_count += 1;
         }
         if slot > 0 {
             let used = slot * DRAW_ALIGN as usize;
-            if let Some(slice) = staging.get(..used) {
+            if let Some(slice) = self.staging_buf.get(..used) {
                 self.queue.write_buffer(&self.draw_ubo, 0, slice);
             }
         }
+        // Sort foreground opaque front-to-back for Early-Z, transparent back-to-front for blending.
+        self.opaque_fg.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+        self.trans_list.sort_by(|a, b| b.dist.total_cmp(&a.dist));
 
-        // Flatten HUD instances and grow buffer if ever needed
+        // Flatten HUD instances into reusable scratch buffers and grow vertex buffer if needed.
         let total_hud: usize = frame.hud_batches.iter().map(|b| b.instances.len()).sum();
         if total_hud > self.hud_inst_cap {
             self.hud_inst_cap = total_hud.next_power_of_two().max(1024);
@@ -2276,21 +2532,41 @@ impl SpatialRenderer {
                 mapped_at_creation: false,
             });
         }
-        let mut all_hud = Vec::with_capacity(total_hud);
-        let mut batch_ranges = Vec::with_capacity(frame.hud_batches.len());
+        self.all_hud.clear();
+        self.batch_ranges.clear();
         for b in frame.hud_batches {
             if b.instances.is_empty() {
                 continue;
             }
-            let start = all_hud.len() as u32;
-            all_hud.extend_from_slice(&b.instances);
+            let start = self.all_hud.len() as u32;
+            self.all_hud.extend_from_slice(&b.instances);
             let count = b.instances.len() as u32;
-            batch_ranges.push((b.scissor, start, count));
+            self.batch_ranges.push((b.scissor, start, count));
         }
-        if !all_hud.is_empty() {
+        if !self.all_hud.is_empty() {
             self.queue
-                .write_buffer(&self.hud_inst_buf, 0, bytemuck::cast_slice(&all_hud));
+                .write_buffer(&self.hud_inst_buf, 0, bytemuck::cast_slice(&self.all_hud));
         }
+        // Only run Pass 3 (frosted backdrop blur) when at least one kind-0 HUD panel requests frost.
+        let needs_backdrop = self
+            .all_hud
+            .iter()
+            .any(|inst| inst.params[2] < 0.5 && inst.uv_rect[0] > 0.01);
+
+        let Some(targets) = self.targets.as_ref() else {
+            return;
+        };
+        let resolve_mesh = |rec: &DrawRec| -> Option<(&wgpu::Buffer, &wgpu::Buffer, u32)> {
+            match rec.mesh_id {
+                Some(id) => self
+                    .lookup_mesh(id)
+                    .map(|m| (&m.vbuf, &m.ibuf, m.index_count)),
+                None => self
+                    .dyn_pool
+                    .get(rec.dyn_idx)
+                    .map(|m| (&m.vbuf, &m.ibuf, m.index_count)),
+            }
+        };
 
         let mut encoder = self
             .device
@@ -2298,7 +2574,7 @@ impl SpatialRenderer {
                 label: Some("malo_frame"),
             });
 
-        // ── Pass 0: Zenithal Soft Shadow Map (1024×1024 Depth32Float) ──────────────
+        // ── Pass 0: Zenithal Soft Shadow Map (1024×1024 HW / 512×512 SW Depth32Float) ──
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow_pass"),
@@ -2317,24 +2593,20 @@ impl SpatialRenderer {
             });
             rp.set_pipeline(&self.shadow_pipeline);
             rp.set_bind_group(0, &self.shadow_frame_bind, &[]);
-            for rec in &draw_records {
+            for rec in &self.draw_records {
                 if !rec.cast_shadow {
                     continue;
                 }
-                let gm = match rec.mesh_id {
-                    Some(id) => self.lookup_mesh(id),
-                    None => dyn_meshes.get(rec.dyn_idx),
-                };
-                if let Some(m) = gm {
+                if let Some((vbuf, ibuf, count)) = resolve_mesh(rec) {
                     rp.set_bind_group(1, &self.draw_bind, &[(rec.slot as u64 * DRAW_ALIGN) as u32]);
-                    rp.set_vertex_buffer(0, m.vbuf.slice(..));
-                    rp.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    rp.draw_indexed(0..m.index_count, 0, 0..1);
+                    rp.set_vertex_buffer(0, vbuf.slice(..));
+                    rp.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    rp.draw_indexed(0..count, 0, 0..1);
                 }
             }
         }
 
-        // ── Pass 1A: Backdrop + Opaque 3D Chamber & PBR Heroes -> hdr_opaque_view ──
+        // ── Pass 1A: Foreground Opaque -> Chamber Opaque -> Backdrop (Early-Z) ────
         {
             let (color_view, resolve_target) = match targets.hdr_msaa_view.as_ref() {
                 Some(msaa) => (msaa, Some(&targets.hdr_opaque_view)),
@@ -2364,29 +2636,23 @@ impl SpatialRenderer {
                 multiview_mask: None,
             });
 
-            // The backdrop fills the window with alpha 1: a floating window stays empty instead.
+            rp.set_pipeline(&self.scene_opaque);
+            rp.set_bind_group(0, &self.frame_opaque_bind, &[]);
+            for rec in self.opaque_fg.iter().chain(&self.opaque_bg) {
+                if let Some((vbuf, ibuf, count)) = resolve_mesh(rec) {
+                    rp.set_bind_group(1, &self.draw_bind, &[(rec.slot as u64 * DRAW_ALIGN) as u32]);
+                    rp.set_vertex_buffer(0, vbuf.slice(..));
+                    rp.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    rp.draw_indexed(0..count, 0, 0..1);
+                }
+            }
+
+            // Draw backdrop LAST at z = 0.9999 with LessEqual Early-Z so occluded pixels skip
+            // bg_pipeline completely; floating windows stay empty.
             if !frame.floating {
                 rp.set_pipeline(&self.bg_pipeline);
                 rp.set_bind_group(0, &self.bg_bind, &[]);
                 rp.draw(0..3, 0..1);
-            }
-
-            rp.set_pipeline(&self.scene_opaque);
-            rp.set_bind_group(0, &self.frame_opaque_bind, &[]);
-            for rec in &draw_records {
-                if rec.transparent {
-                    continue;
-                }
-                let gm = match rec.mesh_id {
-                    Some(id) => self.lookup_mesh(id),
-                    None => dyn_meshes.get(rec.dyn_idx),
-                };
-                if let Some(m) = gm {
-                    rp.set_bind_group(1, &self.draw_bind, &[(rec.slot as u64 * DRAW_ALIGN) as u32]);
-                    rp.set_vertex_buffer(0, m.vbuf.slice(..));
-                    rp.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    rp.draw_indexed(0..m.index_count, 0, 0..1);
-                }
             }
         }
 
@@ -2434,35 +2700,26 @@ impl SpatialRenderer {
                 multiview_mask: None,
             });
 
-            let mut trans_list: Vec<DrawRec> = draw_records
-                .iter()
-                .filter(|r| r.transparent)
-                .copied()
-                .collect();
-            trans_list.sort_by(|a, b| b.dist.total_cmp(&a.dist));
-
             rp.set_bind_group(0, &targets.frame_glass_bind, &[]);
-            for rec in trans_list {
-                let gm = match rec.mesh_id {
-                    Some(id) => self.lookup_mesh(id),
-                    None => dyn_meshes.get(rec.dyn_idx),
+            for rec in &self.trans_list {
+                let Some((vbuf, ibuf, count)) = resolve_mesh(rec) else {
+                    continue;
                 };
-                let Some(m) = gm else { continue };
                 rp.set_bind_group(1, &self.draw_bind, &[(rec.slot as u64 * DRAW_ALIGN) as u32]);
-                rp.set_vertex_buffer(0, m.vbuf.slice(..));
-                rp.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                rp.set_vertex_buffer(0, vbuf.slice(..));
+                rp.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 if rec.additive {
                     rp.set_pipeline(&self.scene_additive);
-                    rp.draw_indexed(0..m.index_count, 0, 0..1);
+                    rp.draw_indexed(0..count, 0, 0..1);
                 } else if rec.two_pass {
                     // True 2-stage thick crystal: render rear internal bevels first, then front refraction!
                     rp.set_pipeline(&self.scene_glass_back);
-                    rp.draw_indexed(0..m.index_count, 0, 0..1);
+                    rp.draw_indexed(0..count, 0, 0..1);
                     rp.set_pipeline(&self.scene_glass_front);
-                    rp.draw_indexed(0..m.index_count, 0, 0..1);
+                    rp.draw_indexed(0..count, 0, 0..1);
                 } else {
                     rp.set_pipeline(&self.scene_glass_twosided);
-                    rp.draw_indexed(0..m.index_count, 0, 0..1);
+                    rp.draw_indexed(0..count, 0, 0..1);
                 }
             }
         }
@@ -2494,7 +2751,7 @@ impl SpatialRenderer {
             rp.draw(0..3, 0..1);
         };
 
-        // Pass 2: Crisp Bloom (Extract -> Blur H -> Blur V)
+        // Pass 2: Crisp Quarter-Res Bloom (4-tap Box Bright -> 5-tap Paired Blur H -> Blur V)
         run_fs(
             &mut encoder,
             &self.bloom_bright,
@@ -2517,44 +2774,30 @@ impl SpatialRenderer {
             "blur_v",
         );
 
-        // Pass 3: Frosted Glass Backdrop Blur Pyramid (ACES seed -> Kawase Down -> Gaussian H/V ×2 -> Kawase Up)
-        run_fs(
-            &mut encoder,
-            &self.backdrop_seed_pipeline,
-            &targets.backdrop_half_view,
-            &targets.bg_comp,
-            "backdrop_seed",
-        );
-        run_fs(
-            &mut encoder,
-            &self.kawase_down,
-            &targets.backdrop_q_a_view,
-            &targets.bg_backdrop_down,
-            "backdrop_down",
-        );
-        for _ in 0..2 {
+        // Pass 3: 3-Pass Quarter-Res Rgba8Unorm Frosted Backdrop (skipped if no frosted HUD panel)
+        if needs_backdrop {
             run_fs(
                 &mut encoder,
-                &self.bloom_blur,
+                &self.backdrop_seed_pipeline,
+                &targets.backdrop_q_a_view,
+                &targets.bg_comp,
+                "backdrop_seed",
+            );
+            run_fs(
+                &mut encoder,
+                &self.backdrop_blur,
                 &targets.backdrop_q_b_view,
                 &targets.bg_backdrop_h,
                 "backdrop_blur_h",
             );
             run_fs(
                 &mut encoder,
-                &self.bloom_blur,
+                &self.backdrop_blur,
                 &targets.backdrop_q_a_view,
                 &targets.bg_backdrop_v,
                 "backdrop_blur_v",
             );
         }
-        run_fs(
-            &mut encoder,
-            &self.kawase_up,
-            &targets.backdrop_half_view,
-            &targets.bg_backdrop_up,
-            "backdrop_up",
-        );
 
         // Pass 4: Final ACES filmic composite of crisp 3D + bloom into the presented image
         let out_view = targets
@@ -2570,7 +2813,7 @@ impl SpatialRenderer {
         );
 
         // Pass 5: Razor-sharp Frosted Glass SDF UI + Optical Lens Fusion & French Glyph Atlas
-        if !batch_ranges.is_empty() {
+        if !self.batch_ranges.is_empty() {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hud_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2590,7 +2833,7 @@ impl SpatialRenderer {
             rp.set_pipeline(&self.hud_pipeline);
             rp.set_bind_group(0, &targets.hud_bind, &[]);
             rp.set_vertex_buffer(0, self.hud_inst_buf.slice(..));
-            for (scissor, start, count) in batch_ranges {
+            for &(scissor, start, count) in &self.batch_ranges {
                 if let Some([sx, sy, sw, sh]) = scissor {
                     let cx = sx.min(frame.width);
                     let cy = sy.min(frame.height);

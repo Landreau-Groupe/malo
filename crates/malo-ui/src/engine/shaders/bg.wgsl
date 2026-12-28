@@ -49,11 +49,11 @@ fn noise2(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, u2.x), mix(c, d, u2.x), u2.y);
 }
 
-fn fbm(p_in: vec2<f32>) -> f32 {
+fn fbm3(p_in: vec2<f32>) -> f32 {
     var p = p_in;
     var v = 0.0;
     var amp = 0.5;
-    for (var i = 0; i < 4; i = i + 1) {
+    for (var i = 0; i < 3; i = i + 1) {
         v += amp * noise2(p);
         p = p * 2.02 + vec2<f32>(17.1, 31.7);
         amp *= 0.5;
@@ -103,14 +103,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     col = mix(col, bot_col, smoothstep(0.54, 1.0, uv.y));
 
     // Soft smoky atmospheric clouds drifting delicately in the corners (concept look!)
-    let cloud_a = fbm(vec2<f32>(centered.x * 2.1 + 1.8, centered.y * 2.0 - 0.6 + t * 0.003));
-    let cloud_b = fbm(vec2<f32>(centered.x * 3.8 - 2.3, centered.y * 3.4 + 1.1));
+    let cloud_a = fbm3(vec2<f32>(centered.x * 2.1 + 1.8, centered.y * 2.0 - 0.6 + t * 0.003));
+    let cloud_b = fbm3(vec2<f32>(centered.x * 3.8 - 2.3, centered.y * 3.4 + 1.1));
     let dark_plume = smoothstep(0.36, 0.76, cloud_a) * smoothstep(0.22, 0.72, r);
     col = mix(col, vec3<f32>(0.0065, 0.0125, 0.0220), dark_plume * 0.64);
     col += vec3<f32>(0.012, 0.022, 0.032) * smoothstep(0.52, 0.84, cloud_b) * 0.45;
 
     // Fine whisper-delicate topographic elevation contour isolines in dark corners (matches concept!)
-    let topo_field = fbm(vec2<f32>(centered.x * 2.55 + 0.9, centered.y * 2.55 - 0.5)) * 11.5;
+    let topo_field = fbm3(vec2<f32>(centered.x * 2.55 + 0.9, centered.y * 2.55 - 0.5)) * 11.5;
     let contour = abs(fract(topo_field) - 0.5);
     let contour_aa = max(fwidth(topo_field), 0.022);
     let quad_mask = smoothstep(-0.08, 0.60, centered.x * centered.y * -2.2 + 0.22);

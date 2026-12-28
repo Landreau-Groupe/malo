@@ -6,7 +6,7 @@
 
 Suite locale de sécurité déterministe pour encadrer les agents de développement IA (fichiers sensibles, gestionnaire & garde SSH remplaçant `sshm`, coffre à secrets/API, gouvernance de dépôts et journal d'audit SHA-256).
 
-- **Binaire unique** (`malo`, Rust édition 2024) : les commandes CLI s'exécutent en quelques millisecondes sans charger l'interface graphique ; `malo gui` et `malo popup` initialisent Slint à la demande (rendu logiciel pur Rust, sans WebView ni GPU).
+- **Binaire unique** (`malo`, Rust édition 2024) : les commandes CLI s'exécutent en quelques millisecondes sans charger l'interface graphique ; `malo gui` et `malo popup` initialisent le moteur 3D natif (`wgpu` + `winit` + `ab_glyph`, zéro WebView, zéro réseau) à la demande, avec accélération GPU matérielle (Vulkan, Metal, DirectX 12, ou GLES `d3d12` sous WSL2/WSLg) et repli adaptatif sur rendu logiciel (`llvmpipe`/Lavapipe).
 - **100 % déterministe** : aucune IA embarquée, aucun appel réseau sortant, aucune télémétrie (vérifié à la compilation par [`deny.toml`](deny.toml)).
 - **Mode portable par défaut (Niveau 1)** : aucun privilège administrateur, aucune modification du système d'exploitation.
 - **Échec sécurisé (*fail-closed*)** : tout dépassement de délai, chemin suspect, commande obfusquée ou absence de session graphique aboutit automatiquement à un refus.
@@ -16,16 +16,17 @@ Suite locale de sécurité déterministe pour encadrer les agents de développem
 
 ## Interface graphique et pop-ups
 
-Le bureau natif **Malo 3D** se pilote depuis le dock inférieur. Le rendu logiciel Rust projette les maillages en perspective, avec éclairage, tampon de profondeur et anticrénelage. La coque et les touches sont des pièces en projection oblique. Les libellés, la cible et les décisions restent de face. Ni navigateur ni carte graphique dédiée ne sont nécessaires.
+Le bureau spatial natif **Malo 3D** (« Chambre Holographique ») se pilote à la fois en cliquant directement sur les objets 3D (ou leurs libellés) et depuis le dock inférieur. Le moteur `wgpu` natif (zéro WebView, zéro réseau) rend les matériaux PBR/verre optique avec éclairage studio précalculé, ombres portées, verre dépoli temps réel et typographie nette suréchantillonnée. Sous Linux/WSL2, `malo` active automatiquement le GPU matériel (`d3d12` via `/dev/dxg`) lorsqu'il est disponible et bascule proprement en profil adaptatif léger si seul un rendu logiciel CPU existe.
 
-- **Glisser** l’objet pour tourner, **molette** pour zoomer, **clic** pour séparer les pièces, **double clic** pour réinitialiser. Au clavier : flèches, +/−, Espace et Début après avoir donné le focus à l’objet.
-- **Tester une demande** simule MariaDB sur une cible fictive : rien n’est exécuté ni mémorisé. Les vrais accords se gèrent dans **Garde SSH → Accords dev**.
-- **Page suivante / Page précédente** fait défiler les détails des demandes longues. **Échap** refuse. Une manipulation de la scène ne constitue jamais un consentement.
+- **Clic sur un objet 3D** (`Fichiers`, `Coffre`, `SSH`, `Bouclier`, nœuds SSH, pastilles d'audit) pour ouvrir ou éditer directement la vue associée ; **glisser** hors panneau pour orbiter, **E** pour éclater les couches, **R** pour recentrer.
+- **Pop-ups flottantes transparentes** : les fenêtres d'autorisation, de saisie de secret et d'enregistrement d'hôte SSH s'affichent sans bordure sur fond transparent au-dessus du bureau (déplaçables en tirant sur le verre, avec repli opaque automatique si le bureau ne gère pas la transparence).
+- **Tester une capsule** simule une requête critique MariaDB sur une cible fictive : rien n’est exécuté ni mémorisé. Les vrais accords se gèrent dans **Garde SSH → Accords dev**.
+- **Molette / Page suivante / Page précédente** fait défiler les détails des demandes longues. **Échap** refuse. Une manipulation de la scène ne constitue jamais un consentement.
 
-Captures du rendu natif avec données fictives :
+Captures du rendu natif `wgpu` avec données fictives :
 
 ![Bureau et dock Malo 3D](docs/media/malo-3d-bureau.png)
-![Demande MariaDB dev](docs/media/malo-3d-mariadb.png)
+![Capsule critique flottante MariaDB dev](docs/media/malo-3d-mariadb.png)
 
 ### Notifications système natives multi-OS et pop-ups d'approbation
 
@@ -147,7 +148,7 @@ La lecture demande un **clic sur la notification puis un accord unique** et un a
 ### Prérequis
 
 - **Rust** stable, édition 2024 (`rustc >= 1.95`)
-- **Linux / WSL2** (dépendances de compilation du renderer logiciel Slint) :
+- **Linux / WSL2** (dépendances système de compilation de l'interface graphique `winit`/`wgpu`) :
 
 ```bash
 sudo apt-get update
@@ -249,7 +250,7 @@ Options globales : `--portable`, `--config <FICHIER>` *(interdit au Niveau 3)*, 
 | `malo status` | Résumé rapide de l'état local (niveau utilisateur 1/2 + surcouche système Niveau 3) | — |
 | `malo level <show\|preview\|set\|script>` | Gestion des niveaux 1 / 2 et génération script Niveau 3 | `--os linux\|macos\|windows`, `--bin` |
 | `malo doctor` | Diagnostic environnement (permissions, `fanotify`, audit, coffre, GUI) | — |
-| `malo gui` | Lance l'interface graphique native Slint | — |
+| `malo gui` | Lance l'interface graphique spatiale 3D native (`wgpu` + `winit`) | — |
 | `malo popup` | Pop-up fail-closed ou pont stdio anonyme | `--stdio-approval`, `--stdio-approval-notify`, `--stdio-secret-prompt`, `--stdio-ssh-host-prompt`, `--demo-secret`, `--demo-ssh-host` |
 
 ### Codes retour
@@ -268,7 +269,7 @@ Options globales : `--portable`, `--config <FICHIER>` *(interdit au Niveau 3)*, 
 ```mermaid
 flowchart LR
     CLI["malo-cli\nbinaire unique malo\n#![forbid(unsafe_code)]"]
-    UI["malo-ui\nSlint logiciel + SVG\n#![deny(unsafe_code)] / #[forbid] manuscrit"]
+    UI["malo-ui\nMoteur 3D natif wgpu + winit + ab_glyph\n#[forbid(unsafe_code)] hors engine/mod.rs"]
     IPC["malo-ipc\nsocket Unix / Named Pipe\n#![forbid(unsafe_code)]"]
     OS["malo-os\nfanotify, fs_safe, vault_fs\nunsafe minimal // SAFETY:"]
     CORE["malo-core\npolicy, ssh, sudo, vault, audit, init, check\n#![forbid(unsafe_code)]"]
@@ -289,4 +290,4 @@ flowchart LR
 - **Installation manuelle et retour arrière Niveau 3** : [`docs/INSTALL_LEVEL3.md`](docs/INSTALL_LEVEL3.md)
 - **Journal complet des revues de sécurité** : [`docs/REVIEW_LOG.md`](docs/REVIEW_LOG.md)
 - **Signalement de vulnérabilité** : [`SECURITY.md`](SECURITY.md)
-- **Licences** : code original sous `MIT OR Apache-2.0` ([`LICENSE`](LICENSE)) ; interface liée à Slint sous `LicenseRef-Slint-Royalty-free-2.0` ([`NOTICE`](NOTICE)).
+- **Licences** : code original et binaire final 100 % sous `MIT OR Apache-2.0` ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)).
