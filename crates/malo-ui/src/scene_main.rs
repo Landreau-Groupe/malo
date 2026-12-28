@@ -909,8 +909,7 @@ impl MainScene {
                 let d = size * orb_sc;
                 let mist = Mat4::translate(vault_pos).mul(Mat4::scale(Vec3::new(d, d, d)));
                 draws.push(
-                    DrawCall::soft_volumetric_aura(mist, cyan, strength, veil)
-                        .with_sort_bias(bias),
+                    DrawCall::soft_volumetric_aura(mist, cyan, strength, veil).with_sort_bias(bias),
                 );
             }
             // Ribbon of light around the waist of the stone

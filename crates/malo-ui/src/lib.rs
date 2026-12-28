@@ -363,7 +363,10 @@ mod capture_tests {
             let name = self.stem;
             for &[r, g, b, a] in pixels {
                 let peak = r.max(g).max(b);
-                assert!(peak <= a.saturating_add(2), "{name}: colour above its alpha");
+                assert!(
+                    peak <= a.saturating_add(2),
+                    "{name}: colour above its alpha"
+                );
             }
             for x in 0..w {
                 let edge = alpha(x, 0).max(alpha(x, h - 1));

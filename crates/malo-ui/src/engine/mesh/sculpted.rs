@@ -114,7 +114,10 @@ impl MeshData {
         };
         // Normal of a face, scaled by its area: large faces lead where several meet
         let face = |k: usize, i: usize| {
-            let (up, across) = (at(k + 1, i + 1).0 - at(k, i).0, at(k + 1, i).0 - at(k, i + 1).0);
+            let (up, across) = (
+                at(k + 1, i + 1).0 - at(k, i).0,
+                at(k + 1, i).0 - at(k, i + 1).0,
+            );
             up.cross(across)
         };
         for k in 0..spans {
@@ -662,7 +665,10 @@ mod tests {
                     let gap = edges.fold(f32::MAX, |gap, (&(ax, ay), &(bx, by))| {
                         gap.min(distance_to_segment(p, Vec2::new(ax, ay), Vec2::new(bx, by)))
                     });
-                    assert!(gap > depth * 0.98 && gap < depth * 1.03, "{gap} for {depth}");
+                    assert!(
+                        gap > depth * 0.98 && gap < depth * 1.03,
+                        "{gap} for {depth}"
+                    );
                 }
             }
         }

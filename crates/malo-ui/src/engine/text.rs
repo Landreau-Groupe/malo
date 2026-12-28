@@ -439,7 +439,9 @@ mod tests {
         let text = TextEngine::new();
         for face in STYLES.into_iter().filter_map(|style| text.face(style)) {
             assert!(face.x_height > 0.3 && face.cap_height > face.x_height);
-            for px in [10.2_f32, 11.0, 11.8, 12.2, 12.8, 13.0, 13.5, 15.0, 18.0, 28.0] {
+            for px in [
+                10.2_f32, 11.0, 11.8, 12.2, 12.8, 13.0, 13.5, 15.0, 18.0, 28.0,
+            ] {
                 let fit = face.pixel_fit(px);
                 let height = face.x_height * px * fit;
                 let at_limit = fit <= MIN_FIT || fit >= MAX_FIT;
