@@ -109,6 +109,16 @@ pub fn run_doctor(ctx: &AppContext) -> i32 {
     if warnings == 0 { EXIT_OK } else { EXIT_ALERT }
 }
 
+/// Returns whether an OpenSSH binary is shipped by the platform's standard OpenSSH client.
+/// Microsoft's Win32-OpenSSH under `%SystemRoot%\System32\OpenSSH` ships `ssh.exe` and
+/// `scp.exe`, but never ships the POSIX `ssh-copy-id` helper.
+fn is_required_openssh_binary(name: &str, flavor: malo_core::paths::OsPathFlavor) -> bool {
+    !matches!(
+        (flavor, name),
+        (malo_core::paths::OsPathFlavor::Windows, "ssh-copy-id")
+    )
+}
+
 #[allow(
     clippy::print_stdout,
     reason = "sortie CLI déterministe de `malo doctor` (binaires système multi-OS)"
@@ -121,19 +131,24 @@ fn check_system_binaries(ctx: &AppContext) -> usize {
 
     // OpenSSH (ssh/scp/ssh-copy-id): trusted system directories only, never user PATH.
     // Linux/macOS: /usr/bin, /bin, /usr/local/bin (+ /opt/homebrew/bin on macOS).
-    // Windows: %SystemRoot%\System32\OpenSSH then %SystemRoot%\System32 (validated root).
+    // Windows: %SystemRoot%\System32\OpenSSH then %SystemRoot%\System32 (validated root);
+    // Win32-OpenSSH does not ship `ssh-copy-id.exe`, so its absence is informational only.
     for name in ["ssh", "scp", "ssh-copy-id"] {
         if let Some(bin) = malo_os::resolve_trusted_system_binary(name) {
             println!(
                 "  [OK] OpenSSH `{name}` : {}",
                 strip_unsafe_display_chars(&bin.display().to_string())
             );
-        } else {
+        } else if is_required_openssh_binary(name, flavor) {
             warnings = warnings.saturating_add(1);
             println!(
                 "  [ALERTE] OpenSSH `{name}` introuvable (répertoires de confiance : {}) : {}",
                 strip_unsafe_display_chars(&trusted_dirs),
                 super::ssh_extra::openssh_install_hint(flavor)
+            );
+        } else {
+            println!(
+                "  [INFO] OpenSSH `{name}` : non fourni par OpenSSH Client Windows (seuls `ssh.exe` et `scp.exe` sont livrés sous %SystemRoot%\\System32\\OpenSSH)"
             );
         }
     }
@@ -537,4 +552,34 @@ fn check_vault_health(ctx: &AppContext) -> usize {
         }
     }
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_required_openssh_binary;
+    use malo_core::paths::OsPathFlavor;
+
+    #[test]
+    fn ssh_copy_id_is_optional_on_windows_and_required_on_unix() {
+        for flavor in [
+            OsPathFlavor::Linux,
+            OsPathFlavor::MacOs,
+            OsPathFlavor::Windows,
+        ] {
+            assert!(is_required_openssh_binary("ssh", flavor));
+            assert!(is_required_openssh_binary("scp", flavor));
+        }
+        assert!(is_required_openssh_binary(
+            "ssh-copy-id",
+            OsPathFlavor::Linux
+        ));
+        assert!(is_required_openssh_binary(
+            "ssh-copy-id",
+            OsPathFlavor::MacOs
+        ));
+        assert!(!is_required_openssh_binary(
+            "ssh-copy-id",
+            OsPathFlavor::Windows
+        ));
+    }
 }
