@@ -1,9 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use malo_core::config::AccessKind;
 use malo_core::error::{MaloError, Result};
@@ -598,7 +598,6 @@ pub enum PollOutcome {
 pub struct FanotifyGuard {
     fd: Arc<OwnedFd>,
     self_pid: u32,
-    popup_pids: Mutex<BTreeSet<u32>>,
 }
 
 impl FanotifyGuard {
@@ -623,20 +622,7 @@ impl FanotifyGuard {
         Ok(Self {
             fd,
             self_pid: std::process::id(),
-            popup_pids: Mutex::new(BTreeSet::new()),
         })
-    }
-
-    pub fn track_popup_pid(&self, pid: u32) {
-        if let Ok(mut set) = self.popup_pids.lock() {
-            set.insert(pid);
-        }
-    }
-
-    pub fn untrack_popup_pid(&self, pid: u32) {
-        if let Ok(mut set) = self.popup_pids.lock() {
-            set.remove(&pid);
-        }
     }
 
     fn open_nofollow_and_stat(
@@ -778,7 +764,7 @@ impl FanotifyGuard {
         let (check_fd, st) = Self::open_verified_mark_fd(path, extra_exclusions)?;
         let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
         let mask = if is_dir {
-            libc::FAN_OPEN_PERM | libc::FAN_EVENT_ON_CHILD
+            libc::FAN_OPEN_PERM | libc::FAN_ONDIR | libc::FAN_EVENT_ON_CHILD
         } else {
             libc::FAN_OPEN_PERM
         };
@@ -815,6 +801,38 @@ impl FanotifyGuard {
     /// Returns an error if `path` is a symlink, forbidden path, pseudo-FS, or `fanotify_mark` fails.
     pub fn mark_mount(&self, path: &Path, extra_exclusions: &[PathBuf]) -> Result<u64> {
         let (check_fd, st) = Self::open_verified_mark_fd(path, extra_exclusions)?;
+        self.mark_verified_mount(&check_fd, path)?;
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "st_dev varie selon l'architecture Linux"
+        )]
+        Ok(st.st_dev as u64)
+    }
+
+    /// Open **all** mount descriptors before marking any of them. Once directory
+    /// opens are covered, reopening a second directory on the same superblock
+    /// would otherwise wait forever for the not-yet-running permission loop.
+    ///
+    /// # Errors
+    /// Rejects an unsafe path, a non-directory, or a failed kernel mark.
+    pub fn mark_mounts(&self, paths: &[PathBuf], exclusions: &[PathBuf]) -> Result<usize> {
+        let mut mounts = BTreeMap::new();
+        for path in paths {
+            let (fd, st) = Self::open_verified_mark_fd(path, exclusions)?;
+            if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                return Err(MaloError::Policy(
+                    "la règle dossier ne cible pas un répertoire".to_owned(),
+                ));
+            }
+            mounts.entry(st.st_dev).or_insert((fd, path));
+        }
+        for (fd, path) in mounts.values() {
+            self.mark_verified_mount(fd, path)?;
+        }
+        Ok(mounts.len())
+    }
+
+    fn mark_verified_mount(&self, check_fd: &OwnedFd, path: &Path) -> Result<()> {
         let flags = libc::FAN_MARK_ADD | libc::FAN_MARK_FILESYSTEM | libc::FAN_MARK_DONT_FOLLOW;
         // SAFETY: `self.fd` and `check_fd` are live non-`O_PATH` descriptors; `pathname == NULL`
         // marks the exact filesystem superblock backing `check_fd` without re-traversing paths.
@@ -822,7 +840,7 @@ impl FanotifyGuard {
             libc::fanotify_mark(
                 self.fd.as_raw_fd(),
                 flags,
-                libc::FAN_OPEN_PERM,
+                libc::FAN_OPEN_PERM | libc::FAN_ONDIR,
                 check_fd.as_raw_fd(),
                 std::ptr::null(),
             )
@@ -836,11 +854,7 @@ impl FanotifyGuard {
                 std::io::Error::last_os_error(),
             ));
         }
-        #[allow(
-            clippy::unnecessary_cast,
-            reason = "st_dev est u64 sur x86_64/aarch64 mais varie selon l'architecture Linux"
-        )]
-        Ok(st.st_dev as u64)
+        Ok(())
     }
 
     /// Polls for a single permission event with timeout (ms), strictly validating metadata headers.
@@ -944,18 +958,6 @@ impl FanotifyGuard {
     #[must_use]
     pub fn is_self(&self, event: &PendingFanotifyEvent) -> bool {
         event.pid == self.self_pid
-    }
-
-    #[must_use]
-    pub fn is_popup(&self, event: &PendingFanotifyEvent) -> bool {
-        self.popup_pids
-            .lock()
-            .is_ok_and(|set| set.contains(&event.pid))
-    }
-
-    #[must_use]
-    pub fn is_self_or_popup(&self, event: &PendingFanotifyEvent) -> bool {
-        self.is_self(event) || self.is_popup(event)
     }
 }
 
@@ -1129,6 +1131,11 @@ fn filter_validated_display_env(
     Ok(out)
 }
 
+fn is_user_session_socket(path: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket() && m.uid() == uid)
+}
+
 fn kill_child_process_group(child: &mut std::process::Child) {
     if let Ok(pgid) = i32::try_from(child.id())
         && pgid > 1
@@ -1197,6 +1204,16 @@ where
     cmd.env("PATH", "/usr/bin:/bin");
     for (key, val) in &safe_display {
         cmd.env(key, val);
+    }
+
+    // Never inherit arbitrary bus addresses from an agent or the root service.
+    // For an official request use the authenticated user's standard session bus.
+    if mode == PopupStdioMode::ApprovalNotify {
+        let uid = drop_ids.map_or_else(crate::current_euid, |(uid, _)| uid);
+        let bus = format!("/run/user/{uid}/bus");
+        if is_user_session_socket(Path::new(&bus), uid) {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={bus}"));
+        }
     }
 
     // Place child in its own process group (`setpgid(0, 0)`) and drop privileges if running as root.

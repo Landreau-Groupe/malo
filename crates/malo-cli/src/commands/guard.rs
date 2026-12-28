@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+mod broker;
+mod request;
+
 use malo_core::audit::AuditCategory;
 use malo_core::config::{AccessKind, DirRule, FileRule};
 use malo_core::error::{MaloError, Result};
@@ -14,6 +18,7 @@ pub fn run_guard(ctx: &mut AppContext, args: &GuardArgs) -> Result<i32> {
         GuardSubcommand::Status => run_status(ctx),
         GuardSubcommand::List => run_list(ctx),
         GuardSubcommand::CheckConfig => run_check_config(ctx),
+        GuardSubcommand::Request { path, reason } => request::run(ctx, path, reason),
         GuardSubcommand::TestRule { path, action } => run_test_rule(ctx, path, *action),
         GuardSubcommand::AddDir {
             path,
@@ -48,14 +53,14 @@ fn run_list(ctx: &AppContext) -> Result<i32> {
         for d in &sys_cfg.guard.protected_dirs {
             println!(
                 "  [système N3 | dossier | {}] {}",
-                if d.strict { "strict" } else { "TTL" },
+                if d.strict { "strict" } else { "standard" },
                 strip_unsafe_display_chars(&d.path)
             );
         }
         for f in &sys_cfg.guard.protected_files {
             println!(
                 "  [système N3 | glob    | {}] {}",
-                if f.strict { "strict" } else { "TTL" },
+                if f.strict { "strict" } else { "standard" },
                 strip_unsafe_display_chars(&f.glob)
             );
         }
@@ -74,7 +79,7 @@ fn run_list(ctx: &AppContext) -> Result<i32> {
         };
         println!(
             "  [dossier | {}] {}{lbl}",
-            if d.strict { "strict" } else { "TTL" },
+            if d.strict { "strict" } else { "standard" },
             strip_unsafe_display_chars(&d.path),
         );
     }
@@ -86,7 +91,7 @@ fn run_list(ctx: &AppContext) -> Result<i32> {
         };
         println!(
             "  [glob    | {}] {}{lbl}",
-            if f.strict { "strict" } else { "TTL" },
+            if f.strict { "strict" } else { "standard" },
             strip_unsafe_display_chars(&f.glob),
         );
     }
@@ -133,7 +138,7 @@ fn run_status(ctx: &AppContext) -> Result<i32> {
         strip_unsafe_display_chars(&sys_shield.summary)
     );
     println!(
-        "Garde activé : {} · timeout : {} s · TTL max : {} s",
+        "Garde activé : {} · timeout : {} s · ancien TTL : {} s (ignoré pour les ouvertures)",
         if ctx.config.guard.enabled {
             "oui"
         } else {
@@ -184,11 +189,18 @@ fn run_test_rule(ctx: &AppContext, path: &std::path::Path, action: AccessArg) ->
         {
             println!(
                 "PROTÉGÉ [SYSTÈME Niveau 3] ({}) · règle : {}",
-                if strict { "strict" } else { "TTL" },
+                if strict { "strict" } else { "standard" },
                 strip_unsafe_display_chars(&rule_label)
             );
+            request::explain(path, kind);
             return Ok(EXIT_ALERT);
         }
+    }
+    #[cfg(target_os = "linux")]
+    if broker::protected(path)? {
+        println!("PROTÉGÉ [SYSTÈME Niveau 3] · ouverture directe refusée");
+        request::explain(path, kind);
+        return Ok(EXIT_ALERT);
     }
     let policy = GuardPolicy::compile(&ctx.config, &ctx.paths.config_dir, &[], ctx.flavor)?;
     match policy.evaluate(path, kind) {
@@ -197,9 +209,10 @@ fn run_test_rule(ctx: &AppContext, path: &std::path::Path, action: AccessArg) ->
         } => {
             println!(
                 "PROTÉGÉ ({}) · règle : {}",
-                if strict { "strict" } else { "TTL" },
+                if strict { "strict" } else { "standard" },
                 strip_unsafe_display_chars(&rule_label)
             );
+            request::explain(path, kind);
             Ok(EXIT_ALERT)
         }
         PolicyDecision::DenyError { reason } => {
@@ -422,7 +435,7 @@ fn run_dry_run(ctx: &AppContext) -> Result<i32> {
         };
         println!(
             "  [dossier   | {}] {}{lbl}",
-            if d.strict { "strict" } else { "TTL" },
+            if d.strict { "strict" } else { "standard" },
             strip_unsafe_display_chars(&d.path),
         );
     }
@@ -434,7 +447,7 @@ fn run_dry_run(ctx: &AppContext) -> Result<i32> {
         };
         println!(
             "  [glob      | {}] {}{lbl}",
-            if f.strict { "strict" } else { "TTL" },
+            if f.strict { "strict" } else { "standard" },
             strip_unsafe_display_chars(&f.glob),
         );
     }
@@ -745,12 +758,10 @@ fn spawn_level3_status_server(
 )]
 fn run_level3_daemon(ctx: &AppContext) -> Result<i32> {
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Instant;
 
     use malo_core::audit::{AuditDecision, AuditRisk};
-    use malo_core::policy::TtlCache;
     use malo_os::linux::{FanotifyGuard, PollOutcome, is_root};
 
     if !is_root() {
@@ -806,8 +817,14 @@ fn run_level3_daemon(ctx: &AppContext) -> Result<i32> {
         rules_count,
     );
 
-    let ttl_cache = Arc::new(Mutex::new(TtlCache::default()));
-    let active_popups = Arc::new(AtomicUsize::new(0));
+    // A broker failure must never turn off the kernel guard. No fallback from a
+    // failed official request to an implicit prompt or to a cached permission.
+    if let Err(err) = broker::start(ctx, Arc::clone(&policy), exe) {
+        eprintln!(
+            "Lecture officielle N3 indisponible (protection maintenue) : {}",
+            crate::context::safe_err(&err)
+        );
+    }
     let mut last_ks_log: Option<Instant> = None;
 
     println!(
@@ -829,218 +846,62 @@ fn run_level3_daemon(ctx: &AppContext) -> Result<i32> {
                 });
             }
             PollOutcome::Event(event) => {
-                dispatch_fanotify_event(
-                    ctx,
-                    &policy,
-                    &guard,
-                    &ttl_cache,
-                    &active_popups,
-                    &audit_tx,
-                    &exe,
-                    &ks,
-                    &mut last_ks_log,
-                    event,
-                );
+                dispatch_fanotify_event(&policy, &guard, &audit_tx, &ks, &mut last_ks_log, event);
             }
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "boucle rapide fanotify évitant les allocations superflues"
-)]
 fn dispatch_fanotify_event(
-    ctx: &AppContext,
     policy: &GuardPolicy,
-    guard: &std::sync::Arc<malo_os::linux::FanotifyGuard>,
-    ttl_cache: &std::sync::Arc<std::sync::Mutex<malo_core::policy::TtlCache>>,
-    active_popups: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    guard: &malo_os::linux::FanotifyGuard,
     audit_tx: &std::sync::mpsc::SyncSender<Level3AuditMsg>,
-    exe: &std::path::Path,
     ks: &KillswitchStatus,
     last_ks_log: &mut Option<std::time::Instant>,
     event: malo_os::linux::PendingFanotifyEvent,
 ) {
     use malo_core::audit::{AuditDecision, AuditRisk};
-    use std::sync::atomic::Ordering;
 
-    const MAX_ACTIVE_POPUPS: usize = 4;
-
-    // ONLY the daemon's own PID bypasses policy evaluation (popup PIDs are untrusted user-space
-    // processes and MUST be evaluated against `Protected` rules!).
-    if guard.is_self(&event) {
+    // No identity guessed from a program name or argv. Only our own threads
+    // (including the credential-dropped reader) and the emergency switch are exempt.
+    if guard.is_self(&event) || killswitch_allows_access(audit_tx, ks, last_ks_log) {
         let _ = event.respond(true);
         return;
     }
-    if killswitch_allows_access(audit_tx, ks, last_ks_log) {
+    let verdict = event
+        .resolved_path
+        .as_deref()
+        .map(|path| policy.evaluate_any_action(path));
+    let Some(detail) = implicit_denial(verdict) else {
         let _ = event.respond(true);
         return;
-    }
-    let Some(ref target_path) = event.resolved_path else {
-        let _ = audit_tx.try_send(Level3AuditMsg {
-            action: "file_access",
-            decision: AuditDecision::Deny,
-            target: "<unresolved-fd>".to_owned(),
-            actor: format!("pid:{}", event.pid),
-            risk: AuditRisk::High,
-            detail: "impossible de résoudre /proc/self/fd (fail-closed)".to_owned(),
-        });
-        let _ = event.respond(false);
-        return;
     };
-    // Fast-path in-memory policy evaluation checking BOTH read & write (since `FAN_OPEN_PERM`
-    // does not expose caller open flags `O_RDONLY`/`O_WRONLY`/`O_RDWR`).
-    let (canonical_key, rule_label, strict) = match policy.evaluate_any_action(target_path) {
-        PolicyDecision::Allow { .. } | PolicyDecision::Excluded { .. } => {
-            let _ = event.respond(true);
-            return;
-        }
-        PolicyDecision::DenyError { reason } => {
-            let _ = audit_tx.try_send(Level3AuditMsg {
-                action: "file_access",
-                decision: AuditDecision::Deny,
-                target: safe_disp(target_path),
-                actor: format!("pid:{}", event.pid),
-                risk: AuditRisk::High,
-                detail: reason,
-            });
-            let _ = event.respond(false);
-            return;
-        }
-        PolicyDecision::Protected {
-            canonical_path,
-            rule_label,
-            strict,
-            ..
-        } => (canonical_path, rule_label, strict),
-    };
-
-    // Never allow a pop-up helper PID (unprivileged, potentially ptraced under yama=0/WSL2) to
-    // access a Protected path, and never spawn a recursive pop-up for it.
-    if guard.is_popup(&event) {
-        let _ = audit_tx.try_send(Level3AuditMsg {
-            action: "popup_protected_access_denied",
-            decision: AuditDecision::Deny,
-            target: safe_disp(target_path),
-            actor: format!("popup_pid:{}", event.pid),
-            risk: AuditRisk::High,
-            detail: "tentative d'accès à une ressource protégée par un processus pop-up refusée"
-                .to_owned(),
-        });
-        let _ = event.respond(false);
-        return;
-    }
-
-    let prev = active_popups.fetch_add(1, Ordering::AcqRel);
-    if prev >= MAX_ACTIVE_POPUPS {
-        active_popups.fetch_sub(1, Ordering::AcqRel);
-        let _ = audit_tx.try_send(Level3AuditMsg {
-            action: "popup_limit_reached",
-            decision: AuditDecision::Deny,
-            target: safe_disp(target_path),
-            actor: format!("pid:{}", event.pid),
-            risk: AuditRisk::High,
-            detail: "plafond de pop-ups concurrents atteint (fail-closed)".to_owned(),
-        });
-        let _ = event.respond(false);
-        return;
-    }
-    spawn_fanotify_worker(
-        ctx,
-        guard,
-        ttl_cache,
-        active_popups,
-        audit_tx,
-        exe,
-        event,
-        canonical_key,
-        rule_label,
-        strict,
-    );
-}
-
-#[cfg(target_os = "linux")]
-struct PopupSlotGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-#[cfg(target_os = "linux")]
-impl Drop for PopupSlotGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "worker isolé fanotify évitant tout deadlock de la boucle poll_next"
-)]
-fn spawn_fanotify_worker(
-    ctx: &AppContext,
-    guard: &std::sync::Arc<malo_os::linux::FanotifyGuard>,
-    ttl_cache: &std::sync::Arc<std::sync::Mutex<malo_core::policy::TtlCache>>,
-    active_popups: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    audit_tx: &std::sync::mpsc::SyncSender<Level3AuditMsg>,
-    exe: &std::path::Path,
-    event: malo_os::linux::PendingFanotifyEvent,
-    canonical_key: String,
-    rule_label: String,
-    strict: bool,
-) {
-    use malo_core::audit::{AuditDecision, AuditRisk};
-    use std::sync::Arc;
-
-    let worker_guard = Arc::clone(guard);
-    let worker_cache = Arc::clone(ttl_cache);
-    let slot_guard = PopupSlotGuard(Arc::clone(active_popups));
-    let worker_exe = exe.to_path_buf();
-    let worker_audit_file = ctx.paths.audit_file.clone();
-    let worker_anchor_file = ctx.paths.audit_anchor_file.clone();
-    let worker_timeout = ctx.config.guard.timeout_seconds;
-    let worker_ttl = ctx.config.guard.allow_ttl_seconds;
-    let worker_notify_before_popup = ctx.config.guard.notify_before_popup;
-    let audit_tx_worker = audit_tx.clone();
-    let fallback_target = event
+    let target = event
         .resolved_path
         .as_deref()
         .map_or_else(|| "<unresolved-fd>".to_owned(), safe_disp);
-    let fallback_pid = event.pid;
+    let pid = event.pid;
+    // FAN_DENY has no text payload. Release the caller before queuing the
+    // explanation: a full log queue must never block an open or launch a GUI.
+    let _ = event.respond(false);
+    let _ = audit_tx.try_send(Level3AuditMsg {
+        action: "file_access",
+        decision: AuditDecision::Deny,
+        target,
+        actor: format!("pid:{pid}"),
+        risk: AuditRisk::High,
+        detail,
+    });
+}
 
-    // Never panic on thread spawn failure (`panic = "abort"` would close fanotify_fd and fail-open!).
-    let spawn_res = std::thread::Builder::new()
-        .name("malo-fanotify-worker".to_owned())
-        .spawn(move || {
-            let _slot = slot_guard;
-            handle_fanotify_worker(
-                &worker_audit_file,
-                &worker_anchor_file,
-                worker_timeout,
-                worker_ttl,
-                worker_notify_before_popup,
-                &worker_guard,
-                &worker_cache,
-                &audit_tx_worker,
-                &worker_exe,
-                event,
-                &canonical_key,
-                &rule_label,
-                strict,
-            );
-        });
-    if let Err(err) = spawn_res {
-        // `event` was moved into the closure and dropped on `Err`, sending `FAN_DENY` via Drop!
-        let _ = audit_tx.try_send(Level3AuditMsg {
-            action: "worker_spawn_failed",
-            decision: AuditDecision::Deny,
-            target: fallback_target,
-            actor: format!("pid:{fallback_pid}"),
-            risk: AuditRisk::High,
-            detail: format!(
-                "échec création thread worker fanotify (refus fail-closed) : {}",
-                strip_unsafe_display_chars(&err.to_string())
-            ),
-        });
+#[cfg(target_os = "linux")]
+fn implicit_denial(verdict: Option<PolicyDecision>) -> Option<String> {
+    match verdict {
+        Some(PolicyDecision::Allow { .. } | PolicyDecision::Excluded { .. }) => None,
+        Some(PolicyDecision::Protected { .. }) => Some(request::INSTRUCTIONS.to_owned()),
+        Some(PolicyDecision::DenyError { reason }) => Some(reason),
+        None => Some("chemin de l'ouverture impossible à résoudre (fail-closed)".to_owned()),
     }
 }
 
@@ -1050,10 +911,9 @@ fn mark_configured_mounts(
     guard: &malo_os::linux::FanotifyGuard,
     runtime_exclusions: &[std::path::PathBuf],
 ) -> Result<usize> {
-    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
-    let mut marked_devs = BTreeSet::new();
+    let mut paths = Vec::new();
     for dir_rule in &ctx.config.guard.protected_dirs {
         let candidate = PathBuf::from(&dir_rule.path);
         let resolved = if candidate.is_absolute() {
@@ -1067,117 +927,9 @@ fn mark_configured_mounts(
         if meta.file_type().is_symlink() {
             return Err(MaloError::SymlinkRejected(resolved));
         }
-        let dev = guard.mark_mount(&resolved, runtime_exclusions)?;
-        marked_devs.insert(dev);
+        paths.push(resolved);
     }
-    Ok(marked_devs.len())
-}
-
-#[cfg(target_os = "linux")]
-#[allow(
-    clippy::too_many_arguments,
-    clippy::print_stderr,
-    reason = "worker isolé fanotify évitant tout deadlock de la boucle poll_next"
-)]
-fn handle_fanotify_worker(
-    audit_file: &std::path::Path,
-    anchor_file: &std::path::Path,
-    timeout_seconds: u64,
-    allow_ttl_seconds: u64,
-    notify_before_popup: bool,
-    guard: &malo_os::linux::FanotifyGuard,
-    ttl_cache: &std::sync::Mutex<malo_core::policy::TtlCache>,
-    audit_tx: &std::sync::mpsc::SyncSender<Level3AuditMsg>,
-    exe: &std::path::Path,
-    event: malo_os::linux::PendingFanotifyEvent,
-    canonical_key: &str,
-    rule_label: &str,
-    strict: bool,
-) {
-    use malo_core::audit::{AuditDecision, AuditEventInput, AuditRisk};
-    use malo_os::fs_safe::append_audit_entry;
-
-    use crate::context::safe_err;
-
-    let Some(ref target_path) = event.resolved_path else {
-        let _ = event.respond(false);
-        return;
-    };
-
-    let proc_info = malo_os::read_process_info(event.pid);
-    let (Some(caller_uid), Some(target_group)) = (
-        proc_info.uid.filter(|&u| u > 0),
-        proc_info.gid.filter(|&g| g > 0),
-    ) else {
-        let _ = audit_tx.try_send(Level3AuditMsg {
-            action: "file_access",
-            decision: AuditDecision::Deny,
-            target: safe_disp(target_path),
-            actor: format!("pid:{}", proc_info.pid),
-            risk: AuditRisk::High,
-            detail: "processus appelant root ou UID/GID non résolu : refus fail-closed".to_owned(),
-        });
-        let _ = event.respond(false);
-        return;
-    };
-    let cache_actor = format!("uid:{caller_uid}");
-    if !strict
-        && ttl_cache
-            .lock()
-            .is_ok_and(|mut c| c.is_allowed(&cache_actor, canonical_key, event.access))
-    {
-        let _ = event.respond(true);
-        return;
-    }
-
-    let (mut allow, reason) = prompt_fanotify_approval(
-        timeout_seconds,
-        allow_ttl_seconds,
-        notify_before_popup,
-        guard,
-        exe,
-        &proc_info,
-        caller_uid,
-        target_group,
-        target_path,
-        event.access,
-        rule_label,
-        strict,
-    );
-    let audit_res = append_audit_entry(
-        audit_file,
-        anchor_file,
-        &AuditEventInput {
-            category: AuditCategory::Guard,
-            action: "file_access",
-            decision: if allow {
-                AuditDecision::Allow
-            } else {
-                AuditDecision::Deny
-            },
-            target: &safe_disp(target_path),
-            actor: &format!("pid:{}", proc_info.pid),
-            risk: AuditRisk::High,
-            detail: &reason,
-        },
-    );
-    match audit_res {
-        Ok(_) if allow && !strict && allow_ttl_seconds > 0 => {
-            // Only populate TTL cache after mandatory audit entry succeeded.
-            if let Ok(mut c) = ttl_cache.lock() {
-                c.record_allow(&cache_actor, canonical_key, event.access, allow_ttl_seconds);
-            }
-        }
-        Ok(_) => {}
-        Err(err) => {
-            eprintln!("ALERTE audit fanotify : {}", safe_err(&err));
-            if allow {
-                // Fail-closed: never allow protected access if mandatory audit fails.
-                allow = false;
-            }
-        }
-    }
-    let _ = event.respond(allow);
+    guard.mark_mounts(&paths, runtime_exclusions)
 }
 
 #[cfg(target_os = "linux")]
@@ -1239,99 +991,57 @@ fn killswitch_allows_access(
     }
 }
 
-#[cfg(target_os = "linux")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "paramètres d'approbation fanotify passés explicitement"
-)]
-fn prompt_fanotify_approval(
-    timeout_seconds: u64,
-    allow_ttl_seconds: u64,
-    notify_before_popup: bool,
-    guard: &malo_os::linux::FanotifyGuard,
-    exe: &std::path::Path,
-    proc_info: &malo_os::ProcessInfo,
-    caller_uid: u32,
-    target_group: u32,
-    target_path: &std::path::Path,
-    access: AccessKind,
-    rule_label: &str,
-    strict: bool,
-) -> (bool, String) {
-    use malo_core::ipc_proto::{
-        ApprovalDecision, ApprovalKind, ApprovalRequest, IPC_PROTOCOL_VERSION, IpcMessage,
-        encode_frame,
+#[cfg(all(test, unix))]
+#[test]
+fn level2_private_status_and_reload_even_when_system_overlay_is_installed()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use malo_core::ipc_proto::{IPC_PROTOCOL_VERSION as V, IpcMessage};
+    use malo_os::fs_safe::write_atomic_nofollow;
+    use std::time::Duration;
+    let tmp = tempfile::tempdir()?;
+    let cfg = tmp.path().canonicalize()?.join("local/malo.toml");
+    let mut config = malo_core::MaloConfig {
+        security_level: SecurityLevel::Hardened,
+        ..Default::default()
     };
-    use malo_core::ssh::RiskLevel;
-    use malo_os::linux::{PopupStdioMode, extract_safe_display_env, spawn_popup_mode_stdio};
-
-    let Ok(nonce) = malo_os::generate_nonce_hex() else {
-        return (false, "échec CSPRNG nonce (fail-closed)".to_owned());
-    };
-    let short_nonce = nonce.get(..8).unwrap_or(&nonce);
-    let ttl_secs = if strict { 0 } else { allow_ttl_seconds };
-    let req = ApprovalRequest {
-        version: IPC_PROTOCOL_VERSION,
-        id: format!("guard-{short_nonce}-{}", malo_core::time::now_epoch_secs()),
-        nonce,
-        kind: ApprovalKind::FileAccess,
-        target: safe_disp(target_path),
-        action: access.as_str().to_owned(),
-        risk: RiskLevel::Dangereux,
-        caller_pid: proc_info.pid,
-        caller_ppid: proc_info.ppid,
-        caller_cmd_untrusted: proc_info.cmdline_untrusted.clone(),
-        reason_unverified: format!("règle : {}", strip_unsafe_display_chars(rule_label)),
-        timeout_seconds,
-        allow_ttl_seconds: ttl_secs,
-        commands: Vec::new(),
-    };
-    let Ok(frame) = encode_frame(&IpcMessage::ApprovalRequest(Box::new(req.clone()))) else {
-        return (
-            false,
-            "échec encodage trame pop-up (fail-closed)".to_owned(),
-        );
-    };
-    let caller_env = extract_safe_display_env(proc_info.pid, caller_uid);
-    let env_refs: Vec<(&str, &str)> = caller_env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let mode = if notify_before_popup {
-        PopupStdioMode::ApprovalNotify
-    } else {
-        PopupStdioMode::Approval
-    };
-    let resp = spawn_popup_mode_stdio(
-        exe,
-        mode,
-        Some((caller_uid, target_group)),
-        &env_refs,
-        &frame,
-        req.timeout_seconds,
-        |pid, add| {
-            if add {
-                guard.track_popup_pid(pid);
-            } else {
-                guard.untrack_popup_pid(pid);
-            }
-        },
-    )
-    .ok()
-    .map(|bytes| malo_ipc::validate_anonymous_approval_reply(&req, &bytes));
-
-    let allow = matches!(
-        resp.as_ref().map(|r| r.decision),
-        Some(ApprovalDecision::AllowOnce)
-    ) || matches!(
-        resp.as_ref().map(|r| r.decision),
-        Some(ApprovalDecision::AllowTtl) if !strict && ttl_secs > 0
+    write_atomic_nofollow(&cfg, &config.to_toml_string()?, false)?;
+    let mut ctx = AppContext::load(false, Some(&cfg))?;
+    let addr = ctx.paths.socket_file.clone();
+    let worker = std::thread::spawn(move || run_level2_ipc_daemon(&mut ctx, Some(4)));
+    for _ in 0..200 {
+        if addr.exists() || worker.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let send = |msg| malo_ipc::send_control_request(&addr, &msg);
+    assert!(matches!(
+        send(IpcMessage::Ping { version: V })?,
+        IpcMessage::Pong {
+            security_level: SecurityLevel::Hardened,
+            ..
+        }
+    ));
+    assert!(
+        matches!(send(IpcMessage::StatusRequest { version: V })?, IpcMessage::StatusResponse { rules_count, .. } if rules_count == config.guard.protected_files.len())
     );
-    let reason = resp.as_ref().map_or_else(
-        || "pop-up indisponible (fail-closed)".to_owned(),
-        |r| r.human_reason.clone(),
+    config.guard.protected_files.clear();
+    write_atomic_nofollow(&cfg, &config.to_toml_string()?, false)?;
+    assert!(matches!(
+        send(IpcMessage::ReloadConfig { version: V })?,
+        IpcMessage::Ack { ok: true, .. }
+    ));
+    assert!(matches!(
+        send(IpcMessage::StatusRequest { version: V })?,
+        IpcMessage::StatusResponse { rules_count: 0, .. }
+    ));
+    assert_eq!(
+        worker
+            .join()
+            .map_err(|_| std::io::Error::other("démon N2 interrompu"))??,
+        EXIT_OK
     );
-    (allow, reason)
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -16,6 +16,7 @@ Thumbs.db
 .audit.lock
 .vault.lock
 .vault.key.lock
+ssh-grants/
 .malo-portable
 *.glb
 vault.key

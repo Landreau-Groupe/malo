@@ -12,8 +12,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-# Le code source original est sous MIT OR Apache-2.0.
-# Le binaire final lié à Slint est distribué conformément à LicenseRef-Slint-Royalty-free-2.0.
+# Code original sous MIT OR Apache-2.0 (binaire final 100 % MIT OR Apache-2.0).
 license = "MIT OR Apache-2.0"
 authors = ["Malo Contributors"]
 
@@ -40,27 +39,26 @@ clap = { version = "4.6.10", default-features = false, features = [
     "usage",
     "error-context",
 ] }
-# Renderer logiciel unique : empreinte réduite, zéro dépendance OpenGL/GPU (WSL2/VM).
-slint = { version = "1.19.1", default-features = false, features = [
+# Moteur 3D spatial natif (wgpu + winit + glyphes ab_glyph) : 100 % local, 0 réseau, 0 WebView.
+wgpu = { version = "30.0.2", default-features = false, features = [
     "std",
-    "backend-default",
-    "renderer-software",
-    "accessibility",
-    "compat-1-2",
+    "parking_lot",
+    "dx12",
+    "metal",
+    "gles",
+    "vulkan",
+    "wgsl",
 ] }
-slint-build = "1.19.1"
-# Dépendances déjà présentes dans Cargo.lock (transitives Slint) réutilisées pour le fallback
-# Wayland natif sous Linux/WSL2 lorsque `libxkbcommon-x11.so.0` n'est pas installé.
 winit = { version = "0.30.13", default-features = false, features = [
     "wayland",
     "wayland-dlopen",
-    "wayland-csd-adwaita",
+    "x11",
     "rwh_06",
 ] }
-softbuffer = { version = "0.4.8", default-features = false, features = [
-    "wayland",
-    "wayland-dlopen",
-] }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+ab_glyph = "0.2.33"
+png = "0.18.1"
+arboard = { version = "3.7.0", default-features = false }
 raw-window-handle = "0.6.2"
 smithay-clipboard = "0.7.3"
 # Dépendances plateforme : à déclarer uniquement sous [target.'cfg(...)'.dependencies].

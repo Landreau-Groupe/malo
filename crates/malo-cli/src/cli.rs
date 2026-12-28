@@ -8,6 +8,7 @@ Guide express pour agents IA (autonome en un seul appel) :
        malo ssh host list            Lister les hôtes SSH déclarés (alias, profils, tags)
        malo vault list               Lister les secrets disponibles (noms/variables, jamais les valeurs)
        malo status                   Vérifier le niveau actif et l'état de l'audit
+       malo guard test-rule <chemin-absolu> read   Vérifier la protection avant de lire
 
   2. Exécuter des actions encadrées (toujours indiquer -m / --reason clair) :
        malo ssh exec --host <alias|#tag> -m \"<pourquoi>\" -- <cmd>
@@ -15,6 +16,7 @@ Guide express pour agents IA (autonome en un seul appel) :
        malo vault exec --secret <nom>[=<VAR>] -m \"<pourquoi>\" -- <cmd>
        malo vault request --name <nom> -m \"<pourquoi>\"
        malo sudo exec -m \"<pourquoi>\" -- <cmd>   (opt-in désactivé par défaut ; fenêtre critique rouge, 0 TTL)
+       malo guard request <fichier-absolu> -m \"<pourquoi>\"   Lecture unique après accord
        malo check --staged
 
   3. Ressource manquante (hôte SSH ou secret absent) :
@@ -158,6 +160,11 @@ pub struct SshArgs {
 pub enum SshSubcommand {
     /// Ajoute, liste, affiche, modifie, importe, exporte ou demande l'enregistrement d'hôtes SSH.
     Host(SshHostArgs),
+    /// Lister ou révoquer les accords dev (création uniquement par consentement dans la fenêtre).
+    Grants {
+        #[command(subcommand)]
+        action: GrantAction,
+    },
     /// Filtre puis soumet à approbation humaine un lot borné de commandes SSH (alias, préfixe ou `#tag,alias`).
     Exec(SshExecArgs),
     /// Ouvre une session SSH interactive vers un hôte déclaré après approbation humaine.
@@ -176,6 +183,15 @@ pub enum SshSubcommand {
         #[arg(short = 'n', long, default_value_t = 30)]
         lines: usize,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GrantAction {
+    /// Afficher les accords, sans argument sensible ni requête SQL.
+    #[command(alias = "ls")]
+    List,
+    /// Révoquer définitivement l'accord de cet identifiant complet.
+    Revoke { id: String },
 }
 
 #[derive(Debug, Args)]
@@ -494,6 +510,15 @@ pub enum GuardSubcommand {
         #[arg(value_enum)]
         action: AccessArg,
     },
+    /// Demande officielle de lecture unique d'un fichier protégé (pas d'accès au dossier).
+    /// Notification et accord obligatoires ; seul le contenu approuvé va sur stdout.
+    Request {
+        /// Chemin absolu d'un fichier ordinaire, sans lien, de 1 Mio au maximum.
+        path: PathBuf,
+        /// Pourquoi cette lecture est-elle nécessaire ? (visible par l'opérateur)
+        #[arg(short = 'm', long, value_name = "MOTIF")]
+        reason: String,
+    },
     /// Ajoute un dossier protégé centralisé (`strict = true` par défaut ; chemin absolu recommandé).
     AddDir {
         /// Chemin du dossier à protéger.
@@ -501,7 +526,7 @@ pub enum GuardSubcommand {
         /// Libellé descriptif optionnel affiché dans les pop-ups.
         #[arg(long, default_value = "")]
         label: String,
-        /// Autorise la mise en cache TTL temporaire pour cette règle.
+        /// Option historique : permet les exclusions utilisateur, sans autorisation temporaire.
         #[arg(long)]
         allow_ttl: bool,
     },
@@ -517,7 +542,7 @@ pub enum GuardSubcommand {
         /// Libellé descriptif optionnel affiché dans les pop-ups.
         #[arg(long, default_value = "")]
         label: String,
-        /// Autorise la mise en cache TTL temporaire pour cette règle.
+        /// Option historique : permet les exclusions utilisateur, sans autorisation temporaire.
         #[arg(long)]
         allow_ttl: bool,
     },

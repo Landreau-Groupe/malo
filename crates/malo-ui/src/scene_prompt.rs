@@ -1,0 +1,1824 @@
+//! Autonomous 3D prompt objects for Malo — Direction C « Chambre Holographique ».
+//!
+//! 1. **Critical Quarantine Capsule** (`ProdSshExec`, `RawSshExec`, `SudoExec`, `DevSqlRead`):
+//!    Pixel-synchronized 3D spherical double-shell optical glass chamber clasped by two curved
+//!    titanium-and-coral hydraulic C-clamp rails, 4 mechanically anchored corner struts & pivot
+//!    bolts, a vertical graduated cylindrical glass countdown crown (`180 s`), seamless circular
+//!    frosted optical glass interior (zero rectangular slab!), carved command trough, visionOS
+//!    metallic-knob tactile switches, and sculpted matte-coral `Refuser (défaut)`.
+//! 2. **Normal Approval Lens** (`FileAccess` read-only, `DevSshRead`, `SshExec`, `VaultExec`):
+//!    Calm open frosted optical glass lens with a single slender glacier-silver perimeter bezel
+//!    and clean top countdown crown — NO containment jaws, NO intersecting rings!
+//! 3. **Secret Prompt Orb** (`SecretPromptScene`):
+//!    Brilliant-cut crystal diamond cradled in titanium petals above a frosted blind-entry deck.
+//! 4. **SSH Host Registration Deck** (`SshHostPromptScene`):
+//!    Glass-domed 3D SSH server capsule whose volumetric shield reacts live to `dev`/`staging`/`prod`.
+
+use std::f32::consts::{FRAC_PI_2, PI};
+use std::time::{Duration, Instant};
+
+use malo_core::config::{Environment, build_ssh_target_from_parts, validate_ssh_identity_file};
+use malo_core::ipc_proto::{
+    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalResponse, IPC_PROTOCOL_VERSION,
+    SecretPromptDecision, SecretPromptRequest, SecretPromptResponse, SshHostPromptDecision,
+    SshHostPromptRequest, SshHostPromptResponse,
+};
+use malo_core::sanitize::{strip_unsafe_display_chars, truncate_utf8};
+use malo_core::vault::validate_secret_value;
+use zeroize::Zeroizing;
+
+use crate::engine::math::{Mat4, Vec3, hex_linear, smooth_lerp};
+use crate::engine::renderer::{DrawCall, HudBatch, MeshId};
+use crate::engine::text::{FontStyle, TextEngine};
+use crate::ui_canvas::{Rect, UiFrame, UiInput, palette, rgba_hex};
+
+const ANTI_REFLEX_MS: u64 = 500;
+const MAX_REASON_BYTES: usize = 512;
+const PROMPT_FOV_Y: f32 = 0.68;
+const PROMPT_CAM_Z: f32 = 6.6;
+
+fn risk_badge_label(req: &ApprovalRequest) -> &'static str {
+    match req.kind {
+        ApprovalKind::ProdSshExec => "PROD — CRITIQUE",
+        ApprovalKind::DevSqlRead => "SQL — CRITIQUE",
+        ApprovalKind::RawSshExec => "RAW — CRITIQUE",
+        ApprovalKind::SudoExec => "SUDO — CRITIQUE",
+        _ => req.risk.label_fr(),
+    }
+}
+
+fn action_label_fr(action: &str) -> &str {
+    match action {
+        "read" => "lecture unique",
+        "write" => "écriture",
+        "ssh_exec" => "exécution SSH",
+        "sudo_exec" => "sudo local",
+        "injection_aveugle" => "injection aveugle",
+        other => other,
+    }
+}
+
+fn title_for(req: &ApprovalRequest) -> &'static str {
+    match req.kind {
+        ApprovalKind::FileAccess if req.action == "read" && req.allow_ttl_seconds == 0 => {
+            "Lecture unique d’un fichier"
+        }
+        ApprovalKind::FileAccess => "Accès fichier protégé",
+        ApprovalKind::DevSshRead => "Exécution SSH · Dev",
+        ApprovalKind::DevSqlRead => "MariaDB · Dev",
+        ApprovalKind::SshExec => "Exécution SSH distante",
+        ApprovalKind::ProdSshExec => "Exécution PRODUCTION",
+        ApprovalKind::RawSshExec => "SSH avancé hors filtre",
+        ApprovalKind::SudoExec => "Élévation sudo locale",
+        ApprovalKind::SshOp => "Opération SSH distante",
+        ApprovalKind::VaultExec => "Injection aveugle de secret",
+    }
+}
+
+pub fn format_ttl_label(ttl_seconds: u64) -> String {
+    if ttl_seconds == 0 {
+        return String::new();
+    }
+    let m = ttl_seconds / 60;
+    let s = ttl_seconds % 60;
+    if m == 0 {
+        format!("Autoriser {s} s")
+    } else if s == 0 {
+        format!("Autoriser {m} min")
+    } else {
+        format!("Autoriser {m} min {s} s")
+    }
+}
+
+/// Shared pixel↔world layout ensuring exact 3D↔2D alignment across all window sizes (`560×500`..`760×720+`).
+#[derive(Clone, Copy)]
+struct CapsuleGeom {
+    cx: f32,
+    cy: f32,
+    radius_px: f32,
+    crown_cy: f32,
+    crown_h_px: f32,
+    btn_y: f32,
+    btn_h: f32,
+    refusal_y: f32,
+    refusal_h: f32,
+    compact: bool,
+}
+
+impl CapsuleGeom {
+    fn compute(width: f32, height: f32, is_critical: bool) -> Self {
+        let compact = height < 560.0 || width < 620.0;
+        let refusal_h = if compact { 26.0 } else { 30.0 };
+        let refusal_y = height - refusal_h - if compact { 10.0 } else { 14.0 };
+        let btn_h = if compact { 36.0 } else { 42.0 };
+        let btn_y = refusal_y - btn_h - if compact { 8.0 } else { 12.0 };
+
+        let crown_h_px = if compact { 42.0 } else { 56.0 };
+        let top_margin = if compact { 54.0 } else { 76.0 };
+        let bot_limit = btn_y - if compact { 8.0 } else { 12.0 };
+        let avail_h = (bot_limit - top_margin).max(240.0);
+
+        let max_r_w = if is_critical {
+            (width - if compact { 112.0 } else { 168.0 }) * 0.5
+        } else {
+            (width - 80.0) * 0.5
+        };
+        let radius_px = (avail_h * 0.5).min(max_r_w).clamp(155.0, 248.0);
+        let cy = top_margin + avail_h * 0.5;
+        let crown_cy = (cy - radius_px - crown_h_px * 0.22).max(28.0);
+
+        Self {
+            cx: width * 0.5,
+            cy,
+            radius_px,
+            crown_cy,
+            crown_h_px,
+            btn_y,
+            btn_h,
+            refusal_y,
+            refusal_h,
+            compact,
+        }
+    }
+
+    fn px_to_world(height: f32) -> f32 {
+        let world_half_h = PROMPT_CAM_Z * (PROMPT_FOV_Y * 0.5).tan();
+        (2.0 * world_half_h) / height.max(1.0)
+    }
+
+    fn world_center(self, width: f32, height: f32) -> (Vec3, f32) {
+        let s = Self::px_to_world(height);
+        let wx = (self.cx - width * 0.5) * s;
+        let wy = (height * 0.5 - self.cy) * s;
+        (Vec3::new(wx, wy, 0.0), self.radius_px * s)
+    }
+}
+
+pub struct ApprovalScene {
+    pub req: ApprovalRequest,
+    pub started_at: Instant,
+    pub is_critical: bool,
+    pub allow_unlocked: bool,
+    pub critical_ack: bool,
+    pub remember_dev: bool,
+    pub refusal_reason: String,
+    pub scroll_y: f32,
+    pub max_scroll: f32,
+    pub focused: Option<&'static str>,
+    pub decision: Option<ApprovalResponse>,
+    jaw_open_anim: f32,
+    pub tab_order: Vec<&'static str>,
+    pub active_input: Option<&'static str>,
+    pub last_clicked_cursor: Option<usize>,
+}
+
+impl ApprovalScene {
+    #[must_use]
+    pub fn new(req: ApprovalRequest) -> Self {
+        let is_critical = req.kind.is_critical();
+        Self {
+            req,
+            started_at: Instant::now(),
+            is_critical,
+            allow_unlocked: false,
+            critical_ack: false,
+            remember_dev: false,
+            refusal_reason: String::new(),
+            scroll_y: 0.0,
+            max_scroll: 0.0,
+            focused: Some("btn_deny"),
+            decision: None,
+            jaw_open_anim: 0.0,
+            tab_order: Vec::new(),
+            active_input: None,
+            last_clicked_cursor: None,
+        }
+    }
+
+    pub fn tick(&mut self, dt: f32) -> (f32, u64) {
+        let elapsed = self.started_at.elapsed();
+        if elapsed >= Duration::from_millis(ANTI_REFLEX_MS) {
+            self.allow_unlocked = true;
+        }
+        let total = Duration::from_secs(self.req.timeout_seconds.max(1));
+        let rem = total.saturating_sub(elapsed);
+        let ratio = (rem.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0);
+        let secs = rem
+            .as_secs()
+            .saturating_add(u64::from(rem.subsec_nanos() > 0));
+        if rem.is_zero() && self.decision.is_none() {
+            self.finish_deny("délai d'approbation expiré (fail-closed)");
+        }
+        let target_open = if self.critical_ack { 1.0 } else { 0.0 };
+        self.jaw_open_anim = smooth_lerp(self.jaw_open_anim, target_open, 7.0, dt);
+        (ratio, secs)
+    }
+
+    pub fn finish_deny(&mut self, reason: &str) {
+        if self.decision.is_some() {
+            return;
+        }
+        let r = if reason.is_empty() {
+            self.refusal_reason.as_str()
+        } else {
+            reason
+        };
+        self.decision = Some(ApprovalResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: self.req.id.clone(),
+            nonce: self.req.nonce.clone(),
+            decision: ApprovalDecision::Deny,
+            human_reason: truncate_utf8(&strip_unsafe_display_chars(r), MAX_REASON_BYTES),
+        });
+    }
+
+    pub fn finish_allow(&mut self, ttl: bool) {
+        if self.decision.is_some() || !self.allow_unlocked {
+            return;
+        }
+        if self.is_critical && !self.critical_ack {
+            return;
+        }
+        let dec = if ttl
+            && !self.is_critical
+            && self.req.allow_ttl_seconds > 0
+            && !self.req.can_remember_dev()
+        {
+            ApprovalDecision::AllowTtl
+        } else if self.req.can_remember_dev() && self.remember_dev {
+            ApprovalDecision::RememberDev
+        } else {
+            ApprovalDecision::AllowOnce
+        };
+        self.decision = Some(ApprovalResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: self.req.id.clone(),
+            nonce: self.req.nonce.clone(),
+            decision: dec,
+            human_reason: String::new(),
+        });
+    }
+
+    pub fn active_text_mut(&mut self) -> Option<&mut String> {
+        if self.focused == Some("input_refusal") {
+            Some(&mut self.refusal_reason)
+        } else {
+            None
+        }
+    }
+
+    pub fn build_3d(
+        &self,
+        time_secs: f32,
+        ratio: f32,
+        width: f32,
+        height: f32,
+    ) -> (Vec<DrawCall>, Vec3, Mat4, f32) {
+        let mut draws = Vec::with_capacity(32);
+        let cam_pos = Vec3::new(0.0, 0.0, PROMPT_CAM_Z);
+        let view = Mat4::look_at(cam_pos, Vec3::ZERO, Vec3::UP);
+        let aspect = (width / height.max(1.0)).max(0.5);
+        let vp = Mat4::perspective(PROMPT_FOV_Y, aspect, 0.1, 60.0).mul(view);
+
+        let geom = CapsuleGeom::compute(width, height, self.is_critical);
+        let (center, r_w) = geom.world_center(width, height);
+        let px_w = CapsuleGeom::px_to_world(height);
+        let crown_wy = (height * 0.5 - geom.crown_cy) * px_w;
+
+        let brushed_titanium = hex_linear(0xB8CCDE);
+        let cool_silver = hex_linear(0xD4E2EE);
+        let dark_titanium = hex_linear(0x263446);
+        let coral_copper = hex_linear(0xC65B4E);
+        let coral_glow = hex_linear(0xE86C5C);
+        let cyan = hex_linear(0x67D9F4);
+        let glacier = hex_linear(0xE4F7FF);
+        let accent = if self.is_critical { coral_glow } else { cyan };
+
+        let breath = (time_secs * 1.1).sin() * 0.010;
+
+        // Soft behind-capsule atmospheric energy pool
+        let pool_m = Mat4::translate(Vec3::new(center.x, center.y, -2.2))
+            .mul(Mat4::rotate_x(FRAC_PI_2))
+            .mul(Mat4::scale(Vec3::new(r_w * 3.0, 1.0, r_w * 3.0)));
+        draws.push(DrawCall::pool(
+            pool_m,
+            accent,
+            if self.is_critical { 0.34 } else { 0.24 },
+            0.30,
+        ));
+
+        if self.is_critical {
+            // ── 1. DOUBLE-SHELL THICK REFRACTIVE OPTICAL GLASS SPHERE ──────────────
+            let inner_d = r_w * 1.92;
+            draws.push(
+                DrawCall::thick_glass(
+                    MeshId::Sphere,
+                    Mat4::translate(Vec3::new(center.x, center.y + breath, -0.22))
+                        .mul(Mat4::scale(Vec3::new(inner_d, inner_d, inner_d * 0.44))),
+                    hex_linear(0x0A1422),
+                    0.20,
+                    coral_glow,
+                    0.90,
+                )
+                .with_sort_bias(1.4),
+            );
+            let outer_d = r_w * 2.04;
+            draws.push(
+                DrawCall::thick_glass(
+                    MeshId::Sphere,
+                    Mat4::translate(Vec3::new(center.x, center.y + breath, -0.02))
+                        .mul(Mat4::scale(Vec3::new(outer_d, outer_d, outer_d * 0.50))),
+                    hex_linear(0x102033),
+                    0.15,
+                    glacier,
+                    0.85,
+                )
+                .with_sort_bias(0.5),
+            );
+
+            // Crisp outer equatorial glass wall catch-light ring
+            draws.push(
+                DrawCall::additive_emissive(
+                    MeshId::TorusThin,
+                    Mat4::translate(Vec3::new(center.x, center.y + breath, 0.03))
+                        .mul(Mat4::scale(Vec3::new(r_w * 1.01, r_w * 1.01, 1.0))),
+                    glacier,
+                    0.68,
+                    0.50,
+                )
+                .with_sort_bias(0.2),
+            );
+
+            // ── 2. HEAVY AEROSPACE TITANIUM & SATIN COPPER-CORAL C-CLAMP JAWS + SHOULDERS ──
+            let tighten = (1.0 - ratio) * 0.028;
+            let open_spread = self.jaw_open_anim * 0.085;
+            let jaw_r = r_w * (1.145 - tighten + open_spread);
+
+            for (rot_z, side_sign) in [(0.0_f32, 1.0_f32), (PI, -1.0_f32)] {
+                let shift_x = side_sign * open_spread * r_w * 0.35;
+                // Outer machined bright brushed-titanium C-clamp structural rail
+                let jm = Mat4::translate(Vec3::new(center.x + shift_x, center.y, 0.02))
+                    .mul(Mat4::rotate_z(rot_z))
+                    .mul(Mat4::scale(Vec3::new(jaw_r, jaw_r, r_w * 0.62)));
+                draws.push(
+                    DrawCall::pbr(MeshId::JawClampArc, jm, cool_silver, 0.90, 0.22)
+                        .with_emissive_tint(coral_copper, 0.03),
+                );
+                // Rich satin anodized rose-copper outer & inner bevel channels (metallic IBL, NOT neon!)
+                let outer_coral_m = Mat4::translate(Vec3::new(center.x + shift_x, center.y, 0.045))
+                    .mul(Mat4::rotate_z(rot_z))
+                    .mul(Mat4::scale(Vec3::new(
+                        jaw_r * 1.016,
+                        jaw_r * 1.016,
+                        r_w * 0.30,
+                    )));
+                draws.push(
+                    DrawCall::pbr(MeshId::JawClampArc, outer_coral_m, coral_copper, 0.84, 0.26)
+                        .with_emissive_tint(coral_glow, 0.14),
+                );
+                let inner_coral_m = Mat4::translate(Vec3::new(center.x + shift_x, center.y, 0.06))
+                    .mul(Mat4::rotate_z(rot_z))
+                    .mul(Mat4::scale(Vec3::new(
+                        jaw_r * 0.962,
+                        jaw_r * 0.962,
+                        r_w * 0.34,
+                    )));
+                draws.push(
+                    DrawCall::pbr(MeshId::JawClampArc, inner_coral_m, coral_copper, 0.80, 0.28)
+                        .with_emissive_tint(coral_glow, 0.18),
+                );
+            }
+
+            // 4 chunky chamfered titanium terminal shoulder blocks + stepped telescopic struts +
+            // multi-stage recessed socket bolt housings with contact AO shadows on the glass!
+            let corner_angles_deg: [f32; 4] = [41.0, -41.0, 139.0, -139.0];
+            for deg in corner_angles_deg {
+                let a = deg.to_radians();
+                let (sa, ca) = a.sin_cos();
+                let side_sign = ca.signum();
+                let shift_x = side_sign * open_spread * r_w * 0.35;
+
+                // Heavy chamfered terminal clevis shoulder block capping each C-rail tip cleanly!
+                let sh_x = center.x + shift_x + ca * (jaw_r * 1.00);
+                let sh_y = center.y + sa * (jaw_r * 1.00);
+                let tang_rot = a + FRAC_PI_2;
+                let sh_m = Mat4::translate(Vec3::new(sh_x, sh_y, 0.065))
+                    .mul(Mat4::rotate_z(tang_rot))
+                    .mul(Mat4::scale(Vec3::new(r_w * 0.84, r_w * 0.82, r_w * 0.78)));
+                draws.push(DrawCall::pbr(
+                    MeshId::JawShoulder,
+                    sh_m,
+                    cool_silver,
+                    0.92,
+                    0.20,
+                ));
+
+                // Telescopic hydraulic clamping strut bridging flush from glass collar into shoulder block
+                let r_start = r_w * 0.84;
+                let r_end = jaw_r * 0.995;
+                let strut_len = (r_end - r_start).max(0.05);
+                let sx = center.x + shift_x * 0.32 + ca * r_start;
+                let sy = center.y + sa * r_start;
+                let sm = Mat4::translate(Vec3::new(sx, sy, 0.06))
+                    .mul(Mat4::rotate_z(a))
+                    .mul(Mat4::scale(Vec3::new(strut_len, r_w * 0.56, r_w * 0.50)));
+                draws.push(DrawCall::pbr(
+                    MeshId::JawStrut,
+                    sm,
+                    brushed_titanium,
+                    0.90,
+                    0.22,
+                ));
+
+                // Soft dark contact AO shadow seated right on the glass sphere beneath the bolt socket
+                let bx = center.x + ca * (r_w * 0.86);
+                let by = center.y + sa * (r_w * 0.86);
+                let ao_m = Mat4::translate(Vec3::new(bx, by, 0.085))
+                    .mul(Mat4::rotate_x(FRAC_PI_2))
+                    .mul(Mat4::scale(Vec3::new(r_w * 0.30, 1.0, r_w * 0.30)));
+                draws.push(DrawCall::contact_shadow(ao_m, 0.68).with_sort_bias(-0.15));
+
+                // Multi-stage recessed circular bolt housing seated cleanly on the glass sphere rim
+                let sock_m = Mat4::translate(Vec3::new(bx, by, 0.135))
+                    .mul(Mat4::rotate_x(FRAC_PI_2))
+                    .mul(Mat4::scale(Vec3::new(r_w * 0.82, r_w * 0.44, r_w * 0.82)));
+                draws.push(DrawCall::pbr(
+                    MeshId::BoltSocket,
+                    sock_m,
+                    brushed_titanium,
+                    0.90,
+                    0.24,
+                ));
+                let pin_m = Mat4::translate(Vec3::new(bx, by, 0.175))
+                    .mul(Mat4::rotate_x(FRAC_PI_2))
+                    .mul(Mat4::scale(Vec3::new(r_w * 0.24, r_w * 0.16, r_w * 0.24)));
+                draws.push(DrawCall::pbr(
+                    MeshId::Bolt,
+                    pin_m,
+                    dark_titanium,
+                    0.88,
+                    0.30,
+                ));
+                let led_m = Mat4::translate(Vec3::new(bx, by, 0.190))
+                    .mul(Mat4::rotate_x(FRAC_PI_2))
+                    .mul(Mat4::scale(Vec3::new(r_w * 0.11, r_w * 0.09, r_w * 0.11)));
+                draws.push(DrawCall::additive_emissive(
+                    MeshId::Bolt,
+                    led_m,
+                    coral_glow,
+                    1.35,
+                    0.95,
+                ));
+            }
+
+            // ── 3. AIRY SCULPTED VERTICAL GRADUATED GLASS COUNTDOWN CROWN ON TOP ───
+            let crown_rx = r_w * 0.54;
+            let crown_ry = (geom.crown_h_px * px_w) * 1.54;
+            let crown_rz = r_w * 0.36;
+            let crown_m = Mat4::translate(Vec3::new(center.x, crown_wy, 0.12))
+                .mul(Mat4::rotate_x(0.38))
+                .mul(Mat4::scale(Vec3::new(crown_rx, crown_ry, crown_rz)));
+            draws.push(DrawCall::crown(
+                crown_m,
+                hex_linear(0x182C42),
+                coral_glow,
+                ratio,
+                1.18,
+            ));
+        } else {
+            // ── CALM NORMAL / SINGLE-FILE LENS SILHOUETTE (NO JAWS, NO STRAY CIRCLE!) ─
+            let crown_rx = r_w * 0.48;
+            let crown_ry = (geom.crown_h_px * px_w) * 1.44;
+            let crown_rz = r_w * 0.32;
+            let crown_m = Mat4::translate(Vec3::new(center.x, crown_wy, 0.12))
+                .mul(Mat4::rotate_x(0.38))
+                .mul(Mat4::scale(Vec3::new(crown_rx, crown_ry, crown_rz)));
+            draws.push(DrawCall::crown(
+                crown_m,
+                hex_linear(0x12283E),
+                cyan,
+                ratio,
+                1.18,
+            ));
+        }
+
+        let bg_mode = if self.is_critical { 2.0 } else { 1.0 };
+        (draws, cam_pos, vp, bg_mode)
+    }
+
+    pub fn build_hud(
+        &mut self,
+        text: &mut TextEngine,
+        width: f32,
+        height: f32,
+        input: &UiInput,
+        ratio: f32,
+        secs: u64,
+    ) -> (Vec<HudBatch>, bool) {
+        let mut ui = UiFrame::new(text, input);
+        let crit = self.is_critical;
+        let geom = CapsuleGeom::compute(width, height, crit);
+        let cx = geom.cx;
+        let accent_hex = if crit || secs <= 5 {
+            palette::CORAL
+        } else {
+            palette::CYAN
+        };
+
+        // ── 1. COUNTDOWN READOUT CENTERED INSIDE THE 3D GRADUATED GLASS CROWN ───────
+        let timer_sz = if geom.compact { 22.0 } else { 28.0 };
+        let timer_r = Rect::new(
+            cx - 86.0,
+            geom.crown_cy - timer_sz * 0.70,
+            172.0,
+            timer_sz * 1.24,
+        );
+        // Subtle soft dark backing aura for crisp legibility without any hard pill border
+        ui.shadow(
+            Rect::new(cx - 46.0, geom.crown_cy - 12.0, 92.0, 24.0),
+            12.0,
+            16.0,
+            rgba_hex(0x060D18, 0.72),
+        );
+        ui.text_centered(
+            timer_r,
+            &format!("{secs} s"),
+            FontStyle::Bold,
+            timer_sz,
+            rgba_hex(
+                if crit || secs <= 5 {
+                    0xFFD5CE
+                } else {
+                    0xE4F8FF
+                },
+                1.0,
+            ),
+        );
+
+        // ── 2. SEAMLESS OPTICAL GLASS CHAMBER (RADIAL-FEATHERED CORE — ZERO FLAT 2D SEAM!) ─
+        let (content_x, content_w, inner_top, inner_bot) = if crit {
+            // Smooth radial-feathered smoked glass interior: crisp dark readability in the center,
+            // feathering invisibly to 0.0 before the 4 metallic 3D corner bolt sockets at r ≈ 0.86!
+            ui.feathered_frosted_disc(
+                cx,
+                geom.cy,
+                geom.radius_px * 0.90,
+                rgba_hex(0x0B1524, 0.66),
+                0.94,
+            );
+            let cw = (geom.radius_px * 1.44).min(width - 140.0);
+            (
+                cx - cw * 0.5,
+                cw,
+                geom.cy - geom.radius_px * 0.88 + if geom.compact { 12.0 } else { 32.0 },
+                geom.cy + geom.radius_px * 0.88 - if geom.compact { 10.0 } else { 18.0 },
+            )
+        } else {
+            // Calm open rounded optical lens (wide, snug vertical height, unmistakably calm!)
+            let lens_w = (width - 76.0).clamp(440.0, 580.0);
+            let lens_h = (geom.radius_px * 1.66).clamp(240.0, 294.0);
+            let lens_r = Rect::new(cx - lens_w * 0.5, geom.cy - lens_h * 0.5, lens_w, lens_h);
+            let corner = 34.0_f32;
+            ui.shadow(lens_r, corner, 28.0, rgba_hex(palette::CYAN, 0.16));
+            ui.frosted_panel(
+                lens_r,
+                corner,
+                rgba_hex(0x0B1626, 0.72),
+                rgba_hex(palette::GLACIER, 0.46),
+                1.3,
+                0.78,
+                0.985,
+                0.55,
+            );
+            // Delicate top progress hairline inside normal lens
+            let bar_w = lens_w - 92.0;
+            let bar_r = Rect::new(lens_r.x + 46.0, lens_r.y + 11.0, bar_w, 2.5);
+            ui.glass_panel(
+                bar_r,
+                1.25,
+                rgba_hex(0x283A50, 0.55),
+                rgba_hex(0, 0.0),
+                0.0,
+                0.0,
+            );
+            ui.glass_panel(
+                Rect::new(bar_r.x, bar_r.y, (bar_w * ratio).max(0.0), 2.5),
+                1.25,
+                rgba_hex(palette::CYAN, 0.92),
+                rgba_hex(0, 0.0),
+                0.0,
+                0.0,
+            );
+            (
+                lens_r.x + 28.0,
+                lens_w - 56.0,
+                lens_r.y + 28.0,
+                lens_r.y + lens_h - 18.0,
+            )
+        };
+
+        // ── 3. INTERIOR VERIFIED DETAILS & SWITCHES (BALANCED VERTICAL COMPOSITION) ─
+        // Pre-measure vertical flow so short requests sit gracefully centered inside the sphere!
+        let sw_h1 = if geom.compact { 30.0 } else { 36.0 };
+        let sw_h2 = if geom.compact { 28.0 } else { 32.0 };
+        let switches_total_h = (if crit { sw_h1 + 9.0 } else { 0.0 })
+            + (if self.req.can_remember_dev() {
+                sw_h2 + 8.0
+            } else {
+                0.0
+            });
+        let hdr_h = if geom.compact { 66.0 } else { 82.0 };
+        let avail_inner_h = (inner_bot - inner_top).max(160.0);
+        let est_body_h = if self.req.commands.is_empty() {
+            122.0
+        } else {
+            138.0
+        };
+        let extra_v = (avail_inner_h - (hdr_h + est_body_h + switches_total_h)).max(0.0);
+        let top_pad = if crit { extra_v * 0.40 } else { extra_v * 0.36 };
+
+        let mut y = inner_top + top_pad;
+        let badge_txt = risk_badge_label(&self.req);
+        let badge_w = (badge_txt.len() as f32 * 7.8 + 26.0).clamp(108.0, 200.0);
+        ui.pill_badge(
+            Rect::new(cx - badge_w * 0.5, y, badge_w, 22.0),
+            badge_txt,
+            if crit { 0xFFD5D0 } else { palette::GLACIER },
+            if crit { palette::CORAL_BG } else { 0x163348 },
+            accent_hex,
+        );
+        y += if geom.compact { 26.0 } else { 30.0 };
+
+        // Title + PID/PPID meta
+        let title_sz = if geom.compact { 15.5 } else { 18.0 };
+        ui.text_centered(
+            Rect::new(content_x, y, content_w, 22.0),
+            title_for(&self.req),
+            FontStyle::Bold,
+            title_sz,
+            rgba_hex(palette::TEXT_PRIMARY, 1.0),
+        );
+        y += if geom.compact { 20.0 } else { 24.0 };
+        ui.text_centered(
+            Rect::new(content_x, y, content_w, 16.0),
+            &format!(
+                "{}  ·  PID {} · PPID {}",
+                action_label_fr(&self.req.action),
+                self.req.caller_pid,
+                self.req.caller_ppid
+            ),
+            FontStyle::Regular,
+            11.0,
+            rgba_hex(palette::TEXT_MUTED, 0.95),
+        );
+        y += if geom.compact { 19.0 } else { 24.0 };
+
+        let scroll_bot =
+            (inner_bot - switches_total_h - if crit { 8.0 } else { 4.0 }).max(y + 72.0);
+        let scroll_r = Rect::new(content_x, y, content_w, (scroll_bot - y).max(64.0));
+
+        ui.push_clip(scroll_r);
+        let mut sy = scroll_r.y - self.scroll_y;
+
+        // Exact Target
+        ui.text_centered(
+            Rect::new(scroll_r.x, sy, scroll_r.w, 20.0),
+            &self.req.target,
+            FontStyle::Bold,
+            if geom.compact { 13.5 } else { 15.0 },
+            rgba_hex(palette::TEXT_PRIMARY, 1.0),
+        );
+        sy += if geom.compact { 24.0 } else { 28.0 };
+
+        // Carved dark optical glass command trough
+        if !self.req.commands.is_empty() {
+            let cmd_joined = self
+                .req
+                .commands
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    if self.req.commands.len() > 1 {
+                        format!("{}. {c}", i + 1)
+                    } else {
+                        c.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let cmd_sz = if geom.compact { 12.2 } else { 13.5 };
+            let wrapped = ui.text.wrap(
+                &cmd_joined,
+                FontStyle::Mono,
+                cmd_sz * input.scale,
+                (scroll_r.w - 32.0) * input.scale,
+            );
+            let lh = cmd_sz * 1.42;
+            let box_h = (wrapped.len() as f32 * lh + 16.0).max(34.0);
+            let cmd_r = Rect::new(scroll_r.x + 4.0, sy, scroll_r.w - 8.0, box_h);
+            ui.recessed_panel(
+                cmd_r,
+                12.0,
+                rgba_hex(0x070E1A, 0.88),
+                rgba_hex(if crit { palette::CORAL } else { palette::CYAN }, 0.42),
+                1.0,
+                0.85,
+            );
+            let mut cy_t = cmd_r.y + 8.0;
+            for line in &wrapped {
+                ui.text_centered(
+                    Rect::new(cmd_r.x + 10.0, cy_t, cmd_r.w - 20.0, lh),
+                    line,
+                    FontStyle::Mono,
+                    cmd_sz,
+                    rgba_hex(0xF5FAFF, 1.0),
+                );
+                cy_t += lh;
+            }
+            sy += box_h + if geom.compact { 8.0 } else { 12.0 };
+        } else if self.req.kind == ApprovalKind::FileAccess {
+            ui.text_centered(
+                Rect::new(scroll_r.x, sy, scroll_r.w, 18.0),
+                "Un seul fichier en lecture · Le dossier reste bloqué · Aucune écriture.",
+                FontStyle::Regular,
+                11.8,
+                rgba_hex(palette::CYAN, 0.94),
+            );
+            sy += 24.0;
+        }
+
+        // Warm amber unverified caller statement capsule
+        let reason_txt = if self.req.reason_unverified.trim().is_empty() {
+            "Aucun motif déclaré. Vérifiez la cible avant toute autorisation."
+        } else {
+            self.req.reason_unverified.as_str()
+        };
+        let reason_full = format!("Motif non vérifié : {reason_txt}");
+        let r_sz = if geom.compact { 11.0 } else { 11.8 };
+        let r_lines = ui.text.wrap(
+            &reason_full,
+            FontStyle::Regular,
+            r_sz * input.scale,
+            (scroll_r.w - 34.0) * input.scale,
+        );
+        let r_lh = r_sz * 1.38;
+        let rh = (r_lines.len() as f32 * r_lh + 14.0).max(30.0);
+        let reason_r = Rect::new(scroll_r.x + 6.0, sy, scroll_r.w - 12.0, rh);
+        ui.glass_panel(
+            reason_r,
+            (rh * 0.5).min(16.0),
+            rgba_hex(palette::AMBER_BG, 0.72),
+            rgba_hex(palette::AMBER, 0.56),
+            1.0,
+            0.35,
+        );
+        let mut ry = reason_r.y + 7.0;
+        for line in &r_lines {
+            ui.text_centered(
+                Rect::new(reason_r.x + 12.0, ry, reason_r.w - 24.0, r_lh),
+                line,
+                FontStyle::Regular,
+                r_sz,
+                rgba_hex(0xFCE4BF, 1.0),
+            );
+            ry += r_lh;
+        }
+        sy += rh + 8.0;
+
+        if !self.req.caller_cmd_untrusted.is_empty() {
+            ui.text_centered(
+                Rect::new(scroll_r.x, sy, scroll_r.w, 15.0),
+                &format!("Appelant déclaré : {}", self.req.caller_cmd_untrusted),
+                FontStyle::Regular,
+                10.5,
+                rgba_hex(palette::TEXT_MUTED, 0.88),
+            );
+            sy += 18.0;
+        }
+
+        let content_h = (sy + self.scroll_y) - scroll_r.y;
+        self.max_scroll = (content_h - scroll_r.h).max(0.0);
+        if self.scroll_y > self.max_scroll {
+            self.scroll_y = self.max_scroll;
+        }
+        ui.pop_clip();
+        ui.scrollbar(scroll_r, self.scroll_y, content_h);
+
+        // Tactile visionOS switches placed right below the body (clamped neatly inside circle chord!)
+        let body_bottom =
+            (scroll_r.y + content_h.min(scroll_r.h)) + if geom.compact { 8.0 } else { 14.0 };
+        let mut sw_y = body_bottom.min(inner_bot - switches_total_h);
+        let inner_r = geom.radius_px * 0.905;
+        let chord_at = |y_mid: f32| -> f32 {
+            let dy = (y_mid - geom.cy).abs();
+            if crit && dy < inner_r - 6.0 {
+                (2.0 * (inner_r * inner_r - dy * dy).sqrt() - 34.0).max(200.0)
+            } else {
+                content_w
+            }
+        };
+        if crit {
+            let sw_w = chord_at(sw_y + sw_h1 * 0.5).min(if geom.compact { 256.0 } else { 324.0 });
+            if ui.tactile_switch(
+                "sw_ack",
+                Rect::new(cx - sw_w * 0.5, sw_y, sw_w, sw_h1),
+                "J’ai vérifié la cible et la commande",
+                self.critical_ack,
+                true,
+            ) {
+                self.critical_ack = !self.critical_ack;
+            }
+            sw_y += sw_h1 + 8.0;
+        }
+        if self.req.can_remember_dev() {
+            let sw_w = chord_at(sw_y + sw_h2 * 0.5).clamp(
+                if geom.compact { 196.0 } else { 226.0 },
+                if geom.compact { 220.0 } else { 266.0 },
+            );
+            if ui.tactile_switch(
+                "sw_rem",
+                Rect::new(cx - sw_w * 0.5, sw_y, sw_w, sw_h2),
+                "Mémoriser · dev · 60 s min",
+                self.remember_dev,
+                false,
+            ) {
+                self.remember_dev = !self.remember_dev;
+            }
+        }
+
+        // ── 3B. SPHERICAL OPTICAL GLASS LENS OVERLAY ON TOP OF CAPSULE HUD! ─────────
+        // Draws curved zenithal skylight crescent, warm copper-coral flank wall refractions,
+        // double optical glass rims, and subtle spherical curvature depth OVER the interior UI
+        // so everything reads as genuinely suspended INSIDE a thick optical crystal sphere!
+        if crit {
+            ui.optical_lens_overlay(
+                cx,
+                geom.cy,
+                geom.radius_px * 1.005,
+                1.08,
+                0.92,
+                1.0,
+                0.76,
+                rgba_hex(0xE06E5B, 1.0),
+                rgba_hex(0xEAF8FF, 1.0),
+            );
+        }
+
+        // ── 4. SCULPTED ACTION PILLS HUGGING THE LOWER CAPSULE CURVE ────────────────
+        let allow_ok = self.allow_unlocked && (!crit || self.critical_ack);
+        let show_ttl = !crit && self.req.allow_ttl_seconds > 0 && !self.req.can_remember_dev();
+        let allow_lbl = if self.req.can_remember_dev() && self.remember_dev {
+            "Autoriser et mémoriser"
+        } else {
+            "Autoriser une fois"
+        };
+
+        if show_ttl {
+            let total_w = 500.0_f32.min(width - 40.0);
+            let bw = (total_w - 20.0) / 3.0;
+            let bx = cx - total_w * 0.5;
+            if ui.button_smoked_glass(
+                "btn_ttl",
+                Rect::new(bx, geom.btn_y, bw, geom.btn_h),
+                &format_ttl_label(self.req.allow_ttl_seconds),
+                !allow_ok,
+            ) {
+                self.finish_allow(true);
+            }
+            if ui.button_smoked_glass(
+                "btn_allow",
+                Rect::new(bx + bw + 10.0, geom.btn_y, bw, geom.btn_h),
+                allow_lbl,
+                !allow_ok,
+            ) {
+                self.finish_allow(false);
+            }
+            if ui.button_primary(
+                "btn_deny",
+                Rect::new(bx + (bw + 10.0) * 2.0, geom.btn_y, bw, geom.btn_h),
+                "Refuser (défaut)",
+                false,
+                true,
+            ) {
+                self.finish_deny("");
+            }
+        } else {
+            let bw_allow = if geom.compact { 174.0 } else { 192.0 };
+            let bw_deny = if geom.compact { 174.0 } else { 192.0 };
+            let gap = 16.0;
+            let bx = cx - (bw_allow + bw_deny + gap) * 0.5;
+            if ui.button_smoked_glass(
+                "btn_allow",
+                Rect::new(bx, geom.btn_y, bw_allow, geom.btn_h),
+                allow_lbl,
+                !allow_ok,
+            ) {
+                self.finish_allow(false);
+            }
+            if ui.button_primary(
+                "btn_deny",
+                Rect::new(bx + bw_allow + gap, geom.btn_y, bw_deny, geom.btn_h),
+                "Refuser (défaut)",
+                false,
+                true,
+            ) {
+                self.finish_deny("");
+            }
+        }
+
+        // Minimal refusal reason input bar at bottom edge
+        let inp_w = 420.0_f32.min(width - 48.0);
+        ui.text_input(
+            "input_refusal",
+            Rect::new(cx - inp_w * 0.5, geom.refusal_y, inp_w, geom.refusal_h),
+            &self.refusal_reason,
+            "Motif du refus (facultatif) · Échap pour refuser",
+            false,
+            Some("Esc"),
+        );
+
+        if let Some(cid) = ui.clicked_id {
+            self.focused = Some(cid);
+        }
+        self.last_clicked_cursor = ui.clicked_text_cursor;
+        self.tab_order = ui.tab_order;
+        self.active_input = self.focused.filter(|&id| id == "input_refusal");
+        (ui.batches, ui.any_hovered)
+    }
+
+    pub fn activate_focused(&mut self) {
+        match self.focused {
+            Some("sw_ack") => self.critical_ack = !self.critical_ack,
+            Some("sw_rem") => self.remember_dev = !self.remember_dev,
+            Some("btn_allow") => self.finish_allow(false),
+            Some("btn_ttl") => self.finish_allow(true),
+            Some("btn_deny") | Some("input_refusal") | None => self.finish_deny(""),
+            _ => {}
+        }
+    }
+}
+
+pub struct SecretPromptScene {
+    pub req: SecretPromptRequest,
+    pub started_at: Instant,
+    pub allow_unlocked: bool,
+    pub secret_input: Zeroizing<String>,
+    pub refusal_reason: String,
+    pub error_text: String,
+    pub focused: Option<&'static str>,
+    pub decision: Option<SecretPromptResponse>,
+    pub tab_order: Vec<&'static str>,
+    pub last_clicked_cursor: Option<usize>,
+}
+
+impl SecretPromptScene {
+    #[must_use]
+    pub fn new(req: SecretPromptRequest) -> Self {
+        Self {
+            req,
+            started_at: Instant::now(),
+            allow_unlocked: false,
+            secret_input: Zeroizing::new(String::new()),
+            refusal_reason: String::new(),
+            error_text: String::new(),
+            focused: Some("input_secret"),
+            decision: None,
+            tab_order: Vec::new(),
+            last_clicked_cursor: None,
+        }
+    }
+
+    pub fn tick(&mut self) -> (f32, u64) {
+        let elapsed = self.started_at.elapsed();
+        if elapsed >= Duration::from_millis(ANTI_REFLEX_MS) {
+            self.allow_unlocked = true;
+        }
+        let total = Duration::from_secs(self.req.timeout_seconds.max(1));
+        let rem = total.saturating_sub(elapsed);
+        let ratio = (rem.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0);
+        let secs = rem
+            .as_secs()
+            .saturating_add(u64::from(rem.subsec_nanos() > 0));
+        if rem.is_zero() && self.decision.is_none() {
+            self.finish_deny("délai de saisie expiré (fail-closed)");
+        }
+        (ratio, secs)
+    }
+
+    pub fn validate_live(&mut self) {
+        if self.secret_input.is_empty() {
+            self.error_text.clear();
+        } else if let Err(err) = validate_secret_value(&self.secret_input) {
+            self.error_text = strip_unsafe_display_chars(&err.to_string());
+        } else {
+            self.error_text.clear();
+        }
+    }
+
+    pub fn finish_deny(&mut self, reason: &str) {
+        if self.decision.is_some() {
+            return;
+        }
+        self.secret_input = Zeroizing::new(String::new());
+        let r = if reason.is_empty() {
+            self.refusal_reason.as_str()
+        } else {
+            reason
+        };
+        self.decision = Some(SecretPromptResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: self.req.id.clone(),
+            nonce: self.req.nonce.clone(),
+            decision: SecretPromptDecision::Deny,
+            secret_value: String::new(),
+            human_reason: truncate_utf8(&strip_unsafe_display_chars(r), MAX_REASON_BYTES),
+        });
+    }
+
+    pub fn finish_submit(&mut self, save: bool) {
+        if self.decision.is_some() || !self.allow_unlocked || self.secret_input.is_empty() {
+            return;
+        }
+        self.validate_live();
+        if !self.error_text.is_empty() {
+            return;
+        }
+        let val = std::mem::take(&mut *self.secret_input);
+        self.decision = Some(SecretPromptResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: self.req.id.clone(),
+            nonce: self.req.nonce.clone(),
+            decision: if save && self.req.allow_save {
+                SecretPromptDecision::SaveAndUse
+            } else {
+                SecretPromptDecision::UseOnce
+            },
+            secret_value: val,
+            human_reason: String::new(),
+        });
+    }
+
+    pub fn build_3d(
+        &self,
+        time_secs: f32,
+        ratio: f32,
+        width: f32,
+        height: f32,
+    ) -> (Vec<DrawCall>, Vec3, Mat4, f32) {
+        let mut draws = Vec::new();
+        let cam_pos = Vec3::new(0.0, 0.0, PROMPT_CAM_Z);
+        let view = Mat4::look_at(cam_pos, Vec3::ZERO, Vec3::UP);
+        let aspect = (width / height.max(1.0)).max(0.5);
+        let vp = Mat4::perspective(PROMPT_FOV_Y, aspect, 0.1, 60.0).mul(view);
+
+        let px_w = CapsuleGeom::px_to_world(height);
+        let orb_cy_px = (height * 0.11).clamp(52.0, 72.0);
+        let orb_y = (height * 0.5 - orb_cy_px) * px_w;
+        let bob = (time_secs * 1.4).sin() * 0.03;
+
+        let cyan = hex_linear(0x67D9F4);
+        let glacier = hex_linear(0xE2F7FF);
+        let titanium = hex_linear(0xC2D4E4);
+        let dark_titan = hex_linear(0x223042);
+
+        // High-IOR brilliant-cut refractive crystal diamond + cyan point light illuminating the petals!
+        let shard_m = Mat4::translate(Vec3::new(0.0, orb_y + bob, 0.0))
+            .mul(Mat4::rotate_y(time_secs * 0.65))
+            .mul(Mat4::scale(Vec3::new(1.12, 1.18, 1.12)));
+        draws.push(
+            DrawCall::additive_emissive(
+                MeshId::SecretShard,
+                shard_m.mul(Mat4::scale(Vec3::new(0.52, 0.52, 0.52))),
+                glacier,
+                1.85,
+                0.95,
+            )
+            .with_point_light(cyan, 4.5, 3.0),
+        );
+        draws.push(DrawCall::diamond_crystal(
+            MeshId::SecretShard,
+            shard_m,
+            hex_linear(0x88EAFF),
+            cyan,
+            1.15,
+        ));
+        draws.push(DrawCall::soft_volumetric_aura(
+            Mat4::translate(Vec3::new(0.0, orb_y, -0.05))
+                .mul(Mat4::scale(Vec3::new(1.05, 1.05, 0.55))),
+            cyan,
+            0.70,
+            0.65,
+        ));
+        // Pair of stepped titanium vault petals + dark inner mechanical liners flanking the crystal
+        for side in [-1.0_f32, 1.0_f32] {
+            let pm = Mat4::translate(Vec3::new(side * 0.36, orb_y - 0.04, -0.05))
+                .mul(Mat4::rotate_y(side * 1.48))
+                .mul(Mat4::rotate_x(0.32))
+                .mul(Mat4::scale(Vec3::new(0.48, 0.48, 0.48)));
+            draws.push(DrawCall::pbr(MeshId::VaultPetal, pm, titanium, 0.90, 0.20));
+            draws.push(DrawCall::pbr(
+                MeshId::VaultPetalLiner,
+                pm,
+                dark_titan,
+                0.84,
+                0.34,
+            ));
+        }
+        // Graduated horological ring orbiting smoothly below the diamond
+        let ring_m = Mat4::translate(Vec3::new(0.0, orb_y - 0.14, 0.0))
+            .mul(Mat4::rotate_x(1.30))
+            .mul(Mat4::scale(Vec3::new(0.68, 0.68, 0.68)));
+        draws.push(DrawCall::countdown_ring(
+            ring_m,
+            hex_linear(0x1F3147),
+            glacier,
+            ratio,
+            1.30,
+        ));
+        (draws, cam_pos, vp, 1.0)
+    }
+
+    pub fn build_hud(
+        &mut self,
+        text: &mut TextEngine,
+        width: f32,
+        height: f32,
+        input: &UiInput,
+        ratio: f32,
+        secs: u64,
+    ) -> (Vec<HudBatch>, bool) {
+        let mut ui = UiFrame::new(text, input);
+        let cx = width * 0.5;
+        let top_y = (height * 0.22).clamp(112.0, 136.0);
+        let cw = (width - 52.0).clamp(420.0, 560.0);
+        let ch = (height - top_y - 24.0).clamp(360.0, 432.0);
+        let card = Rect::new(cx - cw * 0.5, top_y, cw, ch);
+
+        ui.shadow(card, 28.0, 28.0, rgba_hex(palette::CYAN, 0.16));
+        ui.frosted_panel(
+            card,
+            28.0,
+            rgba_hex(0x0A1424, 0.74),
+            rgba_hex(palette::CYAN, 0.52),
+            1.3,
+            0.80,
+            0.985,
+            0.55,
+        );
+        // Top thin progress hairline
+        let bar_w = cw - 80.0;
+        ui.glass_panel(
+            Rect::new(card.x + 40.0, card.y + 11.0, bar_w, 2.5),
+            1.25,
+            rgba_hex(0x283A50, 0.55),
+            rgba_hex(0, 0.0),
+            0.0,
+            0.0,
+        );
+        ui.glass_panel(
+            Rect::new(card.x + 40.0, card.y + 11.0, (bar_w * ratio).max(0.0), 2.5),
+            1.25,
+            rgba_hex(palette::CYAN, 0.92),
+            rgba_hex(0, 0.0),
+            0.0,
+            0.0,
+        );
+
+        let mut y = card.y + 24.0;
+        ui.pill_badge(
+            Rect::new(cx - 64.0, y, 128.0, 23.0),
+            &format!("{} · {secs} s", self.req.kind.label_fr()),
+            palette::GLACIER,
+            0x163348,
+            palette::CYAN,
+        );
+        y += 30.0;
+        ui.text_centered(
+            Rect::new(card.x + 20.0, y, cw - 40.0, 24.0),
+            "Saisie aveugle d’un secret",
+            FontStyle::Bold,
+            17.5,
+            rgba_hex(palette::TEXT_PRIMARY, 1.0),
+        );
+        y += 28.0;
+        ui.text_centered(
+            Rect::new(card.x + 20.0, y, cw - 40.0, 20.0),
+            &format!("{}  ·  ${}", self.req.secret_name, self.req.env_var),
+            FontStyle::Bold,
+            14.0,
+            rgba_hex(palette::CYAN, 1.0),
+        );
+        y += 28.0;
+
+        let cmd_r = Rect::new(card.x + 26.0, y, cw - 52.0, 40.0);
+        ui.recessed_panel(
+            cmd_r,
+            12.0,
+            rgba_hex(0x070E1A, 0.88),
+            rgba_hex(palette::GLASS_RIM, 0.35),
+            1.0,
+            0.80,
+        );
+        ui.text_centered(
+            cmd_r,
+            &self.req.command_preview,
+            FontStyle::Mono,
+            12.2,
+            rgba_hex(palette::TEXT_PRIMARY, 1.0),
+        );
+        y += 48.0;
+
+        let reason_r = Rect::new(card.x + 26.0, y, cw - 52.0, 32.0);
+        ui.glass_panel(
+            reason_r,
+            14.0,
+            rgba_hex(palette::AMBER_BG, 0.68),
+            rgba_hex(palette::AMBER, 0.50),
+            1.0,
+            0.3,
+        );
+        ui.text_centered(
+            reason_r,
+            &format!("Motif non vérifié : {}", self.req.reason_unverified),
+            FontStyle::Regular,
+            11.5,
+            rgba_hex(0xFCE4BF, 1.0),
+        );
+        y += 44.0;
+
+        ui.text_raw(
+            card.x + 28.0,
+            y,
+            "Valeur masquée (Ctrl+V pour coller · effacée au refus)",
+            FontStyle::Bold,
+            11.2,
+            rgba_hex(palette::TEXT_SECONDARY, 1.0),
+        );
+        y += 18.0;
+        ui.text_input(
+            "input_secret",
+            Rect::new(card.x + 26.0, y, cw - 52.0, 38.0),
+            &self.secret_input,
+            "Clé API, jeton ou mot de passe",
+            true,
+            None,
+        );
+        if !self.error_text.is_empty() {
+            ui.text_raw(
+                card.x + 28.0,
+                y + 42.0,
+                &self.error_text,
+                FontStyle::Bold,
+                11.2,
+                rgba_hex(palette::CORAL, 1.0),
+            );
+        }
+
+        let by = card.y + card.h - 94.0;
+        let can_ok =
+            self.allow_unlocked && !self.secret_input.is_empty() && self.error_text.is_empty();
+        let inner_bw = cw - 52.0;
+        let gap = 10.0;
+        let w1 = (inner_bw - gap * 2.0) * 0.30;
+        let w2 = (inner_bw - gap * 2.0) * 0.38;
+        let w3 = inner_bw - gap * 2.0 - w1 - w2;
+        if ui.button_smoked_glass(
+            "btn_once",
+            Rect::new(card.x + 26.0, by, w1, 38.0),
+            "Utiliser une fois",
+            !can_ok || !self.req.allow_use_once,
+        ) {
+            self.finish_submit(false);
+        }
+        if ui.button_primary(
+            "btn_save",
+            Rect::new(card.x + 26.0 + w1 + gap, by, w2, 38.0),
+            "Enregistrer & utiliser",
+            !can_ok || !self.req.allow_save,
+            false,
+        ) {
+            self.finish_submit(true);
+        }
+        if ui.button_primary(
+            "btn_deny",
+            Rect::new(card.x + 26.0 + w1 + w2 + gap * 2.0, by, w3, 38.0),
+            "Refuser",
+            false,
+            true,
+        ) {
+            self.finish_deny("");
+        }
+        ui.text_input(
+            "input_refusal",
+            Rect::new(card.x + 26.0, card.y + card.h - 44.0, cw - 52.0, 30.0),
+            &self.refusal_reason,
+            "Motif du refus (facultatif) · Échap",
+            false,
+            Some("Esc"),
+        );
+
+        if let Some(cid) = ui.clicked_id {
+            self.focused = Some(cid);
+        }
+        self.last_clicked_cursor = ui.clicked_text_cursor;
+        self.tab_order = ui.tab_order;
+        (ui.batches, ui.any_hovered)
+    }
+
+    pub fn active_text_mut(&mut self) -> Option<&mut String> {
+        match self.focused {
+            Some("input_secret") => Some(&mut self.secret_input),
+            Some("input_refusal") => Some(&mut self.refusal_reason),
+            _ => None,
+        }
+    }
+
+    pub fn activate_focused(&mut self) {
+        match self.focused {
+            Some("btn_once") => self.finish_submit(false),
+            Some("btn_save") | Some("input_secret") => self.finish_submit(self.req.allow_save),
+            Some("btn_deny") | Some("input_refusal") | None => self.finish_deny(""),
+            _ => {}
+        }
+    }
+}
+
+pub struct SshHostPromptScene {
+    pub req: SshHostPromptRequest,
+    pub started_at: Instant,
+    pub allow_unlocked: bool,
+    pub env_idx: usize,
+    pub user: String,
+    pub host: String,
+    pub port: String,
+    pub identity: String,
+    pub password: Zeroizing<String>,
+    pub refusal_reason: String,
+    pub error_text: String,
+    pub focused: Option<&'static str>,
+    pub decision: Option<SshHostPromptResponse>,
+    pub tab_order: Vec<&'static str>,
+    pub last_clicked_cursor: Option<usize>,
+}
+
+impl SshHostPromptScene {
+    #[must_use]
+    pub fn new(req: SshHostPromptRequest) -> Self {
+        let (u, h, p) = malo_core::ssh_ops::split_ssh_target(&req.suggested_target);
+        let user = u.unwrap_or("").to_owned();
+        let host = h.to_owned();
+        let port = p.unwrap_or("").to_owned();
+        let env_idx = match req.suggested_env {
+            Environment::Dev => 0,
+            Environment::Staging => 1,
+            Environment::Prod => 2,
+        };
+        Self {
+            req,
+            started_at: Instant::now(),
+            allow_unlocked: false,
+            env_idx,
+            user,
+            host,
+            port,
+            identity: String::new(),
+            password: Zeroizing::new(String::new()),
+            refusal_reason: String::new(),
+            error_text: String::new(),
+            focused: Some("btn_deny"),
+            decision: None,
+            tab_order: Vec::new(),
+            last_clicked_cursor: None,
+        }
+    }
+
+    pub fn tick(&mut self) -> (f32, u64) {
+        let elapsed = self.started_at.elapsed();
+        if elapsed >= Duration::from_millis(ANTI_REFLEX_MS) {
+            self.allow_unlocked = true;
+        }
+        let total = Duration::from_secs(self.req.timeout_seconds.max(1));
+        let rem = total.saturating_sub(elapsed);
+        let ratio = (rem.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0);
+        let secs = rem
+            .as_secs()
+            .saturating_add(u64::from(rem.subsec_nanos() > 0));
+        if rem.is_zero() && self.decision.is_none() {
+            self.finish_deny("délai expiré (fail-closed)");
+        }
+        (ratio, secs)
+    }
+
+    pub fn validate(&mut self) -> Option<(String, Option<String>)> {
+        let target = match build_ssh_target_from_parts(&self.user, &self.host, &self.port) {
+            Ok(t) => t,
+            Err(e) => {
+                self.error_text = strip_unsafe_display_chars(&e.to_string());
+                return None;
+            }
+        };
+        let id = self.identity.trim();
+        let identity_file = if id.is_empty() {
+            None
+        } else if let Err(e) = validate_ssh_identity_file(id) {
+            self.error_text = strip_unsafe_display_chars(&e.to_string());
+            return None;
+        } else {
+            Some(id.to_owned())
+        };
+        if !self.password.is_empty()
+            && let Err(e) = validate_secret_value(&self.password)
+        {
+            self.error_text = strip_unsafe_display_chars(&e.to_string());
+            return None;
+        }
+        self.error_text.clear();
+        Some((target, identity_file))
+    }
+
+    pub fn finish_deny(&mut self, reason: &str) {
+        if self.decision.is_some() {
+            return;
+        }
+        self.password = Zeroizing::new(String::new());
+        let r = if reason.is_empty() {
+            self.refusal_reason.as_str()
+        } else {
+            reason
+        };
+        self.decision = Some(SshHostPromptResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: self.req.id.clone(),
+            nonce: self.req.nonce.clone(),
+            decision: SshHostPromptDecision::Deny,
+            alias: self.req.alias.clone(),
+            environment: self.req.suggested_env,
+            target: String::new(),
+            identity_file: None,
+            ssh_password: String::new(),
+            human_reason: truncate_utf8(&strip_unsafe_display_chars(r), MAX_REASON_BYTES),
+        });
+    }
+
+    pub fn finish_save(&mut self) {
+        if self.decision.is_some() || !self.allow_unlocked {
+            return;
+        }
+        let Some((target, identity_file)) = self.validate() else {
+            return;
+        };
+        let env = crate::backend::index_to_env(self.env_idx);
+        let pwd = std::mem::take(&mut *self.password);
+        self.decision = Some(SshHostPromptResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: self.req.id.clone(),
+            nonce: self.req.nonce.clone(),
+            decision: SshHostPromptDecision::SaveHost,
+            alias: self.req.alias.clone(),
+            environment: env,
+            target,
+            identity_file,
+            ssh_password: pwd,
+            human_reason: String::new(),
+        });
+    }
+
+    pub fn build_3d(
+        &self,
+        time_secs: f32,
+        ratio: f32,
+        width: f32,
+        height: f32,
+    ) -> (Vec<DrawCall>, Vec3, Mat4, f32) {
+        let mut draws = Vec::new();
+        let cam_pos = Vec3::new(0.0, 0.0, PROMPT_CAM_Z);
+        let view = Mat4::look_at(cam_pos, Vec3::ZERO, Vec3::UP);
+        let aspect = (width / height.max(1.0)).max(0.5);
+        let vp = Mat4::perspective(PROMPT_FOV_Y, aspect, 0.1, 60.0).mul(view);
+
+        let px_w = CapsuleGeom::px_to_world(height);
+        let node_cy_px = (height * 0.11).clamp(52.0, 74.0);
+        let node_y = (height * 0.5 - node_cy_px) * px_w;
+
+        let col = match self.env_idx {
+            1 => hex_linear(0xF2B86B),
+            2 => hex_linear(0xE86A60),
+            _ => hex_linear(0x67D9F4),
+        };
+        let m = Mat4::translate(Vec3::new(0.0, node_y, 0.0))
+            .mul(Mat4::rotate_x(0.22))
+            .mul(Mat4::rotate_y(time_secs * 0.45))
+            .mul(Mat4::scale(Vec3::new(1.18, 1.18, 1.18)));
+        draws.push(
+            DrawCall::pbr(MeshId::SshCapsule, m, hex_linear(0xD4E2F0), 0.88, 0.18)
+                .with_emissive_tint(col, 0.05)
+                .with_hover(2.0),
+        );
+        draws.push(DrawCall::glass(
+            MeshId::SshLid,
+            m.mul(Mat4::translate(Vec3::new(0.0, 0.115, 0.0))),
+            col,
+            0.58,
+            col,
+            1.35,
+        ));
+        // Blown crystal-clear refractive optical glass bubble (ZERO harsh marker outline!)
+        draws.push(
+            DrawCall::blown_glass_bubble(
+                MeshId::Sphere,
+                Mat4::translate(Vec3::new(0.0, node_y, 0.0))
+                    .mul(Mat4::scale(Vec3::new(1.16, 0.76, 1.16))),
+                hex_linear(0x0E2236),
+                col,
+                0.48,
+            )
+            .with_sort_bias(-0.3),
+        );
+        if self.env_idx == 2 {
+            let sm = Mat4::translate(Vec3::new(0.0, node_y, 0.0))
+                .mul(Mat4::scale(Vec3::new(0.78, 0.78, 0.78)));
+            draws.push(DrawCall::thick_glass(
+                MeshId::ProdShieldGlass,
+                sm,
+                hex_linear(0x4C1519),
+                0.24,
+                col,
+                1.25,
+            ));
+            draws.push(DrawCall::additive_emissive(
+                MeshId::ProdShieldRim,
+                sm,
+                col,
+                1.15,
+                0.85,
+            ));
+        }
+        let rm = Mat4::translate(Vec3::new(0.0, node_y - 0.14, 0.0))
+            .mul(Mat4::rotate_x(1.36))
+            .mul(Mat4::scale(Vec3::new(0.82, 0.82, 0.82)));
+        draws.push(DrawCall::countdown_ring(
+            rm,
+            hex_linear(0x203248),
+            col,
+            ratio,
+            0.88,
+        ));
+        (
+            draws,
+            cam_pos,
+            vp,
+            if self.env_idx == 2 { 2.0 } else { 1.0 },
+        )
+    }
+
+    pub fn build_hud(
+        &mut self,
+        text: &mut TextEngine,
+        width: f32,
+        height: f32,
+        input: &UiInput,
+        ratio: f32,
+        secs: u64,
+    ) -> (Vec<HudBatch>, bool) {
+        let mut ui = UiFrame::new(text, input);
+        let cx = width * 0.5;
+        let top_y = (height * 0.21).clamp(112.0, 142.0);
+        let cw = (width - 52.0).clamp(440.0, 590.0);
+        let ch = (height - top_y - 24.0).clamp(385.0, 445.0);
+        let card = Rect::new(cx - cw * 0.5, top_y, cw, ch);
+        let accent = match self.env_idx {
+            1 => palette::AMBER,
+            2 => palette::CORAL,
+            _ => palette::CYAN,
+        };
+        ui.shadow(card, 26.0, 26.0, rgba_hex(accent, 0.18));
+        ui.frosted_panel(
+            card,
+            26.0,
+            rgba_hex(0x0A1424, 0.74),
+            rgba_hex(accent, 0.58),
+            1.3,
+            0.80,
+            0.985,
+            0.55,
+        );
+        let bar_w = cw - 76.0;
+        ui.glass_panel(
+            Rect::new(card.x + 38.0, card.y + 11.0, bar_w, 2.5),
+            1.25,
+            rgba_hex(0x283A50, 0.55),
+            rgba_hex(0, 0.0),
+            0.0,
+            0.0,
+        );
+        ui.glass_panel(
+            Rect::new(card.x + 38.0, card.y + 11.0, (bar_w * ratio).max(0.0), 2.5),
+            1.25,
+            rgba_hex(accent, 0.92),
+            rgba_hex(0, 0.0),
+            0.0,
+            0.0,
+        );
+
+        ui.text_centered(
+            Rect::new(card.x + 20.0, card.y + 20.0, cw - 40.0, 24.0),
+            &format!("Nouvel hôte SSH · {}  ({secs} s)", self.req.alias),
+            FontStyle::Bold,
+            17.0,
+            rgba_hex(palette::TEXT_PRIMARY, 1.0),
+        );
+        ui.text_centered(
+            Rect::new(card.x + 24.0, card.y + 46.0, cw - 48.0, 18.0),
+            &format!("En attente : {}", self.req.command_preview),
+            FontStyle::Mono,
+            11.2,
+            rgba_hex(palette::TEXT_SECONDARY, 0.95),
+        );
+
+        if let Some(sel) = ui.segmented_3(
+            ["env_0", "env_1", "env_2"],
+            Rect::new(card.x + 28.0, card.y + 72.0, cw - 56.0, 32.0),
+            ["dev", "staging", "prod"],
+            self.env_idx,
+        ) {
+            self.env_idx = sel;
+        }
+        let mut y = card.y + 114.0;
+        if self.env_idx == 2 {
+            ui.text_centered(
+                Rect::new(card.x + 24.0, y, cw - 48.0, 18.0),
+                "Production : l’enregistrement n’autorise aucune commande.",
+                FontStyle::Bold,
+                11.2,
+                rgba_hex(palette::CORAL, 1.0),
+            );
+            y += 22.0;
+        }
+        let x0 = card.x + 26.0;
+        let fw = cw - 52.0;
+        let w_user = fw * 0.27;
+        let w_port = 72.0;
+        let w_host = fw - w_user - w_port - 16.0;
+        ui.text_raw(
+            x0,
+            y,
+            "Utilisateur",
+            FontStyle::Bold,
+            11.0,
+            rgba_hex(palette::TEXT_MUTED, 1.0),
+        );
+        ui.text_raw(
+            x0 + w_user + 8.0,
+            y,
+            "Hôte / Adresse",
+            FontStyle::Bold,
+            11.0,
+            rgba_hex(palette::TEXT_MUTED, 1.0),
+        );
+        ui.text_raw(
+            x0 + w_user + w_host + 16.0,
+            y,
+            "Port",
+            FontStyle::Bold,
+            11.0,
+            rgba_hex(palette::TEXT_MUTED, 1.0),
+        );
+        y += 16.0;
+        ui.text_input(
+            "ssh_user",
+            Rect::new(x0, y, w_user, 34.0),
+            &self.user,
+            "deploy",
+            false,
+            None,
+        );
+        ui.text_input(
+            "ssh_host",
+            Rect::new(x0 + w_user + 8.0, y, w_host, 34.0),
+            &self.host,
+            "10.0.0.9",
+            false,
+            None,
+        );
+        ui.text_input(
+            "ssh_port",
+            Rect::new(x0 + w_user + w_host + 16.0, y, w_port, 34.0),
+            &self.port,
+            "22",
+            false,
+            None,
+        );
+        y += 46.0;
+        let hw = (fw - 10.0) * 0.5;
+        ui.text_raw(
+            x0,
+            y,
+            "Clé SSH (-i, optionnel)",
+            FontStyle::Bold,
+            11.0,
+            rgba_hex(palette::TEXT_MUTED, 1.0),
+        );
+        ui.text_raw(
+            x0 + hw + 10.0,
+            y,
+            "Mot de passe SSH (coffre)",
+            FontStyle::Bold,
+            11.0,
+            rgba_hex(palette::TEXT_MUTED, 1.0),
+        );
+        y += 16.0;
+        ui.text_input(
+            "ssh_key",
+            Rect::new(x0, y, hw, 34.0),
+            &self.identity,
+            "~/.ssh/id_ed25519",
+            false,
+            None,
+        );
+        ui.text_input(
+            "ssh_pwd",
+            Rect::new(x0 + hw + 10.0, y, hw, 34.0),
+            &self.password,
+            "Chiffré coffre",
+            true,
+            None,
+        );
+        y += 40.0;
+        if !self.error_text.is_empty() {
+            ui.text_raw(
+                x0,
+                y,
+                &self.error_text,
+                FontStyle::Bold,
+                11.2,
+                rgba_hex(palette::CORAL, 1.0),
+            );
+        }
+        let by = card.y + card.h - 92.0;
+        let ok_enabled = self.allow_unlocked && !self.host.trim().is_empty();
+        let bw = ((fw - 16.0) * 0.5).min(192.0);
+        let save_clicked = if ok_enabled {
+            ui.button_primary(
+                "btn_save",
+                Rect::new(cx - bw - 8.0, by, bw, 38.0),
+                "Enregistrer l’hôte",
+                false,
+                false,
+            )
+        } else {
+            ui.button_smoked_glass(
+                "btn_save",
+                Rect::new(cx - bw - 8.0, by, bw, 38.0),
+                "Enregistrer l’hôte",
+                true,
+            )
+        };
+        if save_clicked {
+            self.finish_save();
+        }
+        if ui.button_primary(
+            "btn_deny",
+            Rect::new(cx + 8.0, by, bw, 38.0),
+            "Refuser (défaut)",
+            false,
+            true,
+        ) {
+            self.finish_deny("");
+        }
+        ui.text_input(
+            "input_refusal",
+            Rect::new(x0, card.y + card.h - 44.0, fw, 30.0),
+            &self.refusal_reason,
+            "Motif du refus (facultatif) · Échap",
+            false,
+            Some("Esc"),
+        );
+
+        if let Some(cid) = ui.clicked_id {
+            self.focused = Some(cid);
+        }
+        self.last_clicked_cursor = ui.clicked_text_cursor;
+        self.tab_order = ui.tab_order;
+        (ui.batches, ui.any_hovered)
+    }
+
+    pub fn active_text_mut(&mut self) -> Option<&mut String> {
+        match self.focused {
+            Some("ssh_user") => Some(&mut self.user),
+            Some("ssh_host") => Some(&mut self.host),
+            Some("ssh_port") => Some(&mut self.port),
+            Some("ssh_key") => Some(&mut self.identity),
+            Some("ssh_pwd") => Some(&mut self.password),
+            Some("input_refusal") => Some(&mut self.refusal_reason),
+            _ => None,
+        }
+    }
+
+    pub fn activate_focused(&mut self) {
+        match self.focused {
+            Some("btn_save") => self.finish_save(),
+            Some("btn_deny") | Some("input_refusal") | None => self.finish_deny(""),
+            _ => {}
+        }
+    }
+}

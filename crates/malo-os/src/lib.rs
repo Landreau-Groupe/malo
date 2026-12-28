@@ -2,8 +2,10 @@
 //! Seul crate autorisé à contenir des blocs `unsafe` minimaux, chacun justifié par `// SAFETY:`.
 
 pub mod fs_safe;
+pub mod guard_read;
 pub mod level3;
 pub mod notify;
+pub mod ssh_grants;
 pub mod vault_fs;
 
 #[cfg(target_os = "linux")]

@@ -25,6 +25,10 @@ pub const MAX_JSON_DEPTH: usize = 8;
 pub enum ApprovalKind {
     FileAccess,
     SshExec,
+    /// Only a single, validated read on one exact development alias may offer persistence.
+    DevSshRead,
+    /// MariaDB diagnostics keep the critical warning, acknowledgement and timer.
+    DevSqlRead,
     /// Human-approved PROD SSH execution (opt-in `ssh.allow_prod_approved`, critical red UI,
     /// doubled countdown, mandatory checkbox, strictly zero TTL).
     ProdSshExec,
@@ -44,7 +48,15 @@ pub enum ApprovalKind {
 impl ApprovalKind {
     #[must_use]
     pub const fn is_critical(self) -> bool {
-        matches!(self, Self::ProdSshExec | Self::RawSshExec | Self::SudoExec)
+        matches!(
+            self,
+            Self::ProdSshExec | Self::RawSshExec | Self::DevSqlRead | Self::SudoExec
+        )
+    }
+
+    #[must_use]
+    pub const fn offers_dev_grant(self) -> bool {
+        matches!(self, Self::DevSshRead | Self::DevSqlRead)
     }
 }
 
@@ -54,6 +66,8 @@ pub enum ApprovalDecision {
     Deny,
     AllowOnce,
     AllowTtl,
+    /// Separate explicit consent, never interchangeable with a TTL.
+    RememberDev,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,10 +102,21 @@ pub struct ApprovalResponse {
     pub human_reason: String,
 }
 
+impl ApprovalRequest {
+    #[must_use]
+    pub fn can_remember_dev(&self) -> bool {
+        self.kind.offers_dev_grant()
+            && self.action == "ssh [dev]"
+            && self.allow_ttl_seconds == 0
+            && matches!(self.commands.as_slice(), [one] if crate::ssh_grants::can_remember_command(one, self.kind.is_critical()))
+    }
+}
+
 impl ApprovalResponse {
     #[must_use]
     pub fn matches_request(&self, req: &ApprovalRequest) -> bool {
         !req.id.is_empty()
+            && (self.decision != ApprovalDecision::RememberDev || req.can_remember_dev())
             && is_valid_nonce_hex(&req.nonce)
             && is_valid_nonce_hex(&self.nonce)
             && req.version == IPC_PROTOCOL_VERSION
@@ -620,6 +645,11 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
             "timeout_seconds hors bornes dans ApprovalRequest".to_owned(),
         ));
     }
+    if req.kind.offers_dev_grant() && !req.can_remember_dev() {
+        return Err(MaloError::Ipc(
+            "hors périmètre de mémorisation SSH dev".into(),
+        ));
+    }
     if req.kind.is_critical() && req.allow_ttl_seconds != 0 {
         return Err(MaloError::Ipc(
             "allow_ttl_seconds doit être 0 pour une action critique (PROD/SUDO)".to_owned(),
@@ -633,6 +663,8 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
     if matches!(
         req.kind,
         ApprovalKind::SshExec
+            | ApprovalKind::DevSshRead
+            | ApprovalKind::DevSqlRead
             | ApprovalKind::ProdSshExec
             | ApprovalKind::RawSshExec
             | ApprovalKind::SudoExec
@@ -678,6 +710,8 @@ fn validate_approval_commands(req: &ApprovalRequest) -> Result<()> {
     if matches!(
         req.kind,
         ApprovalKind::SshExec
+            | ApprovalKind::DevSshRead
+            | ApprovalKind::DevSqlRead
             | ApprovalKind::ProdSshExec
             | ApprovalKind::RawSshExec
             | ApprovalKind::SudoExec
@@ -710,6 +744,8 @@ fn validate_approval_commands(req: &ApprovalRequest) -> Result<()> {
         if matches!(
             req.kind,
             ApprovalKind::SshExec
+                | ApprovalKind::DevSshRead
+                | ApprovalKind::DevSqlRead
                 | ApprovalKind::ProdSshExec
                 | ApprovalKind::RawSshExec
                 | ApprovalKind::SudoExec

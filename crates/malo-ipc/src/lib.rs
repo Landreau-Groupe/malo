@@ -93,6 +93,11 @@ pub fn validate_anonymous_approval_reply(
     if !resp.matches_request(request) {
         return deny("nonce/id/version de réponse invalide (fail-closed)");
     }
+    if resp.decision == ApprovalDecision::RememberDev
+        && malo_core::ipc_proto::validate_approval_request(request).is_err()
+    {
+        return deny("autorisation dev hors périmètre (fail-closed)");
+    }
     if resp.decision == ApprovalDecision::AllowTtl && request.allow_ttl_seconds == 0 {
         return deny("autorisation temporaire interdite sur règle stricte (fail-closed)");
     }
@@ -851,6 +856,53 @@ mod tests {
             allow_ttl_seconds: 0,
             commands: Vec::new(),
         }
+    }
+
+    #[test]
+    fn remember_requires_exact_dev_scope_and_valid_request() -> TestResult {
+        let mut req = sample_req();
+        let bytes =
+            malo_core::ipc_proto::encode_frame(&IpcMessage::ApprovalResponse(ApprovalResponse {
+                version: IPC_PROTOCOL_VERSION,
+                id: req.id.clone(),
+                nonce: req.nonce.clone(),
+                decision: ApprovalDecision::RememberDev,
+                human_reason: String::new(),
+            }))?;
+        let decision = |r: &ApprovalRequest| validate_anonymous_approval_reply(r, &bytes).decision;
+        assert_eq!(decision(&req), ApprovalDecision::Deny);
+        req.kind = ApprovalKind::DevSshRead;
+        req.action = "ssh [dev]".into();
+        req.target = "dev · dev.example.invalid".into();
+        req.commands = vec!["uptime".into()];
+        assert_eq!(decision(&req), ApprovalDecision::RememberDev);
+        req.action = "ssh [prod]".into();
+        assert_eq!(decision(&req), ApprovalDecision::Deny);
+        req.action = "ssh [dev]".into();
+        req.commands = vec!["mariadb -e 'SELECT 1'".into()];
+        assert_eq!(decision(&req), ApprovalDecision::Deny);
+        req.kind = ApprovalKind::DevSqlRead;
+        req.timeout_seconds = 240;
+        assert!(req.kind.is_critical());
+        assert_eq!(decision(&req), ApprovalDecision::RememberDev);
+        req.commands.push("pwd".into());
+        assert_eq!(decision(&req), ApprovalDecision::Deny);
+        req.commands.pop();
+        req.allow_ttl_seconds = 60;
+        assert_eq!(decision(&req), ApprovalDecision::Deny);
+        req.allow_ttl_seconds = 0;
+        for kind in [
+            ApprovalKind::ProdSshExec,
+            ApprovalKind::RawSshExec,
+            ApprovalKind::SshOp,
+            ApprovalKind::SudoExec,
+            ApprovalKind::VaultExec,
+            ApprovalKind::SshExec,
+        ] {
+            req.kind = kind;
+            assert_eq!(decision(&req), ApprovalDecision::Deny);
+        }
+        Ok(())
     }
 
     #[test]

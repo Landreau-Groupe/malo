@@ -568,6 +568,20 @@ fn level2_ipc_daemon_status_and_reload_preserve_config_override() -> TestResult 
         Some(0)
     );
 
+    // An installed N3 must refuse a redirected daemon, not silently start N2.
+    // The private N2 status/reload path is also exercised directly in guard.rs,
+    // including on systems where this CLI-level redirect is intentionally locked.
+    if matches!(
+        malo_ipc::inspect_system_shield().kind,
+        malo_ipc::SystemShieldStatusKind::Active
+            | malo_ipc::SystemShieldStatusKind::ConfiguredStopped
+    ) {
+        let denied = run_malo(&cfg, &["guard", "daemon", "--max-requests", "6"])?;
+        assert_eq!(denied.status.code(), Some(2));
+        assert!(stderr_str(&denied).contains("--config sont interdits pour le démon Niveau 3"));
+        assert!(!cfg_dir.join("runtime/malo.sock").exists());
+        return Ok(());
+    }
     let cfg_clone = cfg.clone();
     let daemon = std::thread::spawn(move || {
         run_malo(&cfg_clone, &["guard", "daemon", "--max-requests", "6"])

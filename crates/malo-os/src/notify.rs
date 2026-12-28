@@ -48,6 +48,10 @@ const MAX_NOTIF_BODY_BYTES: usize = 240;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 const WINDOWS_TOAST_PS_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
+if ($env:MALO_NOTIF_PORTABLE -notmatch '^[01]$' -or [string]::IsNullOrEmpty($env:MALO_NOTIF_TIMEOUT)) { exit 1 }
+$notice = ($env:MALO_NOTIF_TIMEOUT -eq '0')
+if ($notice -and ([string]::IsNullOrWhiteSpace($env:MALO_NOTIF_TITLE) -or [string]::IsNullOrWhiteSpace($env:MALO_NOTIF_BODY))) { exit 1 }
+if (-not $notice) {
 Add-Type -TypeDefinition @"
 using System;
 using System.Threading;
@@ -76,6 +80,7 @@ public sealed class MaloToastSink {
     }
 }
 "@
+}
 [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
 [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
 
@@ -138,10 +143,12 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
 $toast.Tag = 'm-' + $PID
 $toast.Group = 'malo'
 $sec = [int]$env:MALO_NOTIF_TIMEOUT
+if ($notice) { $sec = 60 }
 if ($sec -lt 5) { $sec = 5 }
 if ($sec -gt 300) { $sec = 300 }
 $toast.ExpirationTime = [DateTimeOffset]::Now.AddSeconds($sec)
 
+if (-not $notice) {
 $sink = New-Object MaloToastSink
 $tToast = [Windows.UI.Notifications.ToastNotification]
 $tDis = [Windows.UI.Notifications.ToastDismissedEventArgs]
@@ -156,14 +163,16 @@ $null = $toast.add_Activated([Delegate]::CreateDelegate($actType, $sink, $mAct))
 $null = $toast.add_Dismissed([Delegate]::CreateDelegate($disType, $sink, $mDis))
 $null = $toast.add_Failed([Delegate]::CreateDelegate($failType, $sink, $mFail))
 
+}
 $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid)
 $settingStr = ''
 if ($null -ne $notifier.Setting) { $settingStr = $notifier.Setting.ToString() }
-if ($settingStr -match '^Disabled') {
+if ($settingStr -ne 'Enabled') {
     Write-Output 'UNAVAILABLE'
     exit 0
 }
 $notifier.Show($toast)
+if ($notice) { Write-Output 'SENT'; exit 0 }
 $null = $sink.Done.Wait($sec * 1000)
 try { $notifier.Hide($toast) } catch {}
 Write-Output $sink.Outcome
@@ -226,18 +235,18 @@ fn ensure_notification_icon_file(state_dir: &Path) -> Option<PathBuf> {
 fn linux_path_to_windows_wslpath(path: &Path) -> Option<String> {
     // Trusted-system resolution only (`/usr/bin`, `/bin`, `/usr/local/bin`), never user `PATH`.
     let wslpath = crate::resolve_trusted_system_binary("wslpath")?;
-    let out = Command::new(&wslpath)
+    let child = Command::new(&wslpath)
         .arg("-w")
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+    let (status, converted) = wait_child_output_bounded(child, Duration::from_secs(1))?;
+    if !status?.success() || converted.len() >= 1024 {
         return None;
     }
-    let converted = String::from_utf8(out.stdout).ok()?;
     let trimmed = converted.trim();
     if trimmed.is_empty() {
         None
@@ -321,26 +330,29 @@ fn run_windows_toast_via_powershell(
     ps_exe: &Path,
     title: &str,
     body: &str,
-    timeout_secs: u64,
+    timeout_secs: Option<u64>,
     portable: bool,
     icon_win_path: Option<&str>,
     is_wsl: bool,
-) -> SystemNotifyOutcome {
+) -> Result<(), SystemNotifyOutcome> {
     if !ps_exe.is_file() {
-        return SystemNotifyOutcome::Unavailable;
+        return Err(SystemNotifyOutcome::Unavailable);
     }
     let mut cmd = Command::new(ps_exe);
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
-        "-InputFormat",
-        "None",
+        "-WindowStyle",
+        "Hidden",
         "-Command",
         WINDOWS_TOAST_PS_SCRIPT,
     ])
     .env("MALO_NOTIF_TITLE", title)
     .env("MALO_NOTIF_BODY", body)
-    .env("MALO_NOTIF_TIMEOUT", timeout_secs.to_string())
+    .env(
+        "MALO_NOTIF_TIMEOUT",
+        timeout_secs.unwrap_or_default().to_string(),
+    )
     .env("MALO_NOTIF_PORTABLE", if portable { "1" } else { "0" })
     .env("MALO_NOTIF_ICON", icon_win_path.unwrap_or(""))
     .stdin(Stdio::null())
@@ -352,15 +364,30 @@ fn run_windows_toast_via_powershell(
         cmd.env("WSLENV", build_clean_wslenv(inherited.as_deref()));
     }
 
-    let Ok(child) = cmd.spawn() else {
-        return SystemNotifyOutcome::Unavailable;
-    };
-    let Some((_status, stdout)) =
-        wait_child_output_bounded(child, Duration::from_secs(timeout_secs.saturating_add(10)))
-    else {
-        return SystemNotifyOutcome::Unavailable;
-    };
-    parse_windows_toast_result(&stdout)
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let unavailable = SystemNotifyOutcome::Unavailable;
+    let child = cmd.spawn().map_err(|_| unavailable.clone())?;
+    let limit = timeout_secs.map_or(5, |secs| secs + 10);
+    let (status, stdout) =
+        wait_child_output_bounded(child, Duration::from_secs(limit)).ok_or(unavailable.clone())?;
+    if status.is_none() {
+        return Err(SystemNotifyOutcome::TimedOut);
+    }
+    if !status.is_some_and(|s| s.success()) {
+        return Err(unavailable);
+    }
+    if timeout_secs.is_some() {
+        return Err(parse_windows_toast_result(&stdout));
+    }
+    if stdout.trim() == "SENT" {
+        Ok(())
+    } else {
+        Err(unavailable)
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -420,20 +447,7 @@ fn run_linux_desktop_notification(
     if !status.success() {
         // Older `libnotify` (< 0.8) rejects `--wait`/`--action`: emit a basic non-blocking
         // notification with Malo branding and return `Unavailable` so the window opens directly.
-        let mut fallback = Command::new(&notify_bin);
-        fallback.arg("--app-name=Malo");
-        if let Some(ico) = icon_path {
-            fallback.arg("--icon").arg(ico);
-        }
-        if let Ok(fb_child) = fallback
-            .args(["--", title, &safe_body])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            let _ = wait_child_output_bounded(fb_child, Duration::from_secs(3));
-        }
+        let _ = linux_notice(&notify_bin, title, body, icon_path);
         return SystemNotifyOutcome::Unavailable;
     }
     if trimmed == "default" {
@@ -506,27 +520,109 @@ fn run_macos_notification(
     }
 
     // Built-in macOS Notification Center alert via osascript (zero buttons, zero third-party deps).
-    if let Some(osascript) = crate::resolve_trusted_system_binary("osascript")
-        && let Ok(child) = Command::new(&osascript)
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title (item 1 of argv)",
-                "-e",
-                "end run",
-                "--",
-                title,
-                body,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    {
-        let _ = wait_child_output_bounded(child, Duration::from_secs(5));
-    }
+    let _ = mac_notice(title, body);
     SystemNotifyOutcome::Unavailable
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn submit(cmd: &mut Command) -> bool {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+        .and_then(|child| wait_child_output_bounded(child, Duration::from_secs(3)))
+        .is_some_and(|(status, _)| status.is_some_and(|s| s.success()))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_notice(bin: &Path, title: &str, body: &str, icon: Option<&Path>) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--app-name=Malo");
+    if let Some(path) = icon {
+        cmd.arg("--icon").arg(path);
+    }
+    submit(cmd.args(["--", title, &escape_pango_markup(body)]))
+}
+
+#[cfg(target_os = "macos")]
+fn mac_notice(title: &str, body: &str) -> bool {
+    crate::resolve_trusted_system_binary("osascript").is_some_and(|bin| {
+        submit(Command::new(bin).args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+            "--",
+            title,
+            body,
+        ]))
+    })
+}
+
+/// Returns backend acceptance only, not proof of display or a user action.
+#[must_use]
+pub fn send_system_notice(title: &str, body: &str, portable: bool, state_dir: &Path) -> bool {
+    let title = sanitize_notif_field(title, MAX_NOTIF_TITLE_BYTES);
+    let body = sanitize_notif_field(body, MAX_NOTIF_BODY_BYTES);
+    if title.is_empty() || body.is_empty() {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let icon = ensure_notification_icon_file(state_dir);
+        run_windows_toast_via_powershell(
+            &crate::windows_powershell_path(),
+            &title,
+            &body,
+            None,
+            portable,
+            icon.as_deref().and_then(Path::to_str),
+            false,
+        )
+        .is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if crate::linux::detect_wsl2() {
+            let icon = ensure_notification_icon_file(state_dir)
+                .as_deref()
+                .and_then(linux_path_to_windows_wslpath);
+            return run_windows_toast_via_powershell(
+                Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"),
+                &title,
+                &body,
+                None,
+                portable,
+                icon.as_deref(),
+                true,
+            )
+            .is_ok();
+        }
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
+            return false;
+        }
+        crate::resolve_trusted_system_binary("notify-send").is_some_and(|bin| {
+            linux_notice(
+                &bin,
+                &title,
+                &body,
+                ensure_notification_icon_file(state_dir).as_deref(),
+            )
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (portable, state_dir);
+        mac_notice(&title, &body)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (portable, state_dir);
+        false
+    }
 }
 
 /// Sends a real OS system notification branded as **Malo** (zero buttons inside the notification,
@@ -552,11 +648,13 @@ pub fn wait_system_notification_before_popup(
             &ps,
             &safe_title,
             &safe_body,
-            safe_timeout,
+            Some(safe_timeout),
             portable,
             icon_str,
             false,
         )
+        .err()
+        .unwrap_or(SystemNotifyOutcome::Unavailable)
     }
 
     #[cfg(target_os = "linux")]
@@ -571,11 +669,13 @@ pub fn wait_system_notification_before_popup(
                 ps,
                 &safe_title,
                 &safe_body,
-                safe_timeout,
+                Some(safe_timeout),
                 portable,
                 icon_win.as_deref(),
                 true,
-            );
+            )
+            .err()
+            .unwrap_or(SystemNotifyOutcome::Unavailable);
         }
         run_linux_desktop_notification(&safe_title, &safe_body, safe_timeout, icon.as_deref())
     }
@@ -597,6 +697,31 @@ pub fn wait_system_notification_before_popup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notice_rejects_empty_fields_before_dispatch() {
+        assert!(!send_system_notice(" ", "body", true, Path::new(".")));
+        assert!(!send_system_notice("title", "\t", false, Path::new(".")));
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            assert_eq!(
+                parse_windows_toast_result("SENT"),
+                SystemNotifyOutcome::Unavailable
+            );
+            assert!(
+                run_windows_toast_via_powershell(
+                    Path::new("."),
+                    "title",
+                    "body",
+                    None,
+                    true,
+                    None,
+                    false
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn sanitizes_notification_fields_and_script_has_malo_branding_zero_encoded_or_buttons() {

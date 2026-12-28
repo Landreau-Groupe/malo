@@ -1,3 +1,6 @@
+mod grants;
+
+use grants::{Reuse, Source};
 use std::process::Command;
 
 use malo_core::audit::{AuditCategory, AuditDecision, AuditRisk};
@@ -29,6 +32,7 @@ use crate::context::{
 pub fn run_ssh(ctx: &mut AppContext, args: &SshArgs) -> Result<i32> {
     match &args.subcommand {
         SshSubcommand::Host(host_args) => run_host_action(ctx, &host_args.action),
+        SshSubcommand::Grants { action } => grants::manage(ctx, action),
         SshSubcommand::Exec(exec_args) => run_exec(ctx, exec_args),
         SshSubcommand::Connect(c_args) => ssh_extra::run_connect(ctx, c_args),
         SshSubcommand::Ping(p_args) => ssh_extra::run_ping(ctx, p_args),
@@ -609,6 +613,19 @@ pub(crate) fn print_ssh_blocked(
     commands: &[String],
 ) {
     eprintln!("{label} : {}", strip_unsafe_display_chars(reason));
+    if !ctx.config.ssh.allow_raw_approved
+        && matches!(commands, [one] if malo_core::ssh_grants::can_remember_command(one, true))
+        && ctx
+            .config
+            .ssh
+            .hosts
+            .iter()
+            .any(|h| h.alias == host_alias && h.environment == Environment::Dev)
+    {
+        eprintln!(
+            "MariaDB : le mode SSH avancé (allow_raw_approved) est désactivé. Seul l’opérateur peut décider de l’activer dans Paramètres. Aucun accord n’a été enregistré."
+        );
+    }
     if reason.to_ascii_lowercase().contains("hôte ssh inconnu") {
         eprintln!(
             "Config active : {}",
@@ -796,8 +813,31 @@ fn run_exec(ctx: &mut AppContext, args: &SshExecArgs) -> Result<i32> {
         return Ok(EXIT_ALERT);
     }
 
-    let approval_req = combine_approval_request(&prepared_batch, first);
-    let approval = request_human_approval(ctx, &approval_req)?;
+    let key = grants::key(ctx, args, &prepared_batch);
+    if let Some(key) = key.as_ref() {
+        match grants::reuse(ctx, key)? {
+            Reuse::Ask => (),
+            Reuse::Block(code) => return Ok(code),
+            Reuse::Allow => {
+                return execute_approved_batch(ctx, &prepared_batch, first, Source::Automatic);
+            }
+        }
+    }
+    approve_batch(ctx, &prepared_batch, first, key.as_ref())
+}
+
+#[allow(
+    clippy::print_stderr,
+    reason = "afficher l'échec d'audit après refus sans autoriser l'exécution"
+)]
+fn approve_batch(
+    ctx: &AppContext,
+    prepared_batch: &[SshPreparedRequest],
+    first: &SshPreparedRequest,
+    key: Option<&malo_core::ssh_grants::GrantKey>,
+) -> Result<i32> {
+    let approval_req = combine_approval_request(prepared_batch, first);
+    let approval = request_human_approval(ctx, &approval_req, key.is_some())?;
     if approval.decision == ApprovalDecision::Deny {
         let human_reason = if approval.human_reason.is_empty() {
             "refusé par l'opérateur".to_owned()
@@ -823,7 +863,15 @@ fn run_exec(ctx: &mut AppContext, args: &SshExecArgs) -> Result<i32> {
         return Ok(EXIT_HUMAN_DENIED);
     }
 
-    execute_approved_batch(ctx, &prepared_batch, first)
+    let source = match (approval.decision, key) {
+        (ApprovalDecision::AllowOnce, _) => Source::Manual,
+        (ApprovalDecision::RememberDev, Some(grant)) => {
+            grants::remember(ctx, grant)?;
+            Source::Saved
+        }
+        _ => return Err(MaloError::Policy("décision SSH hors périmètre".into())),
+    };
+    execute_approved_batch(ctx, prepared_batch, first, source)
 }
 
 fn combine_approval_request(
@@ -856,6 +904,7 @@ fn execute_approved_batch(
     ctx: &AppContext,
     prepared_batch: &[SshPreparedRequest],
     first: &SshPreparedRequest,
+    source: Source,
 ) -> Result<i32> {
     let remote_batch = first
         .commands
@@ -870,10 +919,18 @@ fn execute_approved_batch(
         // Fail-closed: refuse to execute SSH if mandatory audit entry cannot be persisted.
         ctx.append_audit(
             AuditCategory::Ssh,
-            "ssh_exec",
+            if source == Source::Automatic {
+                "ssh_exec_auto"
+            } else {
+                "ssh_exec"
+            },
             AuditDecision::Allow,
             &prepared.host_alias,
-            "human",
+            if source == Source::Automatic {
+                "automatic"
+            } else {
+                "human"
+            },
             risk_to_audit(prepared.overall_risk),
             &format!(
                 "{} commande(s) approuvée(s) (sha256:{short_digest})",
@@ -890,6 +947,7 @@ fn execute_approved_batch(
             ctx,
             &remote_batch,
             &prepared.ssh_argv,
+            source,
             ctx.config
                 .ssh
                 .hosts
@@ -990,24 +1048,31 @@ fn build_ssh_exec_approval_request(
     prepared: &SshPreparedRequest,
     id: String,
     nonce: String,
-    is_prod_critical: bool,
-    is_raw_critical: bool,
+    kind: ApprovalKind,
     timeout_secs: u64,
 ) -> ApprovalRequest {
     let self_info = malo_os::read_process_info(std::process::id());
-    let is_critical = is_prod_critical || is_raw_critical;
+    let is_critical = kind.is_critical();
+    let mut target = prepared.host_alias.clone();
+    if kind.offers_dev_grant() {
+        target = format!("{} · {}", prepared.host_alias, prepared.target);
+        for pair in prepared.ssh_argv.windows(2) {
+            if let [flag, value] = pair
+                && matches!(flag.as_str(), "-J" | "-i")
+            {
+                target.push_str(" · ");
+                target.push_str(flag);
+                target.push(' ');
+                target.push_str(value);
+            }
+        }
+    }
     ApprovalRequest {
         version: IPC_PROTOCOL_VERSION,
         id,
         nonce,
-        kind: if is_prod_critical {
-            ApprovalKind::ProdSshExec
-        } else if is_raw_critical {
-            ApprovalKind::RawSshExec
-        } else {
-            ApprovalKind::SshExec
-        },
-        target: prepared.host_alias.clone(),
+        kind,
+        target,
         action: format!("ssh [{}]", prepared.environment.as_str()),
         risk: if is_critical {
             malo_core::ssh::RiskLevel::Dangereux
@@ -1019,7 +1084,7 @@ fn build_ssh_exec_approval_request(
         caller_cmd_untrusted: "malo ssh exec".to_owned(),
         reason_unverified: prepared.reason_unverified.clone(),
         timeout_seconds: timeout_secs,
-        allow_ttl_seconds: 0, // SSH executions are always one-shot approval.
+        allow_ttl_seconds: 0, // A saved dev rule is never a blanket time window.
         commands: prepared.commands.iter().map(|c| c.raw.clone()).collect(),
     }
 }
@@ -1027,6 +1092,7 @@ fn build_ssh_exec_approval_request(
 fn request_human_approval(
     ctx: &AppContext,
     prepared: &SshPreparedRequest,
+    eligible: bool,
 ) -> Result<ApprovalResponse> {
     let nonce = malo_os::generate_nonce_hex()?;
     let short_nonce = nonce.get(..8).unwrap_or(&nonce);
@@ -1062,14 +1128,15 @@ fn request_human_approval(
             human_reason: deny_reason,
         });
     }
-    let req = build_ssh_exec_approval_request(
-        prepared,
-        id,
-        nonce,
-        is_prod_critical,
-        is_raw_critical,
-        timeout_secs,
-    );
+    let kind = match (is_prod_critical, is_raw_critical, eligible) {
+        (true, _, _) => ApprovalKind::ProdSshExec,
+        (false, true, true) => ApprovalKind::DevSqlRead,
+        (false, false, true) => ApprovalKind::DevSshRead,
+        (false, true, false) => ApprovalKind::RawSshExec,
+        _ => ApprovalKind::SshExec,
+    };
+    let req = build_ssh_exec_approval_request(prepared, id, nonce, kind, timeout_secs);
+    malo_core::ipc_proto::validate_approval_request(&req)?;
 
     #[cfg(target_os = "linux")]
     {
@@ -1255,6 +1322,7 @@ fn execute_approved_ssh(
     ctx: &AppContext,
     remote_batch: &str,
     exec_argv: &[String],
+    source: Source,
     password_secret: Option<&str>,
 ) -> Result<i32> {
     use std::io::Write;
@@ -1263,6 +1331,26 @@ fn execute_approved_ssh(
     let ssh_bin = ssh_extra::require_openssh_binary("ssh")?;
 
     let mut cmd = Command::new(&ssh_bin);
+    if source != Source::Manual {
+        // The same hardened transport is used on enrollment and reuse. Ignore
+        // editable OpenSSH host aliases/multiplexers, never accept new host keys,
+        // and never feed stdin into a command with repeatable approval.
+        cmd.args([
+            "-F",
+            "none",
+            "-n",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ControlPath=none",
+        ])
+        .stdin(std::process::Stdio::null())
+        .env_remove("SSH_ASKPASS")
+        .env_remove("SSH_ASKPASS_REQUIRE");
+        if password_secret.is_none() {
+            cmd.args(["-o", "BatchMode=yes"]);
+        }
+    }
     cmd.args(exec_argv).arg(remote_batch);
     if let Some(sec_name) = password_secret {
         let pwd = crate::commands::vault::load_decrypted_secret(ctx, sec_name)?;

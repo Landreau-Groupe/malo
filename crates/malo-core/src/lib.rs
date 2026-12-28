@@ -12,6 +12,7 @@ pub mod paths;
 pub mod policy;
 pub mod sanitize;
 pub mod ssh;
+pub mod ssh_grants;
 pub mod ssh_ops;
 pub mod sudo;
 pub mod time;

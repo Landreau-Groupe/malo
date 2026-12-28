@@ -39,48 +39,7 @@ allow = [
     "0BSD",
 ]
 
-# Exception strictement limitée aux crates Slint sous LicenseRef-Slint-Royalty-free-2.0
-# (attribution incluse dans la distribution, zéro copyleft GPL forcé).
-[[licenses.exceptions]]
-crate = "slint"
-allow = ["LicenseRef-Slint-Royalty-free-2.0"]
-
-[[licenses.exceptions]]
-crate = "slint-build"
-allow = ["LicenseRef-Slint-Royalty-free-2.0"]
-
-[[licenses.exceptions]]
-crate = "slint-macros"
-allow = ["LicenseRef-Slint-Royalty-free-2.0"]
-
-[[licenses.exceptions]]
-crate = "i-slint-common"
-allow = ["LicenseRef-Slint-Royalty-free-2.0"]
-
-[[licenses.exceptions]]
-crate = "i-slint-compiler"
-allow = ["LicenseRef-Slint-Royalty-free-2.0"]
-
-[[licenses.exceptions]]
-crate = "i-slint-core"
-allow = ["LicenseRef-Slint-Royalty-free-2.0"]
-
-[[licenses.exceptions]]
-crate = "i-slint-core-macros"
-allow = ["LicenseRef-Slint-Royalty-free-2.0"]
-
-[[licenses.exceptions]]
-crate = "i-slint-backend-selector"
-allow = ["LicenseRef-Slint-Royalty-free-2.0"]
-
-[[licenses.exceptions]]
-crate = "i-slint-backend-winit"
-allow = ["LicenseRef-Slint-Royalty-free-2.0"]
-
-[[licenses.exceptions]]
-crate = "i-slint-renderer-software"
-allow = ["LicenseRef-Slint-Royalty-free-2.0"]
-
+# Toutes les dépendances (y compris wgpu, winit, ab_glyph, png, arboard) sont sous licences permissives.
 [licenses.private]
 ignore = true
 

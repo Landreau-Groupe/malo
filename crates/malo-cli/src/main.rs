@@ -136,30 +136,7 @@ fn dispatch_popup(args: &crate::cli::PopupArgs) -> Result<i32> {
         malo_ui::popup::run_popup_stdio(has_gui)?;
     } else if args.stdio_approval_notify {
         malo_ui::popup::run_popup_stdio_with_gate(has_gui, |req| {
-            if !has_gui {
-                return None;
-            }
-            let body = context::notification_body_from_reason(
-                &req.reason_unverified,
-                format!("{} ({})", req.target, req.action),
-            );
-            match malo_os::notify::wait_system_notification_before_popup(
-                "Accès fichier protégé",
-                &body,
-                req.timeout_seconds,
-                false,
-                std::path::Path::new(""),
-            ) {
-                malo_os::notify::SystemNotifyOutcome::Clicked
-                | malo_os::notify::SystemNotifyOutcome::Unavailable => None,
-                malo_os::notify::SystemNotifyOutcome::TimedOut => Some(format!(
-                    "délai expiré ({} s) : notification système non ouverte (fail-closed)",
-                    req.timeout_seconds
-                )),
-                malo_os::notify::SystemNotifyOutcome::Dismissed => {
-                    Some("notification système ignorée par l'opérateur (fail-closed)".to_owned())
-                }
-            }
+            context::guard_notification_gate(req, has_gui, false, std::path::Path::new(""))
         })?;
     } else if args.stdio_secret_prompt {
         malo_ui::secret_popup::run_secret_prompt_stdio(has_gui)?;
@@ -206,6 +183,7 @@ fn dispatch_popup(args: &crate::cli::PopupArgs) -> Result<i32> {
             ApprovalDecision::Deny => "Refusé",
             ApprovalDecision::AllowOnce => "Autorisé une fois",
             ApprovalDecision::AllowTtl => "Autorisé temporairement",
+            ApprovalDecision::RememberDev => "Accord dev simulé (non enregistré)",
         };
         let reason = if resp.human_reason.is_empty() {
             String::new()

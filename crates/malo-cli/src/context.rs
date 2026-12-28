@@ -179,9 +179,39 @@ pub fn gate_with_system_notification(
     }
 }
 
+/// A protected read is always opt-in, including if the general notification
+/// preference was disabled or the desktop cannot report an actual click.
+pub fn guard_notification_gate(
+    req: &malo_core::ipc_proto::ApprovalRequest,
+    has_gui: bool,
+    portable: bool,
+    state_dir: &Path,
+) -> Option<String> {
+    use malo_os::notify::{SystemNotifyOutcome, wait_system_notification_before_popup};
+    if !has_gui {
+        return Some("session graphique indisponible ; lecture refusée".into());
+    }
+    match wait_system_notification_before_popup(
+        "Demande officielle de lecture",
+        "Un agent demande le contenu d’un fichier protégé. Ouvrir pour vérifier le chemin et le motif.",
+        req.timeout_seconds,
+        portable,
+        state_dir,
+    ) {
+        SystemNotifyOutcome::Clicked => None,
+        SystemNotifyOutcome::Unavailable => {
+            Some("notification interactive indisponible ; aucune fenêtre ouverte".into())
+        }
+        SystemNotifyOutcome::Dismissed => {
+            Some("notification système ignorée par l'opérateur".into())
+        }
+        SystemNotifyOutcome::TimedOut => Some("délai expiré : notification non ouverte".into()),
+    }
+}
+
 /// Checks whether the immutable system Level 3 config declares `SystemShield`.
 /// Any error other than `NotFound` fails closed.
-fn system_level3_is_active() -> Result<Option<(AppPaths, MaloConfig)>> {
+pub(crate) fn system_level3_is_active() -> Result<Option<(AppPaths, MaloConfig)>> {
     let sys_paths = resolve_level3_system_paths()?;
     match std::fs::symlink_metadata(&sys_paths.config_file) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),

@@ -67,6 +67,30 @@ pub struct GuardPolicy {
     file_rules: Vec<CompiledFileRule>,
 }
 
+/// A one-file request is not an alternate way to export credentials. Apply the
+/// built-in sensitive names, including on case-insensitive volumes and even if
+/// the operator removed a glob from the active interception policy.
+#[must_use]
+pub fn reserved_read_target(path: &Path) -> bool {
+    use std::sync::OnceLock;
+    static RESERVED: OnceLock<Option<globset::GlobSet>> = OnceLock::new();
+    let names = RESERVED.get_or_init(|| {
+        let mut patterns = globset::GlobSetBuilder::new();
+        for rule in crate::config::default_file_rules() {
+            patterns.add(
+                globset::GlobBuilder::new(&rule.glob)
+                    .case_insensitive(true)
+                    .build()
+                    .ok()?,
+            );
+        }
+        patterns.build().ok()
+    });
+    path.iter()
+        .any(|s| s.eq_ignore_ascii_case(".ssh") || s.eq_ignore_ascii_case("ssh-grants"))
+        || names.as_ref().is_none_or(|s| s.is_match(path))
+}
+
 /// Returns immutable OS anti-deadlock exclusions for the selected platform.
 /// Note: `/proc` is intentionally NOT broadly excluded; `FAN_MARK_FILESYSTEM` must never target `procfs`.
 #[must_use]

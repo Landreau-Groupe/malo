@@ -1,0 +1,378 @@
+// Instanced anti-aliased SDF optical frosted-glass UI + Spherical Optical Lens Fusion +
+// Sculpted Chrome Hardware Knobs + Crisp Glyph Atlas shader.
+// Samples the real Dual-Kawase blurred 3D backdrop texture for true visionOS frosted glass
+// with double specular bevel rims, inner thickness shadows, and seamless 3D capsule fusion.
+
+struct HudUniform {
+    viewport: vec4<f32>, // xy = physical width, height; z = encode_srgb (0 or 1); w = time
+};
+
+@group(0) @binding(0)
+var<uniform> hud: HudUniform;
+@group(0) @binding(1)
+var atlas_tex: texture_2d<f32>;
+@group(0) @binding(2)
+var atlas_samp: sampler;
+@group(0) @binding(3)
+var backdrop_tex: texture_2d<f32>;
+
+// Per-instance record (80 bytes aligned cleanly for WGSL).
+struct Inst {
+    @location(0) rect: vec4<f32>,        // x, y, w, h (physical px)
+    @location(1) uv_rect: vec4<f32>,     // glyphs: u0,v0,u1,v1 | glass(0): frost, refract, grain, recess | lens(5): zenith, flank_coral, rim, vignette
+    @location(2) fill: vec4<f32>,        // sRGB rgba fill (or glyph color)
+    @location(3) border: vec4<f32>,      // sRGB rgba border/rim (or bottom color for kind 3)
+    @location(4) params: vec4<f32>,      // x = radius, y = border_width, z = kind, w = extra
+};
+// kind:
+//   0 = rounded glass/frosted SDF rect (uv_rect.x > 0 activates real blurred 3D backdrop sampling!)
+//   1 = text glyph (samples atlas R channel for crisp AA coverage)
+//   2 = soft outer shadow / glow under rounded rect (extra = blur px)
+//   3 = sculpted 3D bevelled physical glass button OR chrome studio-horizon metallic knob
+//   4 = circle arc ring / spinner (extra = fill ratio 0..1, border_width = stroke width)
+//   5 = SPHERICAL OPTICAL GLASS LENS OVERLAY (drawn ON TOP of capsule HUD for seamless 3D+HUD fusion!)
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) local_px: vec2<f32>,
+    @location(1) size_px: vec2<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) fill: vec4<f32>,
+    @location(4) border: vec4<f32>,
+    @location(5) params: vec4<f32>,
+    @location(6) glass_opts: vec4<f32>,
+};
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow(max((c + 0.055) / 1.055, vec3<f32>(0.0)), vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+fn encode_out_linear(lin: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(clamped, linear_to_srgb(clamped), hud.viewport.z > 0.5);
+}
+
+fn srgb_to_target(c: vec3<f32>) -> vec3<f32> {
+    if hud.viewport.z > 0.5 {
+        return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return srgb_to_linear(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+fn sdf_round_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - b + vec2<f32>(r);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fn hash_grain(p: vec2<f32>) -> f32 {
+    let h = dot(p, vec2<f32>(127.1, 311.7));
+    return fract(sin(h) * 43758.5453) - 0.5;
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+    );
+    let c = corners[vi];
+    let pad = select(0.0, inst.params.w + 2.0, inst.params.z > 1.5 && inst.params.z < 2.5);
+    let p_px = inst.rect.xy - vec2<f32>(pad) + c * (inst.rect.zw + vec2<f32>(pad * 2.0));
+    let ndc = vec2<f32>(
+        (p_px.x / hud.viewport.x) * 2.0 - 1.0,
+        1.0 - (p_px.y / hud.viewport.y) * 2.0,
+    );
+    var out: VsOut;
+    out.pos = vec4<f32>(ndc, 0.0, 1.0);
+    out.local_px = c * (inst.rect.zw + vec2<f32>(pad * 2.0)) - vec2<f32>(pad);
+    out.size_px = inst.rect.zw;
+    out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, c);
+    out.fill = inst.fill;
+    out.border = inst.border;
+    out.params = inst.params;
+    out.glass_opts = inst.uv_rect;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let kind = in.params.z;
+
+    // Kind 1: Crisp glyph from atlas
+    if kind > 0.5 && kind < 1.5 {
+        let cov = textureSample(atlas_tex, atlas_samp, in.uv).r;
+        let alpha = in.fill.a * cov;
+        if alpha <= 0.002 {
+            discard;
+        }
+        let col = srgb_to_target(in.fill.rgb);
+        return vec4<f32>(col * alpha, alpha);
+    }
+
+    let half_s = in.size_px * 0.5;
+    let p = in.local_px - half_s;
+    let rad = min(in.params.x, min(half_s.x, half_s.y));
+
+    // Kind 2: Soft outer shadow / backlit glow
+    if kind > 1.5 && kind < 2.5 {
+        let blur = max(in.params.w, 1.0);
+        let d = sdf_round_box(p, half_s, rad);
+        let glow = clamp(1.0 - smoothstep(-blur * 0.15, blur, d), 0.0, 1.0);
+        let a = in.fill.a * glow * glow;
+        if a <= 0.001 {
+            discard;
+        }
+        let col = srgb_to_target(in.fill.rgb);
+        return vec4<f32>(col * a, a);
+    }
+
+    // Kind 5: SPHERICAL OPTICAL GLASS LENS OVERLAY (drawn ON TOP of capsule interior HUD!)
+    // Projects curved zenith skylight dome highlight, left/right internal coral wall refraction,
+    // double optical wall rim, and spherical optical depth vignette — ZERO flat 2D sticker seam!
+    if kind > 4.5 {
+        let r_px = min(half_s.x, half_s.y);
+        let pn = p / max(r_px, 1.0); // normalized -1..+1 circle coordinates
+        let rr = length(pn);
+        let aa_r = 1.5 / max(r_px, 1.0);
+        let circle_cov = clamp(1.0 - smoothstep(1.0 - aa_r, 1.0 + aa_r, rr), 0.0, 1.0);
+        if circle_cov <= 0.002 {
+            discard;
+        }
+
+        let zenith_str = in.glass_opts.x;
+        let flank_str = in.glass_opts.y;
+        let rim_str = in.glass_opts.z;
+        let vig_str = in.glass_opts.w;
+
+        // 1. Lush curved zenithal studio skylight reflection crescent STRICTLY in top 22% dome cap
+        // (sits cleanly ABOVE the interior title/badge so text stays 100% razor-crisp!)
+        let dome_p = vec2<f32>(pn.x * 1.04, (pn.y + 0.80) * 2.15);
+        let dome_r = length(dome_p);
+        let zenith_arc = smoothstep(0.62, 0.04, dome_r)
+            * smoothstep(0.99, 0.76, rr)
+            * smoothstep(-0.44, -0.76, pn.y);
+        // Razor-sharp top curved glass dome highlight
+        let top_crescent = exp(-pow((rr - 0.945) * 24.0, 2.0)) * smoothstep(-0.48, -0.96, pn.y);
+
+        // 2. Warm rose-copper internal wall refraction strictly hugging the curved outer flanks (rr > 0.80!)
+        let flank_band = exp(-pow((rr - 0.915) * 16.0, 2.0))
+            * pow(clamp(abs(pn.x), 0.0, 1.0), 2.0)
+            * smoothstep(0.76, 0.10, abs(pn.y));
+        let flank_inner_glow = smoothstep(0.76, 0.95, rr) * smoothstep(1.01, 0.92, rr)
+            * pow(clamp(abs(pn.x), 0.0, 1.0), 2.4) * smoothstep(0.74, 0.08, abs(pn.y));
+
+        // 3. Double optical glass wall thickness rim (outer razor edge + subtle secondary inner wall)
+        let outer_wall = exp(-pow((rr - 0.988) * 38.0, 2.0)) * (0.52 + 0.48 * clamp(-pn.y * 0.5 + 0.5, 0.0, 1.0));
+        let inner_wall = exp(-pow((rr - 0.935) * 30.0, 2.0)) * 0.28;
+        // Soft curved bottom bounce crescent along the bottom rim of the sphere
+        let bot_bounce = exp(-pow((rr - 0.955) * 26.0, 2.0)) * smoothstep(0.45, 0.94, pn.y) * 0.50;
+
+        // 4. Mask out the 4 corner metallic bolt sockets (at ±41°, ±139°, r ≈ 0.86) so real 3D metal stays 100% crisp!
+        let bolt_x = 0.648;
+        let bolt_y = 0.564;
+        let db = min(
+            min(length(pn - vec2<f32>(bolt_x, bolt_y)), length(pn - vec2<f32>(-bolt_x, bolt_y))),
+            min(length(pn - vec2<f32>(bolt_x, -bolt_y)), length(pn - vec2<f32>(-bolt_x, -bolt_y))),
+        );
+        let bolt_clear = smoothstep(0.085, 0.145, db);
+
+        // 5. Subtle spherical depth curvature darkening ONLY right at the outer 14% rim
+        let rim_dark = smoothstep(0.82, 0.995, rr) * vig_str * 0.34 * bolt_clear;
+
+        let coral_col = srgb_to_target(in.fill.rgb);
+        let glacier_col = srgb_to_target(in.border.rgb);
+
+        let light_add = (glacier_col * (zenith_arc * 0.38 * zenith_str + top_crescent * 0.58 * zenith_str + outer_wall * 0.50 * rim_str + inner_wall * 0.24 * rim_str + bot_bounce * 0.44 * rim_str)
+            + coral_col * (flank_band * 0.40 * flank_str + flank_inner_glow * 0.22 * flank_str)) * bolt_clear;
+
+        let spec_a = clamp(
+            rim_dark
+                + (zenith_arc * 0.12 * zenith_str
+                    + top_crescent * 0.24 * zenith_str
+                    + flank_band * 0.12 * flank_str
+                    + outer_wall * 0.34 * rim_str) * bolt_clear,
+            0.0,
+            0.72,
+        );
+        return vec4<f32>(light_add * circle_cov, spec_a * circle_cov);
+    }
+
+    // Kind 4: Circular progress arc / ring
+    if kind > 3.5 {
+        let r_mid = min(half_s.x, half_s.y) - in.params.y * 0.5;
+        let dist = abs(length(p) - r_mid) - in.params.y * 0.5;
+        let cov = clamp(0.5 - dist, 0.0, 1.0);
+        let angle = atan2(p.x, -p.y);
+        let frac = select(angle / 6.2831853, (angle + 6.2831853) / 6.2831853, angle < 0.0);
+        let ratio = clamp(in.params.w, 0.0, 1.0);
+        let is_on = select(0.22, 1.0, frac <= ratio);
+        let col_srgb = mix(in.border.rgb, in.fill.rgb, is_on);
+        let alpha = cov * mix(in.border.a, in.fill.a, is_on);
+        if alpha <= 0.002 {
+            discard;
+        }
+        let col = srgb_to_target(col_srgb);
+        return vec4<f32>(col * alpha, alpha);
+    }
+
+    let d = sdf_round_box(p, half_s, rad);
+    let aa = max(fwidth(d), 0.6);
+    let shape_cov = clamp(0.5 - d / aa, 0.0, 1.0);
+    if shape_cov <= 0.002 {
+        discard;
+    }
+
+    let y_norm = clamp(in.local_px.y / max(in.size_px.y, 1.0), 0.0, 1.0);
+    let x_norm = clamp(in.local_px.x / max(in.size_px.x, 1.0), 0.0, 1.0);
+
+    // Kind 3: Sculpted 3D bevelled optical glass button OR chrome studio-horizon watch-crown knob!
+    if kind > 2.5 && kind < 3.5 {
+        let is_round_knob = abs(in.size_px.x - in.size_px.y) < 3.5 && in.size_px.x < 40.0;
+        if is_round_knob {
+            // Precision machined chrome / brushed-steel ball bearing knob with real studio horizon!
+            let kn = p / max(half_s.x, 1.0);
+            let kr = length(kn);
+            let kz = sqrt(max(1.0 - kr * kr, 0.02));
+            // Classic brushed-steel horizon reflection: bright sky top -> dark charcoal horizon -> cool silver bottom
+            let sky_band = smoothstep(0.10, -0.78, kn.y);
+            let dark_horizon = exp(-pow((kn.y + 0.02) * 5.2, 2.0));
+            let bot_bounce = smoothstep(0.12, 0.85, kn.y) * 0.65;
+            var metal = mix(vec3<f32>(0.50, 0.60, 0.72), vec3<f32>(0.96, 0.99, 1.0), sky_band);
+            metal = mix(metal, vec3<f32>(0.18, 0.24, 0.33), dark_horizon * 0.72);
+            metal += vec3<f32>(0.24, 0.34, 0.45) * bot_bounce;
+            // Subtle concentric lathe-turned metallic ring sheen + sharp offset specular highlight
+            let lathe = sin(kr * 24.0) * 0.022;
+            let spec_pt = exp(-dot(kn - vec2<f32>(-0.28, -0.34), kn - vec2<f32>(-0.28, -0.34)) * 22.0) * 0.58;
+            let edge_bevel = smoothstep(0.76, 0.98, kr) * (0.45 - 0.35 * kn.y);
+            let rgb_srgb = clamp(metal * (0.74 + 0.26 * kz) + vec3<f32>(lathe + spec_pt + edge_bevel * 0.30), vec3<f32>(0.0), vec3<f32>(1.0));
+            let col = srgb_to_target(rgb_srgb);
+            return vec4<f32>(col * shape_cov, shape_cov);
+        }
+
+        // Sculpted backlit optical glass-ceramic pill button (Refuser / Primary)
+        var rgb_srgb = mix(in.fill.rgb, in.border.rgb, smoothstep(0.0, 1.0, y_norm));
+        let a_base = mix(in.fill.a, in.border.a, y_norm);
+        let bw = max(in.params.y, 1.25);
+        let inner = clamp(0.5 - (d + bw) / aa, 0.0, 1.0);
+        let rim = shape_cov - inner;
+        let top_lit = smoothstep(0.64, 0.0, y_norm);
+        rgb_srgb += vec3<f32>(0.38, 0.44, 0.50) * top_lit * rim * 0.96;
+        let bot_shade = smoothstep(0.54, 1.0, y_norm);
+        rgb_srgb *= 1.0 - 0.20 * bot_shade * rim;
+        // Curved optical top lens sheen + internal lower backlit radiance
+        let sheen = pow(clamp(1.0 - y_norm * 2.4, 0.0, 1.0), 2.1) * (0.12 + in.params.w * 0.16);
+        let inner_glow = pow(clamp((y_norm - 0.45) / 0.55, 0.0, 1.0), 2.0) * (1.0 - abs(x_norm - 0.5) * 1.4) * 0.14;
+        rgb_srgb += vec3<f32>(sheen) + in.fill.rgb * max(inner_glow, 0.0);
+        let final_a = shape_cov * a_base;
+        let col = srgb_to_target(rgb_srgb);
+        return vec4<f32>(col * final_a, final_a);
+    }
+
+    // Kind 0: Rounded glass/frosted panel
+    let frost_mix = clamp(in.glass_opts.x, 0.0, 1.0);
+    let refract_amt = in.glass_opts.y;
+    let grain_amt = in.glass_opts.z;
+    let inner_recess = in.glass_opts.w;
+
+    if frost_mix > 0.01 {
+        // ── TRUE VISIONOS FROSTED OPTICAL GLASS (samples Dual-Kawase blurred 3D backdrop!) ──
+        let screen_uv = in.pos.xy / max(hud.viewport.xy, vec2<f32>(1.0));
+        // Subtle lens refraction near the curved bezel edge
+        let edge_band = clamp(1.0 + d / max(min(half_s.x, half_s.y) * 0.22, 12.0), 0.0, 1.0);
+        let dir_from_center = normalize(p + vec2<f32>(0.0001));
+        let ref_off = dir_from_center * (edge_band * edge_band * refract_amt * 0.014);
+        let uv_b = clamp(screen_uv + ref_off, vec2<f32>(0.002), vec2<f32>(0.998));
+
+        // Tiny chromatic dispersion only right at the curved optical glass bevel edge
+        let disp = dir_from_center * (edge_band * edge_band * refract_amt * 0.0026);
+        let bg_r = textureSample(backdrop_tex, atlas_samp, clamp(uv_b + disp, vec2<f32>(0.002), vec2<f32>(0.998))).r;
+        let bg_g = textureSample(backdrop_tex, atlas_samp, uv_b).g;
+        let bg_b = textureSample(backdrop_tex, atlas_samp, clamp(uv_b - disp, vec2<f32>(0.002), vec2<f32>(0.998))).b;
+        var glass_lin = vec3<f32>(bg_r, bg_g, bg_b);
+
+        // Dampen extreme background highlights so white typography stays effortlessly legible
+        glass_lin = glass_lin / (vec3<f32>(1.0) + glass_lin * 0.34);
+
+        // Blend smoked slate-indigo glass body tint over the blurred backdrop (linear space)
+        let tint_lin = srgb_to_linear(in.fill.rgb);
+        var out_lin = mix(glass_lin, tint_lin, in.fill.a);
+
+        // Overhead frosted skylight sheen + subtle vertical glass depth gradient
+        let sheen_top = pow(clamp(1.0 - y_norm * 2.5, 0.0, 1.0), 2.1) * in.params.w;
+        out_lin += vec3<f32>(0.062, 0.084, 0.112) * sheen_top;
+
+        // VisionOS double-rim slab depth: subtle dark inner crease shadow + bright inner bevel glow
+        let inner_dark_ring = smoothstep(-5.5, -2.2, d) * smoothstep(-0.6, -2.0, d);
+        out_lin *= 1.0 - 0.14 * inner_dark_ring;
+        let inner_bevel = smoothstep(-10.0, -1.2, d) * smoothstep(0.0, -1.4, d);
+        out_lin += vec3<f32>(0.052, 0.078, 0.104) * inner_bevel * (0.42 + 0.58 * (1.0 - y_norm));
+
+        // Ultra-fine frosted glass micro-grain (eliminates any subtle banding!)
+        out_lin += vec3<f32>(hash_grain(floor(in.pos.xy)) * grain_amt);
+
+        // Double specular visionOS hairline rim (razor-sharp glacier top edge fading smoothly down!)
+        let bw = in.params.y;
+        if bw > 0.01 {
+            let inner_cov = clamp(0.5 - (d + bw) / aa, 0.0, 1.0);
+            let border_mix = clamp(1.0 - inner_cov, 0.0, 1.0);
+            let top_catch = pow(clamp(1.0 - y_norm * 1.6, 0.0, 1.0), 1.8);
+            let dir_lit = clamp(0.68 + top_catch * 0.68 - abs(x_norm - 0.5) * 0.22, 0.45, 1.40);
+            let top_glacier = mix(in.border.rgb, vec3<f32>(0.90, 0.97, 1.0), top_catch * 0.42);
+            let b_lin = srgb_to_linear(clamp(top_glacier * dir_lit, vec3<f32>(0.0), vec3<f32>(1.0)));
+            out_lin = mix(out_lin, b_lin, border_mix * clamp(in.border.a * 1.28, 0.0, 1.0));
+        }
+
+        // Soft radial feathering for seamless spherical capsule interior (inner_recess < -0.1!)
+        // Keeps the 3D corner bolt housings at r ≈ 0.86..0.92 razor-sharp with ZERO flat sticker edge!
+        var feather = 1.0;
+        if inner_recess < -0.1 {
+            let rn = length(p) / max(min(half_s.x, half_s.y), 1.0);
+            feather = smoothstep(0.95, 0.72, rn);
+            if feather <= 0.002 {
+                discard;
+            }
+        }
+
+        let final_a = shape_cov * frost_mix * feather;
+        let encoded = encode_out_linear(out_lin);
+        return vec4<f32>(encoded * final_a, final_a);
+    }
+
+    // Standard nested glass / recessed trough / pill without backdrop resampling
+    var rgb_srgb = in.fill.rgb;
+    var a_base = in.fill.a;
+    let sheen_top = pow(clamp(1.0 - y_norm * 2.8, 0.0, 1.0), 2.0) * in.params.w;
+    rgb_srgb += vec3<f32>(0.86, 0.95, 1.0) * sheen_top * 0.14;
+    // Recessed inner top shadow + crisp lower rim catch-light for carved switch rails & dark command troughs
+    if inner_recess > 0.01 {
+        let top_shadow = pow(clamp(1.0 - y_norm * 2.2, 0.0, 1.0), 1.9) * inner_recess;
+        let bot_lip = pow(clamp((y_norm - 0.72) / 0.28, 0.0, 1.0), 1.8) * inner_recess;
+        rgb_srgb *= 1.0 - 0.40 * top_shadow;
+        rgb_srgb += vec3<f32>(0.13, 0.18, 0.24) * bot_lip;
+    }
+
+    let bw = in.params.y;
+    var out_rgb = rgb_srgb;
+    var out_a = a_base;
+    if bw > 0.01 {
+        let inner_cov = clamp(0.5 - (d + bw) / aa, 0.0, 1.0);
+        let border_mix = clamp(1.0 - inner_cov, 0.0, 1.0);
+        let top_catch = pow(clamp(1.0 - y_norm * 1.7, 0.0, 1.0), 1.6);
+        let dir_lit = clamp(0.70 + top_catch * 0.56 - abs(x_norm - 0.5) * 0.16, 0.46, 1.32);
+        let b_rgb = clamp(in.border.rgb * dir_lit, vec3<f32>(0.0), vec3<f32>(1.0));
+        let b_a = in.border.a;
+        out_a = mix(a_base, max(a_base, b_a), border_mix);
+        out_rgb = mix(rgb_srgb, b_rgb, border_mix * clamp(b_a * 1.42, 0.0, 1.0));
+    }
+    let final_a = shape_cov * out_a;
+    let col = srgb_to_target(out_rgb);
+    return vec4<f32>(col * final_a, final_a);
+}

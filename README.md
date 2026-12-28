@@ -16,33 +16,20 @@ Suite locale de sécurité déterministe pour encadrer les agents de développem
 
 ## Interface graphique et pop-ups
 
-L'interface native (`malo gui` et `malo popup`) utilise un design system moderne (thème sombre **Obsidian Slate** et thème clair **Snow Slate**, contrastes WCAG AA/AAA, puits terminal sombres, barres de compte à rebours dégradées, icônes vectorielles SVG monochromes, `0 %` CPU au repos).
+Le bureau natif **Malo 3D** se pilote depuis le dock inférieur. Le rendu logiciel Rust projette les maillages en perspective, avec éclairage, tampon de profondeur et anticrénelage. La coque et les touches sont des pièces en projection oblique. Les libellés, la cible et les décisions restent de face. Ni navigateur ni carte graphique dédiée ne sont nécessaires.
 
-### Tableau de bord (mode sombre Obsidian Slate)
+- **Glisser** l’objet pour tourner, **molette** pour zoomer, **clic** pour séparer les pièces, **double clic** pour réinitialiser. Au clavier : flèches, +/−, Espace et Début après avoir donné le focus à l’objet.
+- **Tester une demande** simule MariaDB sur une cible fictive : rien n’est exécuté ni mémorisé. Les vrais accords se gèrent dans **Garde SSH → Accords dev**.
+- **Page suivante / Page précédente** fait défiler les détails des demandes longues. **Échap** refuse. Une manipulation de la scène ne constitue jamais un consentement.
 
-![Tableau de bord Malo en mode sombre](docs/media/malo-dashboard-dark.png)
+Captures du rendu natif avec données fictives :
 
-### Tableau de bord (mode clair Snow Slate)
-
-![Tableau de bord Malo en mode clair](docs/media/malo-dashboard-light.png)
-
-### Coffre à secrets chiffré (mode sombre)
-
-![Coffre à secrets Malo en mode sombre](docs/media/malo-vault-dark.png)
-
-### Garde SSH & remplacement intégral de `sshm` (mode sombre)
-
-![Garde SSH Malo : inventaire enrichi avec rebonds -J, tags et simulateur anti-obfuscation](docs/media/malo-ssh-dark.png)
-
-### Journal d'audit chaîné SHA-256 et niveaux de sécurité
-
-![Journal d'audit chaîné SHA-256 vérifié](docs/media/malo-audit-dark.png)
-
-![Paramètres et niveaux progressifs de sécurité](docs/media/malo-levels-dark.png)
+![Bureau et dock Malo 3D](docs/media/malo-3d-bureau.png)
+![Demande MariaDB dev](docs/media/malo-3d-mariadb.png)
 
 ### Notifications système natives multi-OS et pop-ups d'approbation
 
-Par défaut (`guard.notify_before_popup = true`, réglable dans *Paramètres*), toute demande d'un agent déclenche d'abord une **notification système native de l'OS** signée **Malo** (avec l'icône d'application Malo dans l'en-tête, **zéro image dans le corps**, **zéro bouton interne** et **zéro seconde fenêtre**) ; un clic sur cette notification ouvre la fenêtre Malo complète :
+Une tentative d’ouverture protégée n’affiche **aucune fenêtre**. Seule une demande de lecture explicite peut ouvrir une validation après un clic sur la notification. Pour les autres validations manuelles, par défaut (`guard.notify_before_popup = true`, réglable dans *Paramètres*), une demande d’un agent déclenche d’abord une **notification système native de l'OS** signée **Malo** (avec l'icône d'application Malo dans l'en-tête, **zéro image dans le corps**, **zéro bouton interne** et **zéro seconde fenêtre**) ; un clic sur cette notification ouvre la fenêtre Malo complète :
 
 | Système | Mécanisme de notification système | Identité & icône | Comportement au clic |
 |---|---|---|---|
@@ -51,9 +38,7 @@ Par défaut (`guard.notify_before_popup = true`, réglable dans *Paramètres*), 
 | **Linux bureau** | D-Bus `org.freedesktop.Notifications` via `notify-send --app-name=Malo --action=default` | **Malo** + icône bouclier (`libnotify` + repli propre < 0.8) | Clic sur le corps de la notification ouvre la fenêtre Malo |
 | **macOS** | `terminal-notifier` (`com.landreau.malo` + icône) ou Centre de notifications `osascript` | **Malo** + icône `Malo.icns` dans `Malo.app` | Notification Centre de notifications puis fenêtre Malo |
 
-Dans chaque fenêtre Malo, le focus clavier est placé par défaut sur **Refuser** (ou directement dans le champ masqué pour la saisie de secret, avec `Échap` refusant instantanément), les boutons d'autorisation sont verrouillés pendant `500 ms` (anti-réflexe), les comptes à rebours étendus (`120 s` par défaut pour les approbations, `180 s` pour les saisies de secrets/hôtes, réglables jusqu'à `300 s`) refusent automatiquement à expiration en émettant `[DIRECTIVE AGENT IA]` sur `stderr`, et le motif fourni par l'appelant est mis en évidence dans un encart distinct (*« POURQUOI ? MOTIF DÉCLARÉ PAR L'APPELANT (NON VÉRIFIÉ) »*).
-
-![Pop-ups Malo : approbation SSH, saisie masquée d'un secret et enregistrement d'un hôte SSH](docs/media/malo-popups.png)
+Dans chaque fenêtre Malo, le focus clavier est placé par défaut sur **Refuser** (ou directement dans le champ masqué pour la saisie de secret, avec `Échap` refusant instantanément), les boutons d'autorisation sont verrouillés pendant `500 ms` (anti-réflexe), les comptes à rebours étendus (`120 s` par défaut pour les approbations, `180 s` pour les saisies de secrets/hôtes, réglables jusqu'à `300 s`) refusent automatiquement à expiration en émettant `[DIRECTIVE AGENT IA]` sur `stderr`, et le motif fourni par l'appelant est mis en évidence dans un encart distinct (*« Motif de l’appelant · non vérifié »*).
 
 ---
 
@@ -99,6 +84,20 @@ sequenceDiagram
 - **Enregistrement interactif d'un hôte manquant** : si un alias SSH n'existe pas encore dans `malo.toml`, `malo ssh host request --alias <nom>` (ou automatiquement `malo ssh exec` sans `--no-prompt`, **après** validation des commandes) ouvre la fenêtre native `SshHostPromptWindow` permettant à l'opérateur de choisir l'environnement (`dev`/`staging`/`prod`) et de saisir/vérifier la cible avant enregistrement.
 - Plafond dur : 5 commandes atomiques, 1 000 caractères au total ; profil `prod` bloqué par défaut (liste blanche lecture seule `allow_prod_readonly`, ou opt-in explicite `allow_prod_approved = true` ouvrant `ssh exec`, `ssh connect` et `ssh ping` via fenêtre critique rouge à minuteur doublé `120..=600 s`, case obligatoire et zéro TTL). Pour les commandes bloquées par le filtre lexical strict (`sudo docker`, clients SQL `mariadb -e`, `;`, `*`, `>`), l'opt-in séparé `allow_raw_approved = true` les redirige vers la même fenêtre critique rouge (tout en conservant le blocage strict sur les caractères non ASCII/ANSI/bidi et l'obfuscation encodée).
 
+#### Mémoriser une lecture SSH dev
+
+1. Viser **un alias dev exact**, une cible et une seule commande. Pour les diagnostics MariaDB, l’opérateur doit au préalable avoir activé **SSH avancé** (`ssh.allow_raw_approved`). La validation critique du premier appel reste obligatoire. Ne pas activer ce mode pour éviter un refus.
+2. Dans la fenêtre, contrôler la cible et les arguments, puis cocher **Mémoriser** et cliquer sur **Autoriser et mémoriser**. Sinon l’autorisation ne vaut qu’une fois. Une cible déjà connue par OpenSSH et une authentification non interactive sont nécessaires (client sans configuration externe, clé d’hôte strictement vérifiée, entrée standard fermée).
+3. Les appels identiques repassent les filtres. **60 secondes minimum** entre deux réservations, premier accord compris. Pendant ce délai : refus sans fenêtre (code 1), pas de mise en attente ni de tâche périodique. Au-delà : notification système informative sans clic et audit obligatoire avant l’exécution. Si l’envoi échoue, pas d’exécution ; la réservation reste consommée. La notification signale l’autorisation, pas le succès de la commande distante.
+4. **Garde SSH → Accords dev** permet de relire et révoquer les règles. Le simulateur indique l’ID de la commande sans utiliser l’accord. En CLI : `malo ssh grants list` puis `malo ssh grants revoke <id-complet>`.
+
+```bash
+# Forme de la demande, cible fictive ; les guillemets SQL font partie de la commande.
+malo ssh exec --host dev -m "Santé de la base" -- "mariadb -e 'SELECT 1'"
+```
+
+Seules des lectures délimitées sont proposées (par exemple `uptime`, `df -h`, `pwd`, `mariadb -e 'SHOW TABLES'`, `mariadb -e 'SELECT COUNT(*) FROM demo.events'`). Pas de client SQL interactif, de préfixe, de joker d’autorisation, de lot, de prod/staging, de sudo, de coffre ou de requête SQL libre. Les règles persistent jusqu’à révocation dans `ssh-grants/` à côté de la configuration, séparées par fichier et mode portable, sur les plateformes Unix. Elles ne stockent ni SQL brut ni mot de passe. Comme la configuration utilisateur, elles ne protègent pas d’un processus malveillant du même UID. Windows natif conserve l’approbation manuelle.
+
 ### 3. Élévation locale encadrée (`malo sudo exec`, opt-in désactivé par défaut)
 
 - Désactivée par défaut (`[sudo] allow_sudo_approved = false`). Une fois explicitement activée avec un nom de secret coffre (`[sudo] password_secret = "sudo-local"`, via `malo.toml` ou `malo gui > Paramètres`), chaque appel `malo sudo exec -m "<motif>" -- <cmd>` passe par un pré-filtre fail-closed (shells, interpréteurs, éditeurs, élévations chaînées, `sudoers`/`shadow`/`.env`/clés/coffre et cibles destructrices bloqués), une notification et une **fenêtre critique rouge** (minuteur doublé `120..=600 s`, case de confirmation obligatoire, autorisation unique sans TTL), puis exécute `/usr/bin/sudo -A -k --` avec `SUDO_ASKPASS` aveugle (zéro secret dans les arguments, l'environnement ou les sorties).
@@ -107,6 +106,17 @@ sequenceDiagram
 
 - Protège à la fois des **dossiers centralisés** (`protected_dirs`) et **19 globs de fichiers sensibles** préconfigurés partout sur le disque (`**/.env`, `**/site_config.json`, `**/.ssh/id_*`, `**/*.pem`, `**/*.key`, `**/vault.key`, `**/vault.enc.json`, `**/.git-credentials`, `**/.config/gh/hosts.yml`, etc.).
 - Canonisation stricte des chemins (résolution symlinks, `..`, noms courts 8.3 Windows) avant évaluation.
+
+#### Refus direct et demande officielle
+
+Sous Linux/WSL2 avec le bouclier système démarré, toute ouverture protégée interceptée est refusée sans fenêtre ni notification interactive, y compris pour les anciennes règles TTL. Le noyau retourne seulement une erreur de permission. Le journal de la garde et `test-rule` indiquent le parcours officiel :
+
+```bash
+malo guard test-rule /chemin/absolu/rapport.txt read
+malo guard request /chemin/absolu/rapport.txt -m "Vérifier les chiffres du rapport"
+```
+
+La lecture demande un **clic sur la notification puis un accord unique** et un audit réussi. Sans clic, pas de fenêtre. Seul le contenu du fichier validé est renvoyé sur stdout, jamais un droit d’accès, un répertoire ou un descripteur. Le destinataire peut conserver les octets reçus. Fichier régulier ≤ 1 Mio, sans liens, lisible par l’appelant, hors identifiants protégés (utiliser `malo vault`). Lecture stricte disponible sous Linux/WSL2 sur systèmes de fichiers pris en charge ; N1/N2 restent coopératifs, sans interception système. Mettre à jour **le client et le démon** pour N3 : [guide d’installation](docs/INSTALL_LEVEL3.md).
 
 ### 5. Gouvernance multi-agents et contrôle d'intégrité (`malo init` / `malo check`)
 
@@ -230,10 +240,11 @@ Options globales : `--portable`, `--config <FICHIER>` *(interdit au Niveau 3)*, 
 | `malo init [dossier]` | Génère `.malo/rules.md`, les adaptateurs IA et `.malo/manifest.sha256` | `--targets`, `--install-hook`, `--dry-run`, `--profile standard\|strict` |
 | `malo check [dossier]` | Vérifie manifeste, secrets, obfuscation et symlinks | `--staged`, `--format text\|json\|sarif` |
 | `malo ssh host <add\|list\|show\|edit\|remove\|request\|import\|export>` | Inventaire complet d'hôtes SSH (tags, `-J`, `-i`, import/export `~/.ssh/config`) et enregistrement à la demande | `--alias`, `--env`, `--target`, `-t`, `-d`, `-J`, `-i`, `--rename`, `--file`, `--reason` |
+| `malo ssh grants <list\|revoke>` | Liste et révocation des accords SSH dev | ID complet pour révoquer, aucun ajout non interactif |
 | `malo ssh <exec\|connect\|ping\|cp\|tunnel\|copy-id\|log>` | Exécution multi-hôtes filtrée (`#tag,alias`), session, ping parallèle, `scp`, tunnel `127.0.0.1`, `ssh-copy-id` et journal SSH | `--host`, `-m`/`--reason`, `-t`, `--no-prompt`, `--dry-run`, `--mock-decision allow\|deny` |
 | `malo vault <set\|list\|remove\|request\|exec>` | Coffre chiffré, saisie à la demande et injection aveugle | `--kind`, `--env-var`, `--from-stdin`, `--secret <nom[=VAR]>`, `--no-prompt`, `--dry-run`, `--mock-decision` |
 | `malo sudo exec` | Exécution `sudo -A -k` locale encadrée (opt-in désactivé par défaut, fenêtre critique rouge, timer doublé, 0 TTL, `SUDO_ASKPASS` coffre) | `-m`/`--reason`, `-n`/`--dry-run`, `--mock-decision allow\|deny` |
-| `malo guard <status\|list\|check-config\|test-rule\|add-dir\|remove-dir\|add-file\|remove-file\|dry-run\|daemon>` | Règles fichiers/dossiers et démon IPC / `fanotify` | `--label`, `--allow-ttl`, `--max-requests` |
+| `malo guard <status\|list\|check-config\|test-rule\|request\|add-dir\|remove-dir\|add-file\|remove-file\|dry-run\|daemon>` | Règles fichiers/dossiers et démon IPC / `fanotify` | `--label`, `--allow-ttl`, `--max-requests` |
 | `malo audit <tail\|verify\|export>` | Consultation, vérification SHA-256 et export JSON/CSV | `-n`, `--format json\|csv`, `--output` |
 | `malo status` | Résumé rapide de l'état local (niveau utilisateur 1/2 + surcouche système Niveau 3) | — |
 | `malo level <show\|preview\|set\|script>` | Gestion des niveaux 1 / 2 et génération script Niveau 3 | `--os linux\|macos\|windows`, `--bin` |
