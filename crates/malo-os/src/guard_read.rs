@@ -12,7 +12,7 @@ pub struct PendingRead {
     #[cfg(target_os = "linux")]
     inner: linux::Held,
     #[cfg(not(target_os = "linux"))]
-    _never: std::convert::Infallible,
+    never: std::convert::Infallible,
 }
 impl PendingRead {
     /// Réserve le fichier sans lire son contenu.
@@ -41,7 +41,7 @@ impl PendingRead {
         #[cfg(target_os = "linux")]
         return self.inner.finish();
         #[cfg(not(target_os = "linux"))]
-        match self._never {}
+        match self.never {}
     }
 }
 

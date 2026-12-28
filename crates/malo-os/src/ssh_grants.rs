@@ -122,14 +122,13 @@ fn private(meta: &fs::Metadata) -> Result<()> {
         {
             return Err(invalid());
         }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
         let _ = meta;
-        return Err(invalid());
+        Err(invalid())
     }
-    #[cfg(unix)]
-    Ok(())
 }
 /// No automatic approval without verified private filesystem permissions.
 pub const SUPPORTED: bool = cfg!(unix);
@@ -154,12 +153,19 @@ fn directory(dir: &Path, create: bool, config: bool) -> Result<bool> {
             if !create {
                 return Ok(false);
             }
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
+            let builder = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut b = fs::DirBuilder::new();
+                    b.mode(0o700);
+                    b
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::DirBuilder::new()
+                }
+            };
             if let Err(e) = builder.create(dir)
                 && e.kind() != std::io::ErrorKind::AlreadyExists
             {
