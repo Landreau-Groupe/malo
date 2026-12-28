@@ -98,6 +98,9 @@ pub fn validate_anonymous_approval_reply(
     {
         return deny("autorisation dev hors périmètre (fail-closed)");
     }
+    if resp.decision == ApprovalDecision::AllowUntilReboot && !request.allow_until_reboot {
+        return deny("autorisation jusqu'au redémarrage non demandée (fail-closed)");
+    }
     if resp.decision == ApprovalDecision::AllowTtl && request.allow_ttl_seconds == 0 {
         return deny("autorisation temporaire interdite sur règle stricte (fail-closed)");
     }
@@ -855,6 +858,7 @@ mod tests {
             timeout_seconds: 30,
             allow_ttl_seconds: 0,
             dev_grant_cooldown_seconds: 0,
+            allow_until_reboot: false,
             commands: Vec::new(),
         }
     }

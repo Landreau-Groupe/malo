@@ -95,8 +95,38 @@ fn run_sudo_exec(ctx: &AppContext, args: &SudoExecArgs) -> Result<i32> {
         return Ok(handle_sudo_mock(ctx, &preview, mock));
     }
 
-    let resp = request_sudo_critical_approval(ctx, &preview, &args.reason, timeout_secs)?;
-    if resp.decision != ApprovalDecision::AllowOnce {
+    let boot_id =
+        malo_os::boot_grants::compute_id("sudo_exec", "sudo", &format!("{secret_name}\0{preview}"));
+    if !approve_or_boot_reuse_sudo(ctx, &boot_id, &preview, &args.reason, timeout_secs)? {
+        return Ok(EXIT_HUMAN_DENIED);
+    }
+    execute_sudo_blind(ctx, secret_name, &args.command)
+}
+
+fn approve_or_boot_reuse_sudo(
+    ctx: &AppContext,
+    boot_id: &str,
+    preview: &str,
+    reason: &str,
+    timeout_secs: u64,
+) -> Result<bool> {
+    if malo_os::boot_grants::has_all(&ctx.paths, &[boot_id.to_owned()])? {
+        ctx.append_audit(
+            AuditCategory::System,
+            "sudo_exec_boot_auto",
+            AuditDecision::Allow,
+            preview,
+            "boot_session",
+            AuditRisk::High,
+            "sudo local (accord jusqu'au redémarrage)",
+        )?;
+        return Ok(true);
+    }
+    let resp = request_sudo_critical_approval(ctx, preview, reason, timeout_secs)?;
+    if !matches!(
+        resp.decision,
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowUntilReboot
+    ) {
         let why = if resp.human_reason.is_empty() {
             "refusé par l'opérateur".to_owned()
         } else {
@@ -106,29 +136,34 @@ fn run_sudo_exec(ctx: &AppContext, args: &SudoExecArgs) -> Result<i32> {
             AuditCategory::System,
             "sudo_exec",
             AuditDecision::Deny,
-            &preview,
+            preview,
             "human",
             AuditRisk::High,
             &why,
         );
-        print_human_denial_for_agent("exécuter sudo local", &preview, &why);
-        return Ok(EXIT_HUMAN_DENIED);
+        print_human_denial_for_agent("exécuter sudo local", preview, &why);
+        return Ok(false);
     }
-
-    // Fail-closed: mandatory SHA-256 audit entry MUST succeed before invoking sudo.
+    if resp.decision == ApprovalDecision::AllowUntilReboot {
+        let lbl = format!("sudo {preview}");
+        malo_os::boot_grants::record_batch(
+            &ctx.paths,
+            &[(boot_id.to_owned(), "sudo_exec", "sudo", lbl.as_str())],
+        )?;
+    }
     ctx.append_audit(
         AuditCategory::System,
         "sudo_exec",
         AuditDecision::Allow,
-        &preview,
+        preview,
         "human",
         AuditRisk::High,
         &format!(
             "action critique sudo approuvée ({})",
-            sanitize_log_field(&args.reason, 128)
+            sanitize_log_field(reason, 128)
         ),
     )?;
-    execute_sudo_blind(ctx, secret_name, &args.command)
+    Ok(true)
 }
 
 fn handle_sudo_mock(ctx: &AppContext, preview: &str, mock: MockDecision) -> i32 {
@@ -209,6 +244,7 @@ fn request_sudo_critical_approval(
         timeout_seconds: timeout_secs,
         allow_ttl_seconds: 0,
         dev_grant_cooldown_seconds: 0,
+        allow_until_reboot: true,
         commands: vec![preview.to_owned()],
     };
 

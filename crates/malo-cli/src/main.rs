@@ -184,6 +184,7 @@ fn dispatch_popup(args: &crate::cli::PopupArgs) -> Result<i32> {
             ApprovalDecision::AllowOnce => "Autorisé une fois",
             ApprovalDecision::AllowTtl => "Autorisé temporairement",
             ApprovalDecision::RememberDev => "Accord dev simulé (non enregistré)",
+            ApprovalDecision::AllowUntilReboot => "Autorisé jusqu'au redémarrage (simulation)",
         };
         let reason = if resp.human_reason.is_empty() {
             String::new()

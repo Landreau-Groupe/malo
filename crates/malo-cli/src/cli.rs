@@ -187,11 +187,13 @@ pub enum SshSubcommand {
 
 #[derive(Debug, Subcommand)]
 pub enum GrantAction {
-    /// Afficher les accords, sans argument sensible ni requête SQL.
+    /// Afficher les accords (dev permanents et accords de session jusqu'au redémarrage).
     #[command(alias = "ls")]
     List,
     /// Révoquer définitivement l'accord de cet identifiant complet.
     Revoke { id: String },
+    /// Révoquer immédiatement tous les accords « jusqu'au redémarrage » de la session en cours.
+    ClearSession,
 }
 
 #[derive(Debug, Args)]

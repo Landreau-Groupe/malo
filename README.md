@@ -20,7 +20,7 @@ Le bureau spatial natif **Malo 3D** (« Chambre Holographique ») se pilote à l
 
 - **Clic sur un objet 3D** (`Fichiers`, `Coffre`, `SSH`, `Bouclier`, nœuds SSH, pastilles d'audit) pour ouvrir ou éditer directement la vue associée ; **glisser** hors panneau pour orbiter, **E** pour éclater les couches, **R** pour recentrer.
 - **Pop-ups flottantes transparentes** : les fenêtres d'autorisation, de saisie de secret et d'enregistrement d'hôte SSH s'affichent sans bordure sur fond transparent au-dessus du bureau (déplaçables en tirant sur le verre, avec repli opaque automatique si le bureau ne gère pas la transparence).
-- **Tester une capsule** simule une requête critique MariaDB sur une cible fictive : rien n’est exécuté ni mémorisé. Les vrais accords se gèrent dans **Garde SSH → Accords dev**.
+- **Tester une capsule** simule une requête critique MariaDB sur une cible fictive : rien n’est exécuté ni mémorisé. Les vrais accords (session jusqu’au redémarrage et accords `dev` permanents) se gèrent dans **Garde SSH → Accords**.
 - **Molette / Page suivante / Page précédente** fait défiler les détails des demandes longues. **Échap** refuse. Une manipulation de la scène ne constitue jamais un consentement.
 
 Captures du rendu natif `wgpu` avec données fictives :
@@ -85,7 +85,15 @@ sequenceDiagram
 - **Enregistrement interactif d'un hôte manquant** : si un alias SSH n'existe pas encore dans `malo.toml`, `malo ssh host request --alias <nom>` (ou automatiquement `malo ssh exec` sans `--no-prompt`, **après** validation des commandes) ouvre la fenêtre native `SshHostPromptWindow` permettant à l'opérateur de choisir l'environnement (`dev`/`staging`/`prod`) et de saisir/vérifier la cible avant enregistrement.
 - Plafond dur : 5 commandes atomiques et 1 000 caractères au total en `staging`/`prod` (jusqu'à 10 commandes / 1 500 caractères en `dev` pour éviter le découpage en rafales de pop-ups) ; profil `prod` bloqué par défaut (liste blanche lecture seule `allow_prod_readonly`, ou opt-in explicite `allow_prod_approved = true` ouvrant `ssh exec`, `ssh connect` et `ssh ping` via fenêtre critique rouge à minuteur doublé `120..=600 s`, case obligatoire et zéro TTL). Pour les commandes bloquées par le filtre lexical strict (`sudo docker`, clients SQL `mariadb -e`, `;`, `*`, `>`), l'opt-in séparé `allow_raw_approved = true` les redirige vers la même fenêtre critique rouge (tout en conservant le blocage strict sur les caractères non ASCII/ANSI/bidi et l'obfuscation encodée).
 
-#### Mémoriser une lecture SSH dev
+#### Autoriser jusqu’au redémarrage du PC (session noyau)
+
+Chaque fenêtre d’approbation (`malo ssh exec` sur `dev`/`staging`/`prod`, `malo ssh cp`/`connect`/`ping`/`tunnel`/`copy-id`, `malo vault exec`, `malo sudo exec` et `malo guard request`) propose une bascule **Jusqu’au redémarrage du PC** (ou **Jusqu’au reboot** côte à côte avec **Dev (60 s)** lorsqu’un accord `dev` permanent s’applique aussi).
+
+- **Expiration automatique au redémarrage** : chaque accord de session est lié cryptographiquement à l’identifiant de démarrage noyau courant (`/proc/sys/kernel/random/boot_id` sous Linux/WSL2, `kern.boottime` sous macOS, invariant horloge+uptime `GetTickCount64` sous Windows) dans un magasin privé `boot-grants/` (`0700`/`0600`, verrouillage exclusif, écriture atomique, intégrité SHA-256). Au redémarrage du PC, tous les accords de session disparaissent automatiquement.
+- **Granularité exacte et lots multi-commandes** : en `ssh exec`, chaque commande du lot est mémorisée individuellement pour cet hôte (y compris en `prod`) ; un lot suivant dont toutes les commandes ont déjà été approuvées dans la session passe sans pop-up (les filtres lexicaux, l’anti-obfuscation et la journalisation SHA-256 restent toujours exécutés). En `ssh cp`, l’accord est borné à l’hôte et au répertoire distant. Les refus implicites `fanotify` Niveau 3 ne réutilisent jamais aucun accord.
+- **Révocation en 1 clic** : consultez ou révoquez un accord (ou toute la session via **Effacer session**) dans **Garde SSH → Accords** (`malo gui`) ou en CLI (`malo ssh grants list`, `malo ssh grants revoke <id-complet>`, `malo ssh grants clear-session`).
+
+#### Mémoriser une lecture SSH dev (permanent)
 
 1. Viser **un alias dev exact**, une cible et une seule commande. Pour les diagnostics MariaDB, l’opérateur doit au préalable avoir activé **SSH avancé** (`ssh.allow_raw_approved`). La validation critique du premier appel reste obligatoire. Ne pas activer ce mode pour éviter un refus.
 2. Dans la fenêtre, contrôler la cible et les arguments, puis cocher **Mémoriser** et cliquer sur **Autoriser et mémoriser**. Sinon l’autorisation ne vaut qu’une fois. Une cible déjà connue par OpenSSH et une authentification non interactive sont nécessaires (client sans configuration externe, clé d’hôte strictement vérifiée, entrée standard fermée).
@@ -241,7 +249,7 @@ Options globales : `--portable`, `--config <FICHIER>` *(interdit au Niveau 3)*, 
 | `malo init [dossier]` | Génère `.malo/rules.md`, les adaptateurs IA et `.malo/manifest.sha256` | `--targets`, `--install-hook`, `--dry-run`, `--profile standard\|strict` |
 | `malo check [dossier]` | Vérifie manifeste, secrets, obfuscation et symlinks | `--staged`, `--format text\|json\|sarif` |
 | `malo ssh host <add\|list\|show\|edit\|remove\|request\|import\|export>` | Inventaire complet d'hôtes SSH (tags, `-J`, `-i`, import/export `~/.ssh/config`) et enregistrement à la demande | `--alias`, `--env`, `--target`, `-t`, `-d`, `-J`, `-i`, `--rename`, `--file`, `--reason` |
-| `malo ssh grants <list\|revoke>` | Liste et révocation des accords SSH dev | ID complet pour révoquer, aucun ajout non interactif |
+| `malo ssh grants <list\|revoke\|clear-session>` | Liste et révocation des accords de session (jusqu’au redémarrage) et des accords SSH `dev` permanents | ID complet pour révoquer, `clear-session` pour purger toute la session |
 | `malo ssh <exec\|connect\|ping\|cp\|tunnel\|copy-id\|log>` | Exécution multi-hôtes filtrée (`#tag,alias`), session, ping parallèle, `scp`, tunnel `127.0.0.1`, `ssh-copy-id` et journal SSH | `--host`, `-m`/`--reason`, `-t`, `--no-prompt`, `--dry-run`, `--mock-decision allow\|deny` |
 | `malo vault <set\|list\|remove\|request\|exec>` | Coffre chiffré, saisie à la demande et injection aveugle | `--kind`, `--env-var`, `--from-stdin`, `--secret <nom[=VAR]>`, `--no-prompt`, `--dry-run`, `--mock-decision` |
 | `malo sudo exec` | Exécution `sudo -A -k` locale encadrée (opt-in désactivé par défaut, fenêtre critique rouge, timer doublé, 0 TTL, `SUDO_ASKPASS` coffre) | `-m`/`--reason`, `-n`/`--dry-run`, `--mock-decision allow\|deny` |

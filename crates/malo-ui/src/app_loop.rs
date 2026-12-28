@@ -1282,9 +1282,10 @@ pub fn run_approval_window(req: ApprovalRequest) -> Result<Option<ApprovalRespon
     } else {
         "Malo — Approbation requise"
     };
+    let has_opt_switch = req.can_remember_dev() || req.allow_until_reboot;
     let h = if is_crit {
-        if req.can_remember_dev() { 720.0 } else { 660.0 }
-    } else if req.can_remember_dev() {
+        if has_opt_switch { 720.0 } else { 660.0 }
+    } else if has_opt_switch {
         640.0
     } else {
         580.0

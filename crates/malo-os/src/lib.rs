@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 //! Seul crate autorisé à contenir des blocs `unsafe` minimaux, chacun justifié par `// SAFETY:`.
 
+pub mod boot_grants;
 pub mod fs_safe;
 pub mod guard_read;
 pub mod level3;

@@ -111,6 +111,7 @@ pub(super) fn approval(
         timeout_seconds,
         allow_ttl_seconds: 0,
         dev_grant_cooldown_seconds: 0,
+        allow_until_reboot: true,
         commands: Vec::new(),
     };
     validate_approval_request(&req)?;
@@ -129,7 +130,10 @@ pub(super) fn complete(
         && req.kind == ApprovalKind::FileAccess
         && req.action == "read"
         && req.allow_ttl_seconds == 0
-        && response.decision == ApprovalDecision::AllowOnce;
+        && matches!(
+            response.decision,
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowUntilReboot
+        );
     let bytes = accepted.then(|| pending.finish());
     let available = matches!(bytes, Some(Ok(_)));
     malo_os::fs_safe::append_audit_entry(
@@ -166,12 +170,30 @@ pub(super) fn complete(
     }
 }
 
-fn local(ctx: &AppContext, path: &Path, target: String, reason: &str) -> Result<Outcome> {
+fn local(ctx: &AppContext, path: &Path, target: &str, reason: &str) -> Result<Outcome> {
     let policy = GuardPolicy::compile(&ctx.config, &ctx.paths.config_dir, &[], ctx.flavor)?;
     protected(&policy, path)?;
     let pending = PendingRead::local(path)?;
+    let boot_id = malo_os::boot_grants::compute_id("guard_read", target, target);
+    if malo_os::boot_grants::has_all(&ctx.paths, std::slice::from_ref(&boot_id))? {
+        let data = pending.finish()?;
+        malo_os::fs_safe::append_audit_entry(
+            &ctx.paths.audit_file,
+            &ctx.paths.audit_anchor_file,
+            &AuditEventInput {
+                category: AuditCategory::Guard,
+                action: "guard_request_boot_auto",
+                decision: AuditDecision::Allow,
+                target,
+                actor: &format!("pid:{}", std::process::id()),
+                risk: AuditRisk::High,
+                detail: "lecture approuvée (accord jusqu'au redémarrage)",
+            },
+        )?;
+        return Ok(Outcome::Read(data));
+    }
     let req = approval(
-        target,
+        target.to_owned(),
         reason,
         std::process::id(),
         malo_os::current_effective_uid(),
@@ -197,7 +219,15 @@ fn local(ctx: &AppContext, path: &Path, target: String, reason: &str) -> Result<
     } else {
         malo_ui::popup::run_popup_request(&req, gui)
     };
-    complete(&req, &response, pending, &ctx.paths)
+    let out = complete(&req, &response, pending, &ctx.paths)?;
+    if matches!(out, Outcome::Read(_)) && response.decision == ApprovalDecision::AllowUntilReboot {
+        let lbl = format!("lecture {target}");
+        malo_os::boot_grants::record_batch(
+            &ctx.paths,
+            &[(boot_id, "guard_read", target, lbl.as_str())],
+        )?;
+    }
+    Ok(out)
 }
 
 fn evaluate(ctx: &AppContext, path: &Path, reason: &str) -> Result<Outcome> {
@@ -206,7 +236,7 @@ fn evaluate(ctx: &AppContext, path: &Path, reason: &str) -> Result<Outcome> {
     if let Some(outcome) = super::broker::request(&target, reason)? {
         return Ok(outcome);
     }
-    local(ctx, path, target, reason)
+    local(ctx, path, &target, reason)
 }
 
 #[allow(

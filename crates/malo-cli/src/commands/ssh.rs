@@ -822,6 +822,9 @@ fn run_exec(ctx: &mut AppContext, args: &SshExecArgs) -> Result<i32> {
         return Ok(EXIT_ALERT);
     }
 
+    if grants::try_reuse_boot_batch(ctx, &prepared_batch)? {
+        return execute_approved_batch(ctx, &prepared_batch, first, Source::BootSession);
+    }
     let key = grants::key(ctx, args, &prepared_batch);
     if let Some(key) = key.as_ref() {
         match grants::reuse(ctx, key)? {
@@ -874,6 +877,10 @@ fn approve_batch(
 
     let source = match (approval.decision, key) {
         (ApprovalDecision::AllowOnce, _) => Source::Manual,
+        (ApprovalDecision::AllowUntilReboot, _) => {
+            grants::record_boot_batch(ctx, prepared_batch)?;
+            Source::Saved
+        }
         (ApprovalDecision::RememberDev, Some(grant)) => {
             grants::remember(ctx, grant)?;
             Source::Saved
@@ -928,17 +935,17 @@ fn execute_approved_batch(
         // Fail-closed: refuse to execute SSH if mandatory audit entry cannot be persisted.
         ctx.append_audit(
             AuditCategory::Ssh,
-            if source == Source::Automatic {
-                "ssh_exec_auto"
-            } else {
-                "ssh_exec"
+            match source {
+                Source::Automatic => "ssh_exec_auto",
+                Source::BootSession => "ssh_exec_boot_auto",
+                Source::Manual | Source::Saved => "ssh_exec",
             },
             AuditDecision::Allow,
             &prepared.host_alias,
-            if source == Source::Automatic {
-                "automatic"
-            } else {
-                "human"
+            match source {
+                Source::Automatic => "automatic",
+                Source::BootSession => "boot_session",
+                Source::Manual | Source::Saved => "human",
             },
             risk_to_audit(prepared.overall_risk),
             &format!(
@@ -1100,6 +1107,7 @@ fn build_ssh_exec_approval_request(
         } else {
             0
         },
+        allow_until_reboot: true,
         commands: prepared.commands.iter().map(|c| c.raw.clone()).collect(),
     }
 }

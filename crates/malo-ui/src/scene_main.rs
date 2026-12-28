@@ -36,6 +36,8 @@ enum ConfirmAction {
     RemoveHost { index: usize },
     RemoveSecret { name: String },
     RevokeGrant { id: String },
+    RevokeBootGrant { id: String },
+    ClearBootGrants,
     ApplyLevel { level: u8 },
 }
 
@@ -311,6 +313,9 @@ impl MainScene {
             ApprovalDecision::AllowOnce => "Autorisé une fois",
             ApprovalDecision::AllowTtl => "Autorisé temporairement",
             ApprovalDecision::RememberDev => "Accord dev simulé (non enregistré)",
+            ApprovalDecision::AllowUntilReboot => {
+                "Accord jusqu'au redémarrage simulé (non enregistré)"
+            }
         };
         let tail = if reason.is_empty() {
             String::new()
@@ -1913,6 +1918,8 @@ impl MainScene {
             }
             ConfirmAction::RemoveSecret { name } => self.backend.remove_secret(&name),
             ConfirmAction::RevokeGrant { id } => self.backend.revoke_grant(&id),
+            ConfirmAction::RevokeBootGrant { id } => self.backend.revoke_boot_grant(&id),
+            ConfirmAction::ClearBootGrants => self.backend.clear_boot_grants(),
             ConfirmAction::ApplyLevel { level } => {
                 let m = self.backend.apply_level(level);
                 self.preview_level = self.backend.config.security_level.as_u8();
@@ -2439,7 +2446,10 @@ impl MainScene {
         if ui.button_glass(
             "btn_to_grants",
             Rect::new(x + iw - 148.0, y - 3.0, 148.0, 26.0),
-            &format!("Accords dev ({})", self.backend.dev_grants.len()),
+            &format!(
+                "Accords ({})",
+                self.backend.dev_grants.len() + self.backend.boot_grants.len()
+            ),
             false,
             false,
         ) {
@@ -2845,11 +2855,30 @@ impl MainScene {
         ui.text_raw(
             x,
             y,
-            "Accords SSH · Dev",
+            "Accords actifs",
             FontStyle::Bold,
             17.5,
             rgba_hex(palette::TEXT_PRIMARY, 1.0),
         );
+        let has_boot = !self.backend.boot_grants.is_empty();
+        if has_boot
+            && ui.button_glass(
+                "btn_clear_boot",
+                Rect::new(x + iw - 284.0, y - 3.0, 154.0, 28.0),
+                "Effacer session",
+                false,
+                true,
+            )
+        {
+            self.confirm = Some((
+                "Effacer tous les accords de session ?".to_owned(),
+                format!(
+                    "{} accord(s) « jusqu'au redémarrage » seront révoqués immédiatement.",
+                    self.backend.boot_grants.len()
+                ),
+                ConfirmAction::ClearBootGrants,
+            ));
+        }
         if ui.button_glass(
             "btn_grants_back",
             Rect::new(x + iw - 122.0, y - 3.0, 122.0, 28.0),
@@ -2863,7 +2892,7 @@ impl MainScene {
         y += 30.0;
 
         let notice = format!(
-            "{} s min · Notification & audit obligatoires · Jamais en production.",
+            "Session : valables jusqu'au redémarrage du PC (audit SHA-256). Dev permanents : {} s min.",
             self.snap.dev_grant_cooldown_seconds
         );
         let notice_h = ui.wrapped_height(iw - 28.0, &notice, FontStyle::Regular, 12.0);
@@ -2893,22 +2922,71 @@ impl MainScene {
         }
 
         let list_r = Rect::new(x, y, iw, (p.y + p.h - y - 14.0).max(60.0));
+        let boot_grants = self.backend.boot_grants.clone();
         let grants = self.backend.dev_grants.clone();
-        let content_h = grants.len() as f32 * 64.0;
+        let total_rows = boot_grants.len() + grants.len();
+        let content_h = total_rows as f32 * 64.0;
         self.max_scroll = (content_h - list_r.h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
 
         ui.push_clip(list_r);
-        if grants.is_empty() {
+        if total_rows == 0 {
             ui.text_centered(
                 list_r,
-                "Aucun accord dev mémorisé pour le moment.",
+                "Aucun accord actif. Cochez « Jusqu'au redémarrage » dans une pop-up.",
                 FontStyle::Regular,
                 12.5,
                 rgba_hex(palette::TEXT_MUTED, 0.9),
             );
         }
         let mut gy = list_r.y - self.scroll_y;
+        for bg in &boot_grants {
+            let rr = Rect::new(list_r.x, gy, list_r.w, 56.0);
+            if rr.y + rr.h >= list_r.y && rr.y <= list_r.y + list_r.h {
+                ui.glass_panel(
+                    rr,
+                    14.0,
+                    rgba_hex(0x1E2233, 0.80),
+                    rgba_hex(palette::AMBER, 0.45),
+                    1.0,
+                    0.3,
+                );
+                ui.text_elided(
+                    rr.x + 14.0,
+                    rr.y + 9.0,
+                    rr.w - 104.0,
+                    &format!("[REBOOT · {}]  {}", bg.category, bg.label),
+                    FontStyle::Bold,
+                    12.5,
+                    rgba_hex(palette::TEXT_PRIMARY, 1.0),
+                );
+                ui.text_elided(
+                    rr.x + 14.0,
+                    rr.y + 30.0,
+                    rr.w - 104.0,
+                    &format!(
+                        "ID {} · {} usage(s) · depuis {} UTC",
+                        bg.short_id,
+                        bg.uses,
+                        short_time(&bg.time)
+                    ),
+                    FontStyle::Mono,
+                    12.0,
+                    rgba_hex(palette::TEXT_MUTED, 1.0),
+                );
+                if ui.button_row(
+                    Rect::new(rr.x + rr.w - 86.0, rr.y + 14.0, 74.0, 28.0),
+                    "Révoquer",
+                ) {
+                    self.confirm = Some((
+                        "Révoquer cet accord de session ?".to_owned(),
+                        format!("{} ({}) — repassera par validation.", bg.label, bg.short_id),
+                        ConfirmAction::RevokeBootGrant { id: bg.id.clone() },
+                    ));
+                }
+            }
+            gy += 64.0;
+        }
         for g in &grants {
             let rr = Rect::new(list_r.x, gy, list_r.w, 56.0);
             if rr.y + rr.h >= list_r.y && rr.y <= list_r.y + list_r.h {
@@ -2962,7 +3040,7 @@ impl MainScene {
         ui.scrollbar(list_r, self.scroll_y, content_h);
 
         // Clean security invariants card anchoring the bottom of the Grants deck when room permits
-        let inv_body = "• Portée stricte par hôte et catégorie (lecture / SQL dev uniquement).\n• Révocation immédiate · Journalisation SHA-256 à chaque exécution · Jamais en prod.";
+        let inv_body = "• Session [REBOOT] : lié au démarrage noyau courant (disparaît au redémarrage du PC).\n• Dev permanents : hôtes dev uniquement · Révocation en 1 clic · Journalisation SHA-256.";
         let inv_body_h = ui.wrapped_height(iw - 28.0, inv_body, FontStyle::Regular, 12.0);
         let card_h = (inv_body_h + 44.0).max(88.0);
         if list_r.h > content_h + card_h + 24.0 {
@@ -2971,7 +3049,7 @@ impl MainScene {
             ui.text_raw(
                 inv_r.x + 14.0,
                 inv_r.y + 12.0,
-                "Garanties de sécurité · Accords dev",
+                "Garanties de sécurité · Accords",
                 FontStyle::Bold,
                 12.4,
                 rgba_hex(palette::GLACIER, 0.96),

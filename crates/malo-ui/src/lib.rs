@@ -253,6 +253,7 @@ mod capture_tests {
             timeout_seconds: 120,
             allow_ttl_seconds: 0,
             dev_grant_cooldown_seconds: 0,
+            allow_until_reboot: true,
             commands: Vec::new(),
         };
         let mut norm = ApprovalScene::new(norm_req);

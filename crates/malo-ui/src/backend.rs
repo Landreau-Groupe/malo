@@ -26,7 +26,7 @@ use malo_os::fs_safe::{
     write_atomic_nofollow, write_repo_file_atomic_nofollow,
 };
 use malo_os::vault_fs::{load_or_create_vault_key, load_vault_strict, mutate_vault_locked};
-use malo_os::{AppPaths, PlatformInfo, ssh_grants};
+use malo_os::{AppPaths, PlatformInfo, boot_grants, ssh_grants};
 use zeroize::Zeroizing;
 
 pub const MAX_DISPLAY_AUDIT_ROWS: usize = 100;
@@ -61,6 +61,17 @@ pub struct GrantView {
     pub short_id: String,
     pub alias: String,
     pub label: String,
+    pub time: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BootGrantView {
+    pub id: String,
+    pub short_id: String,
+    pub category: String,
+    pub scope: String,
+    pub label: String,
+    pub uses: u64,
     pub time: String,
 }
 
@@ -296,6 +307,7 @@ pub struct MaloBackend {
     pub audit_status_detail: String,
     pub has_gui_session: bool,
     pub dev_grants: Vec<GrantView>,
+    pub boot_grants: Vec<BootGrantView>,
     pub grant_error: String,
     pub initial_alert: Option<String>,
     pub is_synthetic: bool,
@@ -344,6 +356,7 @@ impl MaloBackend {
             audit_status_detail: String::new(),
             has_gui_session: platform.has_gui_session,
             dev_grants: Vec::new(),
+            boot_grants: Vec::new(),
             grant_error: String::new(),
             initial_alert,
             is_synthetic: false,
@@ -487,6 +500,7 @@ impl MaloBackend {
                 label: "mariadb (lecture)".to_owned(),
                 time: "2026-12-28 09:07:00".to_owned(),
             }],
+            boot_grants: Vec::new(),
             grant_error: String::new(),
             initial_alert: None,
             is_synthetic: true,
@@ -562,6 +576,19 @@ impl MaloBackend {
             "Stockage privé non pris en charge sur cette plateforme.".to_owned()
         };
         self.dev_grants = rows;
+        self.boot_grants = boot_grants::list(&self.paths)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| BootGrantView {
+                short_id: g.id.get(..12).unwrap_or(&g.id).to_owned(),
+                id: g.id,
+                category: g.category,
+                scope: g.scope,
+                label: g.label,
+                uses: g.use_count,
+                time: malo_core::time::format_epoch_rfc3339(g.created_secs),
+            })
+            .collect();
     }
 
     #[must_use]
@@ -1230,6 +1257,60 @@ impl MaloBackend {
             },
             Ok(false) => "Accord déjà retiré.".to_owned(),
             Err(e) => format!("Erreur de révocation : {}", safe_err(&e)),
+        };
+        self.reload_audit_cache();
+        self.refresh_grants();
+        msg
+    }
+
+    pub fn revoke_boot_grant(&mut self, id: &str) -> String {
+        let msg = match boot_grants::revoke(&self.paths, id) {
+            Ok(true) => match append_audit_entry(
+                &self.paths.audit_file,
+                &self.paths.audit_anchor_file,
+                &AuditEventInput {
+                    category: AuditCategory::Ssh,
+                    action: "ssh_grant_revoke",
+                    decision: AuditDecision::Info,
+                    target: id,
+                    actor: "gui",
+                    risk: AuditRisk::Low,
+                    detail: "accord jusqu'au redémarrage révoqué",
+                },
+            ) {
+                Ok(_) => "Accord de session révoqué.".to_owned(),
+                Err(e) => format!("Accord révoqué — ALERTE audit : {}", safe_err(&e)),
+            },
+            Ok(false) => "Accord de session déjà retiré.".to_owned(),
+            Err(e) => format!("Erreur de révocation : {}", safe_err(&e)),
+        };
+        self.reload_audit_cache();
+        self.refresh_grants();
+        msg
+    }
+
+    pub fn clear_boot_grants(&mut self) -> String {
+        let msg = match boot_grants::clear(&self.paths) {
+            Ok(count) => match append_audit_entry(
+                &self.paths.audit_file,
+                &self.paths.audit_anchor_file,
+                &AuditEventInput {
+                    category: AuditCategory::Ssh,
+                    action: "boot_grants_clear",
+                    decision: AuditDecision::Info,
+                    target: "session",
+                    actor: "gui",
+                    risk: AuditRisk::Low,
+                    detail: &format!("{count} accord(s) jusqu'au redémarrage révoqué(s)"),
+                },
+            ) {
+                Ok(_) => format!("{count} accord(s) de session révoqué(s)."),
+                Err(e) => format!(
+                    "{count} accord(s) retiré(s) — ALERTE audit : {}",
+                    safe_err(&e)
+                ),
+            },
+            Err(e) => format!("Erreur de nettoyage : {}", safe_err(&e)),
         };
         self.reload_audit_cache();
         self.refresh_grants();

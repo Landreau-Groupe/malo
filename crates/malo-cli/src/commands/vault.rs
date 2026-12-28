@@ -1197,6 +1197,33 @@ fn confirm_stored_secrets_if_needed(
     if stored.is_empty() {
         return Ok(true);
     }
+    let mut secret_pairs: Vec<String> = stored
+        .iter()
+        .map(|p| format!("{}={}", p.name, p.env_var))
+        .collect();
+    secret_pairs.sort();
+    let scope = stored
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let boot_id = malo_os::boot_grants::compute_id(
+        "vault_exec",
+        &scope,
+        &format!("{}\0{cmd_preview}", secret_pairs.join(",")),
+    );
+    if malo_os::boot_grants::has_all(&ctx.paths, std::slice::from_ref(&boot_id))? {
+        append_audit_warn(
+            ctx,
+            "vault_exec_boot_auto",
+            AuditDecision::Allow,
+            &scope,
+            "boot_session",
+            AuditRisk::High,
+            &format!("injection aveugle (accord jusqu'au redémarrage · {cmd_preview})"),
+        );
+        return Ok(true);
+    }
     let approval = request_vault_exec_approval(ctx, &stored, cmd_preview, reason, risk)?;
     if approval.decision == ApprovalDecision::Deny {
         let why = if approval.human_reason.is_empty() {
@@ -1204,22 +1231,24 @@ fn confirm_stored_secrets_if_needed(
         } else {
             strip_unsafe_display_chars(&approval.human_reason)
         };
-        let target = stored
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
         append_audit_warn(
             ctx,
             "vault_exec",
             AuditDecision::Deny,
-            &target,
+            &scope,
             "human",
             AuditRisk::High,
             &why,
         );
-        print_human_denial_for_agent("approuver l'injection aveugle du secret", &target, &why);
+        print_human_denial_for_agent("approuver l'injection aveugle du secret", &scope, &why);
         return Ok(false);
+    }
+    if approval.decision == ApprovalDecision::AllowUntilReboot {
+        let lbl = format!("{scope} · {cmd_preview}");
+        malo_os::boot_grants::record_batch(
+            &ctx.paths,
+            &[(boot_id, "vault_exec", scope.as_str(), lbl.as_str())],
+        )?;
     }
     Ok(true)
 }
@@ -1610,6 +1639,7 @@ fn request_vault_exec_approval(
         timeout_seconds: timeout_secs,
         allow_ttl_seconds: 0,
         dev_grant_cooldown_seconds: 0,
+        allow_until_reboot: true,
         commands: vec![cmd_preview.to_owned()],
     };
 

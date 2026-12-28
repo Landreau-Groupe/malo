@@ -70,6 +70,8 @@ pub enum ApprovalDecision {
     AllowTtl,
     /// Separate explicit consent, never interchangeable with a TTL.
     RememberDev,
+    /// Explicit human session consent valid strictly until the next OS reboot.
+    AllowUntilReboot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +96,9 @@ pub struct ApprovalRequest {
     /// Minimum spacing in seconds displayed for a rememberable `dev` SSH grant (`0` -> default 60 s).
     #[serde(default)]
     pub dev_grant_cooldown_seconds: u64,
+    /// Whether the pop-up offers the explicit "Autoriser jusqu'au redémarrage" session toggle.
+    #[serde(default)]
+    pub allow_until_reboot: bool,
     pub commands: Vec<String>,
 }
 
@@ -131,6 +136,7 @@ impl ApprovalResponse {
     pub fn matches_request(&self, req: &ApprovalRequest) -> bool {
         !req.id.is_empty()
             && (self.decision != ApprovalDecision::RememberDev || req.can_remember_dev())
+            && (self.decision != ApprovalDecision::AllowUntilReboot || req.allow_until_reboot)
             && is_valid_nonce_hex(&req.nonce)
             && is_valid_nonce_hex(&self.nonce)
             && req.version == IPC_PROTOCOL_VERSION
@@ -928,6 +934,7 @@ mod tests {
             timeout_seconds: 30,
             allow_ttl_seconds: 0,
             dev_grant_cooldown_seconds: 0,
+            allow_until_reboot: false,
             commands: Vec::new(),
         };
         let ok_resp = ApprovalResponse {
@@ -1096,6 +1103,7 @@ mod tests {
                 timeout_seconds: MAX_CRITICAL_TIMEOUT_SECONDS,
                 allow_ttl_seconds: 0,
                 dev_grant_cooldown_seconds: 0,
+                allow_until_reboot: false,
                 commands: vec!["systemctl status malo-guard.service".to_owned()],
             };
             assert!(ok_req.kind.is_critical());

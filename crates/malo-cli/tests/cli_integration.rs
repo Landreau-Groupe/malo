@@ -1987,6 +1987,7 @@ fn redteam_10_agent_cli_and_git_regressions() -> TestResult {
         timeout_seconds: 30,
         allow_ttl_seconds: 0,
         dev_grant_cooldown_seconds: 0,
+        allow_until_reboot: false,
         commands: vec![
             "ssh -- app@app.example.invalid".to_owned(),
             "ATTENTION : une session interactive reste active jusqu'à sa fermeture.".to_owned(),

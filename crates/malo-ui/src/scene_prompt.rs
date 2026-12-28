@@ -241,6 +241,7 @@ pub struct ApprovalScene {
     pub allow_unlocked: bool,
     pub critical_ack: bool,
     pub remember_dev: bool,
+    pub until_reboot: bool,
     pub refusal_reason: String,
     pub scroll_y: f32,
     pub max_scroll: f32,
@@ -267,6 +268,7 @@ impl ApprovalScene {
             allow_unlocked: false,
             critical_ack: false,
             remember_dev: false,
+            until_reboot: false,
             refusal_reason: String::new(),
             scroll_y: 0.0,
             max_scroll: 0.0,
@@ -325,7 +327,9 @@ impl ApprovalScene {
         if self.is_critical && !self.critical_ack {
             return;
         }
-        let dec = if ttl
+        let dec = if self.req.allow_until_reboot && self.until_reboot {
+            ApprovalDecision::AllowUntilReboot
+        } else if ttl
             && !self.is_critical
             && self.req.allow_ttl_seconds > 0
             && !self.req.can_remember_dev()
@@ -366,8 +370,8 @@ impl ApprovalScene {
         let aspect = (width / height.max(1.0)).max(0.5);
         let vp = Mat4::perspective(PROMPT_FOV_Y, aspect, 0.1, 60.0).mul(view);
 
-        let geom =
-            CapsuleGeom::compute(width, height, self.is_critical, self.req.can_remember_dev());
+        let has_opt_switch = self.req.can_remember_dev() || self.req.allow_until_reboot;
+        let geom = CapsuleGeom::compute(width, height, self.is_critical, has_opt_switch);
         let (center, r_w) = geom.world_center(width, height);
         let px_w = CapsuleGeom::px_to_world(height);
         let crown_wy = (height * 0.5 - geom.crown_cy) * px_w;
@@ -506,7 +510,9 @@ impl ApprovalScene {
         let mut ui = UiFrame::new(text, input);
         let crit = self.is_critical;
         let has_remember = self.req.can_remember_dev();
-        let geom = CapsuleGeom::compute(width, height, crit, has_remember);
+        let has_reboot = self.req.allow_until_reboot;
+        let has_opt_switch = has_remember || has_reboot;
+        let geom = CapsuleGeom::compute(width, height, crit, has_opt_switch);
         let cx = geom.cx;
         let accent_hex = if crit || secs <= 5 {
             palette::CORAL
@@ -632,8 +638,8 @@ impl ApprovalScene {
         };
 
         // ── 3. INTERIOR VERIFIED DETAILS (UNCLUTTERED — CRITICAL SWITCHES DOCKED BELOW BOLTS) ─
-        // For non-critical requests that expose `sw_rem`, keep room inside the normal lens.
-        let inner_sw_h = if !crit && has_remember {
+        // For non-critical requests that expose `sw_rem` / `sw_reboot`, keep room inside the normal lens.
+        let inner_sw_h = if !crit && has_opt_switch {
             geom.sw_h2 + 10.0
         } else {
             0.0
@@ -858,22 +864,63 @@ impl ApprovalScene {
         ui.pop_clip();
         ui.scrollbar(scroll_r, self.scroll_y, content_h);
 
-        let remember_lbl = format!(
-            "Mémoriser · dev · {} s min",
-            self.req.effective_dev_grant_cooldown_seconds()
-        );
-        // Non-critical remember-dev switch sits inside the calm open lens
-        if !crit && has_remember {
-            let sw_w = content_w.min(290.0);
+        let cd = self.req.effective_dev_grant_cooldown_seconds();
+        let remember_lbl = format!("Mémoriser · dev · {cd} s min");
+        let remember_short_lbl = format!("Dev ({cd} s)");
+        // Non-critical session/dev switches sit cleanly inside the calm open lens
+        if !crit && has_opt_switch {
             let sw_y = (scroll_r.y + content_h.min(scroll_r.h) + 8.0).min(inner_bot - geom.sw_h2);
-            if ui.tactile_switch(
-                "sw_rem",
-                Rect::new(cx - sw_w * 0.5, sw_y, sw_w, geom.sw_h2),
-                &remember_lbl,
-                self.remember_dev,
-                false,
-            ) {
-                self.remember_dev = !self.remember_dev;
+            if has_reboot && has_remember {
+                let total_w = content_w.min(390.0);
+                let gap = 8.0;
+                let half_w = (total_w - gap) * 0.5;
+                let x0 = cx - total_w * 0.5;
+                if ui.tactile_switch(
+                    "sw_reboot",
+                    Rect::new(x0, sw_y, half_w, geom.sw_h2),
+                    "Jusqu’au reboot",
+                    self.until_reboot,
+                    false,
+                ) {
+                    self.until_reboot = !self.until_reboot;
+                    if self.until_reboot {
+                        self.remember_dev = false;
+                    }
+                }
+                if ui.tactile_switch(
+                    "sw_rem",
+                    Rect::new(x0 + half_w + gap, sw_y, half_w, geom.sw_h2),
+                    &remember_short_lbl,
+                    self.remember_dev,
+                    false,
+                ) {
+                    self.remember_dev = !self.remember_dev;
+                    if self.remember_dev {
+                        self.until_reboot = false;
+                    }
+                }
+            } else if has_reboot {
+                let sw_w = content_w.min(320.0);
+                if ui.tactile_switch(
+                    "sw_reboot",
+                    Rect::new(cx - sw_w * 0.5, sw_y, sw_w, geom.sw_h2),
+                    "Jusqu’au redémarrage du PC",
+                    self.until_reboot,
+                    false,
+                ) {
+                    self.until_reboot = !self.until_reboot;
+                }
+            } else {
+                let sw_w = content_w.min(290.0);
+                if ui.tactile_switch(
+                    "sw_rem",
+                    Rect::new(cx - sw_w * 0.5, sw_y, sw_w, geom.sw_h2),
+                    &remember_lbl,
+                    self.remember_dev,
+                    false,
+                ) {
+                    self.remember_dev = !self.remember_dev;
+                }
             }
         }
 
@@ -906,7 +953,7 @@ impl ApprovalScene {
                 geom.sw_w + tray_pad_x * 2.0,
                 geom.sw_stack_h + tray_pad_y * 2.0,
             );
-            let tray_rad = if has_remember { 20.0 } else { tray_r.h * 0.5 };
+            let tray_rad = if has_opt_switch { 20.0 } else { tray_r.h * 0.5 };
             if self.floating {
                 ui.shadow(
                     Rect::new(tray_r.x, tray_r.y + 3.0, tray_r.w, tray_r.h),
@@ -942,9 +989,47 @@ impl ApprovalScene {
             ) {
                 self.critical_ack = !self.critical_ack;
             }
-            if has_remember {
+            if has_opt_switch {
                 sw_y += geom.sw_h1 + geom.sw_gap;
-                if ui.tactile_switch(
+                if has_reboot && has_remember {
+                    let gap = 8.0;
+                    let half_w = (geom.sw_w - gap) * 0.5;
+                    let x0 = cx - geom.sw_w * 0.5;
+                    if ui.tactile_switch(
+                        "sw_reboot",
+                        Rect::new(x0, sw_y, half_w, geom.sw_h2),
+                        "Jusqu’au reboot",
+                        self.until_reboot,
+                        false,
+                    ) {
+                        self.until_reboot = !self.until_reboot;
+                        if self.until_reboot {
+                            self.remember_dev = false;
+                        }
+                    }
+                    if ui.tactile_switch(
+                        "sw_rem",
+                        Rect::new(x0 + half_w + gap, sw_y, half_w, geom.sw_h2),
+                        &remember_short_lbl,
+                        self.remember_dev,
+                        false,
+                    ) {
+                        self.remember_dev = !self.remember_dev;
+                        if self.remember_dev {
+                            self.until_reboot = false;
+                        }
+                    }
+                } else if has_reboot {
+                    if ui.tactile_switch(
+                        "sw_reboot",
+                        Rect::new(cx - geom.sw_w * 0.5, sw_y, geom.sw_w, geom.sw_h2),
+                        "Jusqu’au redémarrage du PC",
+                        self.until_reboot,
+                        false,
+                    ) {
+                        self.until_reboot = !self.until_reboot;
+                    }
+                } else if ui.tactile_switch(
                     "sw_rem",
                     Rect::new(cx - geom.sw_w * 0.5, sw_y, geom.sw_w, geom.sw_h2),
                     &remember_lbl,
@@ -959,7 +1044,9 @@ impl ApprovalScene {
         // ── 4. ACTION PILLS: ONE SHARED ARC ANSWERING THE LOWER CURVE OF THE CAPSULE ─
         let allow_ok = self.allow_unlocked && (!crit || self.critical_ack);
         let show_ttl = !crit && self.req.allow_ttl_seconds > 0 && !self.req.can_remember_dev();
-        let allow_lbl = if self.req.can_remember_dev() && self.remember_dev {
+        let allow_lbl = if has_reboot && self.until_reboot {
+            "Autoriser · session"
+        } else if has_remember && self.remember_dev {
             "Autoriser et mémoriser"
         } else {
             "Autoriser une fois"
@@ -2096,11 +2183,13 @@ mod tests {
         };
 
         for (w, h) in [(760.0_f32, 720.0_f32), (760.0, 660.0), (560.0, 500.0)] {
+            // Case 1: dev critical request with BOTH "Jusqu'au reboot" and "Dev (60 s)" side by side.
             let mut scene = ApprovalScene::new(req.clone());
             scene.floating = true;
             let _ = scene.build_hud(&mut text, w, h, &input, 0.75, 180);
 
-            let geom = CapsuleGeom::compute(w, h, true, scene.req.can_remember_dev());
+            let has_opt = scene.req.can_remember_dev() || scene.req.allow_until_reboot;
+            let geom = CapsuleGeom::compute(w, h, true, has_opt);
             let r = geom.radius_px;
             let bolt_w = (0.73 - 0.514) * r;
             let bolt_y = geom.cy + 0.433 * r;
@@ -2109,18 +2198,21 @@ mod tests {
             let right_bolt = Rect::new(geom.cx + 0.514 * r, bolt_y, bolt_w, bolt_h);
 
             let sw_ack = control_rect(&scene.controls, "sw_ack")?;
+            let sw_reboot = control_rect(&scene.controls, "sw_reboot")?;
             let sw_rem = control_rect(&scene.controls, "sw_rem")?;
             let btn_allow = control_rect(&scene.controls, "btn_allow")?;
             let btn_deny = control_rect(&scene.controls, "btn_deny")?;
 
-            assert!(
-                !rects_intersect(sw_ack, left_bolt) && !rects_intersect(sw_ack, right_bolt),
-                "{w}x{h}: sw_ack {sw_ack:?} overlaps lower 3D C-clamp bolts ({left_bolt:?}, {right_bolt:?})"
-            );
-            assert!(
-                !rects_intersect(sw_rem, left_bolt) && !rects_intersect(sw_rem, right_bolt),
-                "{w}x{h}: sw_rem {sw_rem:?} overlaps lower 3D C-clamp bolts ({left_bolt:?}, {right_bolt:?})"
-            );
+            for (name, sw) in [
+                ("sw_ack", sw_ack),
+                ("sw_reboot", sw_reboot),
+                ("sw_rem", sw_rem),
+            ] {
+                assert!(
+                    !rects_intersect(sw, left_bolt) && !rects_intersect(sw, right_bolt),
+                    "{w}x{h}: {name} {sw:?} overlaps lower 3D C-clamp bolts ({left_bolt:?}, {right_bolt:?})"
+                );
+            }
             assert!(
                 sw_ack.y > geom.cy + 0.651 * r,
                 "{w}x{h}: sw_ack top ({}) should sit strictly below lower bolt band ({})",
@@ -2128,22 +2220,48 @@ mod tests {
                 geom.cy + 0.651 * r
             );
             assert!(
-                sw_ack.w >= 280.0 && sw_rem.w >= 280.0,
-                "{w}x{h}: switch widths ({}, {}) too narrow for full French labels",
+                !rects_intersect(sw_reboot, sw_rem),
+                "{w}x{h}: sw_reboot {sw_reboot:?} overlaps sw_rem {sw_rem:?}"
+            );
+            let reboot_label_w = text.measure("Jusqu’au reboot", FontStyle::Regular, 12.2);
+            let rem_label_w = text.measure("Dev (60 s)", FontStyle::Regular, 12.2);
+            assert!(
+                sw_ack.w >= 280.0
+                    && sw_reboot.w >= reboot_label_w + 64.0
+                    && sw_rem.w >= rem_label_w + 64.0,
+                "{w}x{h}: switch widths ({}, {}, {}) too narrow for full French labels",
                 sw_ack.w,
+                sw_reboot.w,
                 sw_rem.w
             );
             assert!(
-                sw_ack.y + sw_ack.h < sw_rem.y,
-                "{w}x{h}: sw_ack overlaps sw_rem"
+                sw_ack.y + sw_ack.h < sw_reboot.y && sw_ack.y + sw_ack.h < sw_rem.y,
+                "{w}x{h}: sw_ack overlaps second switch row"
             );
             assert!(
-                sw_rem.y + sw_rem.h + 10.0 <= btn_allow.y
+                sw_reboot.y + sw_reboot.h + 10.0 <= btn_allow.y
                     && sw_rem.y + sw_rem.h + 10.0 <= btn_deny.y,
-                "{w}x{h}: sw_rem bottom ({}) does not leave >= 10 px gap above buttons ({}, {})",
+                "{w}x{h}: second switch row bottom ({}) does not leave >= 10 px gap above buttons ({}, {})",
                 sw_rem.y + sw_rem.h,
                 btn_allow.y,
                 btn_deny.y
+            );
+
+            // Case 2: prod/critical request without dev-remember (full-width "Jusqu'au redémarrage du PC").
+            let mut prod_req = req.clone();
+            prod_req.kind = ApprovalKind::ProdSshExec;
+            prod_req.action = "ssh [prod]".to_owned();
+            prod_req.allow_until_reboot = true;
+            let mut prod_scene = ApprovalScene::new(prod_req);
+            prod_scene.floating = true;
+            let _ = prod_scene.build_hud(&mut text, w, h, &input, 0.75, 180);
+            let prod_reboot = control_rect(&prod_scene.controls, "sw_reboot")?;
+            let full_reboot_w =
+                text.measure("Jusqu’au redémarrage du PC", FontStyle::Regular, 12.2);
+            assert!(
+                prod_reboot.w >= 280.0 && prod_reboot.w >= full_reboot_w + 64.0,
+                "{w}x{h}: prod sw_reboot width ({}) too narrow for full French label",
+                prod_reboot.w
             );
         }
         Ok(())

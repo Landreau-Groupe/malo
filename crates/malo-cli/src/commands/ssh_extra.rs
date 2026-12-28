@@ -472,9 +472,103 @@ fn request_ssh_op_approval_mode(
         timeout_seconds: timeout_secs,
         allow_ttl_seconds: 0,
         dev_grant_cooldown_seconds: 0,
+        allow_until_reboot: true,
         commands,
     };
     dispatch_approval_request(&req)
+}
+
+fn scp_remote_dir_scope(argv: &[String], host_alias: &str) -> String {
+    for arg in argv.iter().rev().take(2) {
+        if let Some((_, remote_path)) = arg.split_once(':') {
+            let parent = remote_path
+                .rsplit_once('/')
+                .map_or("/", |(dir, _)| if dir.is_empty() { "/" } else { dir });
+            return format!("{host_alias}:{parent}");
+        }
+    }
+    host_alias.to_owned()
+}
+
+struct SshOpApprovalSpec<'a> {
+    boot_id: String,
+    boot_category: &'a str,
+    boot_scope: &'a str,
+    boot_label: &'a str,
+    id_prefix: &'a str,
+    target: &'a str,
+    action: &'a str,
+    risk: RiskLevel,
+    audit_risk: AuditRisk,
+    audit_action: &'a str,
+    audit_boot_action: &'a str,
+    audit_target: &'a str,
+    deny_verb: &'a str,
+    allow_detail: &'a str,
+    boot_detail: &'a str,
+    commands: Vec<String>,
+    reason: &'a str,
+    is_prod_critical: bool,
+}
+
+fn approve_or_boot_reuse_ssh_op(ctx: &AppContext, spec: SshOpApprovalSpec<'_>) -> Result<bool> {
+    if malo_os::boot_grants::has_all(&ctx.paths, std::slice::from_ref(&spec.boot_id))? {
+        ctx.append_audit(
+            AuditCategory::Ssh,
+            spec.audit_boot_action,
+            AuditDecision::Allow,
+            spec.audit_target,
+            "boot_session",
+            spec.audit_risk,
+            spec.boot_detail,
+        )?;
+        return Ok(true);
+    }
+    let resp = request_ssh_op_approval_mode(
+        ctx,
+        spec.id_prefix,
+        spec.target,
+        spec.action,
+        spec.risk,
+        spec.commands,
+        spec.reason,
+        spec.is_prod_critical,
+    )?;
+    if resp.decision == ApprovalDecision::Deny {
+        let why = fallback_reason(&resp.human_reason);
+        let _ = ctx.append_audit(
+            AuditCategory::Ssh,
+            spec.audit_action,
+            AuditDecision::Deny,
+            spec.audit_target,
+            "human",
+            spec.audit_risk,
+            &why,
+        );
+        print_human_denial_for_agent(spec.deny_verb, spec.audit_target, &why);
+        return Ok(false);
+    }
+    if resp.decision == ApprovalDecision::AllowUntilReboot {
+        malo_os::boot_grants::record_batch(
+            &ctx.paths,
+            &[(
+                spec.boot_id,
+                spec.boot_category,
+                spec.boot_scope,
+                spec.boot_label,
+            )],
+        )?;
+    }
+    ctx.append_audit(
+        AuditCategory::Ssh,
+        spec.audit_action,
+        AuditDecision::Allow,
+        spec.audit_target,
+        "human",
+        spec.audit_risk,
+        spec.allow_detail,
+    )?;
+    Ok(true)
 }
 
 #[allow(
@@ -638,39 +732,39 @@ pub fn run_connect(ctx: &AppContext, args: &SshConnectArgs) -> Result<i32> {
             "ATTENTION : une session interactive reste active jusqu'à sa fermeture.".to_owned(),
         ]
     };
-    let resp = request_ssh_op_approval_mode(
+    let boot_id = malo_os::boot_grants::compute_id(
+        "ssh_op",
+        &host.alias,
+        &format!("connect\0{}\0{}", host.environment.as_str(), host.target),
+    );
+    let target_s = format!("{} ({})", host.alias, host.target);
+    let action_s = format!("session interactive [{}]", host.environment.as_str());
+    let boot_lbl = format!("connect {} [{}]", host.alias, host.environment.as_str());
+    if !approve_or_boot_reuse_ssh_op(
         ctx,
-        "connect",
-        &format!("{} ({})", host.alias, host.target),
-        &format!("session interactive [{}]", host.environment.as_str()),
-        RiskLevel::Dangereux,
-        popup_cmds,
-        &args.reason,
-        is_prod_critical,
-    )?;
-    if resp.decision == ApprovalDecision::Deny {
-        let why = fallback_reason(&resp.human_reason);
-        let _ = ctx.append_audit(
-            AuditCategory::Ssh,
-            "ssh_connect",
-            AuditDecision::Deny,
-            &host.alias,
-            "human",
-            AuditRisk::High,
-            &why,
-        );
-        print_human_denial_for_agent("ouvrir la session SSH", &host.alias, &why);
+        SshOpApprovalSpec {
+            boot_id,
+            boot_category: "ssh_op",
+            boot_scope: &host.alias,
+            boot_label: &boot_lbl,
+            id_prefix: "connect",
+            target: &target_s,
+            action: &action_s,
+            risk: RiskLevel::Dangereux,
+            audit_risk: AuditRisk::High,
+            audit_action: "ssh_connect",
+            audit_boot_action: "ssh_connect_boot_auto",
+            audit_target: &host.alias,
+            deny_verb: "ouvrir la session SSH",
+            allow_detail: "session interactive approuvée",
+            boot_detail: "session interactive (accord jusqu'au redémarrage)",
+            commands: popup_cmds,
+            reason: &args.reason,
+            is_prod_critical,
+        },
+    )? {
         return Ok(EXIT_HUMAN_DENIED);
     }
-    ctx.append_audit(
-        AuditCategory::Ssh,
-        "ssh_connect",
-        AuditDecision::Allow,
-        &host.alias,
-        "human",
-        AuditRisk::High,
-        "session interactive approuvée",
-    )?;
     launch_interactive_ssh(ctx, host, &ssh_cmd)
 }
 
@@ -818,46 +912,46 @@ pub fn run_ping(ctx: &AppContext, args: &SshPingArgs) -> Result<i32> {
             mock,
         ));
     }
+    let ping_sig = probes
+        .iter()
+        .map(|p| format!("{}:{}", p.alias, p.env.as_str()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let boot_id = malo_os::boot_grants::compute_id("ssh_op", "ping", &format!("ping\0{ping_sig}"));
+    let target_lbl = format!("{} hôte(s)", probes.len());
+    let boot_lbl = format!("ping {ping_sig}");
     let popup_lines = group_ping_popup_lines(summary_full);
     let has_prod_probe = probes.iter().any(|p| p.env.is_prod());
     let is_prod_critical = has_prod_probe && !ctx.config.ssh.allow_prod_readonly;
-    let resp = request_ssh_op_approval_mode(
+    if !approve_or_boot_reuse_ssh_op(
         ctx,
-        "ping",
-        &format!("{} hôte(s)", probes.len()),
-        "test connectivité SSH",
-        if is_prod_critical {
-            RiskLevel::Dangereux
-        } else {
-            RiskLevel::Lecture
+        SshOpApprovalSpec {
+            boot_id,
+            boot_category: "ssh_op",
+            boot_scope: "ping",
+            boot_label: &boot_lbl,
+            id_prefix: "ping",
+            target: &target_lbl,
+            action: "test connectivité SSH",
+            risk: if is_prod_critical {
+                RiskLevel::Dangereux
+            } else {
+                RiskLevel::Lecture
+            },
+            audit_risk: AuditRisk::Low,
+            audit_action: "ssh_ping",
+            audit_boot_action: "ssh_ping_boot_auto",
+            audit_target: &target_lbl,
+            deny_verb: "tester la connectivité SSH",
+            allow_detail: "ping SSH approuvé",
+            boot_detail: "ping SSH (accord jusqu'au redémarrage)",
+            commands: popup_lines,
+            reason: &args.reason,
+            is_prod_critical,
         },
-        popup_lines,
-        &args.reason,
-        is_prod_critical,
-    )?;
-    if resp.decision == ApprovalDecision::Deny {
-        let why = fallback_reason(&resp.human_reason);
-        let _ = ctx.append_audit(
-            AuditCategory::Ssh,
-            "ssh_ping",
-            AuditDecision::Deny,
-            "ping",
-            "human",
-            AuditRisk::Low,
-            &why,
-        );
-        print_human_denial_for_agent("tester la connectivité SSH", "ping", &why);
+    )? {
         return Ok(EXIT_HUMAN_DENIED);
     }
-    ctx.append_audit(
-        AuditCategory::Ssh,
-        "ssh_ping",
-        AuditDecision::Allow,
-        &format!("{} hôte(s)", probes.len()),
-        "human",
-        AuditRisk::Low,
-        "ping SSH approuvé",
-    )?;
     Ok(run_ping_probes_parallel(ctx, probes))
 }
 
@@ -1028,6 +1122,34 @@ pub fn run_cp(ctx: &AppContext, args: &SshCpArgs) -> Result<i32> {
             mock,
         ));
     }
+    let remote_dir = scp_remote_dir_scope(&op.argv, &op.host_alias);
+    let boot_id = malo_os::boot_grants::compute_id(
+        "ssh_cp",
+        &op.host_alias,
+        &format!(
+            "{}\0{}\0{remote_dir}",
+            op.environment.as_str(),
+            op.direction
+        ),
+    );
+    if malo_os::boot_grants::has_all(&ctx.paths, std::slice::from_ref(&boot_id))? {
+        ctx.append_audit(
+            AuditCategory::Ssh,
+            "ssh_cp_boot_auto",
+            AuditDecision::Allow,
+            &op.host_alias,
+            "boot_session",
+            AuditRisk::Medium,
+            &format!("{} (accord jusqu'au redémarrage)", op.summary),
+        )?;
+        return exec_openssh_with_host_secret(
+            ctx,
+            &op.host_alias,
+            "scp",
+            &op.argv,
+            "lancement scp",
+        );
+    }
     let resp = request_ssh_op_approval(
         ctx,
         "cp",
@@ -1054,6 +1176,13 @@ pub fn run_cp(ctx: &AppContext, args: &SshCpArgs) -> Result<i32> {
         );
         print_human_denial_for_agent("transférer via scp", &op.host_alias, &why);
         return Ok(EXIT_HUMAN_DENIED);
+    }
+    if resp.decision == ApprovalDecision::AllowUntilReboot {
+        let lbl = format!("scp {} ({remote_dir}/*)", op.direction);
+        malo_os::boot_grants::record_batch(
+            &ctx.paths,
+            &[(boot_id, "ssh_cp", op.host_alias.as_str(), lbl.as_str())],
+        )?;
     }
     ctx.append_audit(
         AuditCategory::Ssh,
@@ -1138,42 +1267,44 @@ pub fn run_tunnel(ctx: &AppContext, args: &SshTunnelArgs) -> Result<i32> {
             mock,
         ));
     }
-    let resp = request_ssh_op_approval(
+    let boot_id = malo_os::boot_grants::compute_id(
+        "ssh_op",
+        &op.host_alias,
+        &format!("tunnel\0{}\0{}", op.environment.as_str(), op.forward_spec),
+    );
+    let target_s = format!("{} ({})", op.host_alias, op.forward_spec);
+    let allow_det = format!("tunnel {} approuvé", op.forward_spec);
+    let boot_det = format!("tunnel {} (accord jusqu'au redémarrage)", op.forward_spec);
+    let boot_lbl = format!("tunnel {} ({})", op.host_alias, op.forward_spec);
+    if !approve_or_boot_reuse_ssh_op(
         ctx,
-        "tunnel",
-        &format!("{} ({})", op.host_alias, op.forward_spec),
-        "tunnel local 127.0.0.1",
-        RiskLevel::Dangereux,
-        vec![
-            preview,
-            "ATTENTION : le tunnel maintient un accès réseau local tant qu'il reste ouvert."
-                .to_owned(),
-        ],
-        &args.reason,
-    )?;
-    if resp.decision == ApprovalDecision::Deny {
-        let why = fallback_reason(&resp.human_reason);
-        let _ = ctx.append_audit(
-            AuditCategory::Ssh,
-            "ssh_tunnel",
-            AuditDecision::Deny,
-            &op.host_alias,
-            "human",
-            AuditRisk::High,
-            &why,
-        );
-        print_human_denial_for_agent("ouvrir le tunnel SSH", &op.host_alias, &why);
+        SshOpApprovalSpec {
+            boot_id,
+            boot_category: "ssh_op",
+            boot_scope: &op.host_alias,
+            boot_label: &boot_lbl,
+            id_prefix: "tunnel",
+            target: &target_s,
+            action: "tunnel local 127.0.0.1",
+            risk: RiskLevel::Dangereux,
+            audit_risk: AuditRisk::High,
+            audit_action: "ssh_tunnel",
+            audit_boot_action: "ssh_tunnel_boot_auto",
+            audit_target: &op.host_alias,
+            deny_verb: "ouvrir le tunnel SSH",
+            allow_detail: &allow_det,
+            boot_detail: &boot_det,
+            commands: vec![
+                preview,
+                "ATTENTION : le tunnel maintient un accès réseau local tant qu'il reste ouvert."
+                    .to_owned(),
+            ],
+            reason: &args.reason,
+            is_prod_critical: false,
+        },
+    )? {
         return Ok(EXIT_HUMAN_DENIED);
     }
-    ctx.append_audit(
-        AuditCategory::Ssh,
-        "ssh_tunnel",
-        AuditDecision::Allow,
-        &op.host_alias,
-        "human",
-        AuditRisk::High,
-        &format!("tunnel {} approuvé", op.forward_spec),
-    )?;
     exec_openssh_with_host_secret(
         ctx,
         &op.host_alias,
@@ -1238,42 +1369,42 @@ pub fn run_copy_id(ctx: &AppContext, args: &SshCopyIdArgs) -> Result<i32> {
             mock,
         ));
     }
-    let resp = request_ssh_op_approval(
+    let boot_id = malo_os::boot_grants::compute_id(
+        "ssh_op",
+        &host.alias,
+        &format!("copy-id\0{}\0{}", host.environment.as_str(), host.target),
+    );
+    let target_s = format!("{} ({})", host.alias, host.target);
+    let boot_lbl = format!("copy-id {}", host.alias);
+    if !approve_or_boot_reuse_ssh_op(
         ctx,
-        "copy-id",
-        &format!("{} ({})", host.alias, host.target),
-        "installation clé publique SSH",
-        RiskLevel::Dangereux,
-        vec![
-            preview,
-            "ATTENTION : installer une clé publique accorde un accès persistant à l'hôte."
-                .to_owned(),
-        ],
-        &args.reason,
-    )?;
-    if resp.decision == ApprovalDecision::Deny {
-        let why = fallback_reason(&resp.human_reason);
-        let _ = ctx.append_audit(
-            AuditCategory::Ssh,
-            "ssh_copy_id",
-            AuditDecision::Deny,
-            &host.alias,
-            "human",
-            AuditRisk::High,
-            &why,
-        );
-        print_human_denial_for_agent("installer la clé publique SSH", &host.alias, &why);
+        SshOpApprovalSpec {
+            boot_id,
+            boot_category: "ssh_op",
+            boot_scope: &host.alias,
+            boot_label: &boot_lbl,
+            id_prefix: "copy-id",
+            target: &target_s,
+            action: "installation clé publique SSH",
+            risk: RiskLevel::Dangereux,
+            audit_risk: AuditRisk::High,
+            audit_action: "ssh_copy_id",
+            audit_boot_action: "ssh_copy_id_boot_auto",
+            audit_target: &host.alias,
+            deny_verb: "installer la clé publique SSH",
+            allow_detail: "ssh-copy-id approuvé",
+            boot_detail: "ssh-copy-id (accord jusqu'au redémarrage)",
+            commands: vec![
+                preview,
+                "ATTENTION : installer une clé publique accorde un accès persistant à l'hôte."
+                    .to_owned(),
+            ],
+            reason: &args.reason,
+            is_prod_critical: false,
+        },
+    )? {
         return Ok(EXIT_HUMAN_DENIED);
     }
-    ctx.append_audit(
-        AuditCategory::Ssh,
-        "ssh_copy_id",
-        AuditDecision::Allow,
-        &host.alias,
-        "human",
-        AuditRisk::High,
-        "ssh-copy-id approuvé",
-    )?;
     exec_openssh_with_host_secret(
         ctx,
         &host.alias,

@@ -406,6 +406,7 @@ fn redteam_guard_config_policy_and_ipc_regressions() -> TestResult {
         timeout_seconds: 30,
         allow_ttl_seconds: 0,
         dev_grant_cooldown_seconds: 0,
+        allow_until_reboot: false,
         commands: vec!["uptime".to_owned()],
     };
     assert!(validate_approval_request(&bad_id).is_err());

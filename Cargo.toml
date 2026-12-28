@@ -75,6 +75,7 @@ windows-sys = { version = "0.59.0", features = [
     "Win32_System_IO",
     "Win32_System_Memory",
     "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 # Réservé exclusivement aux [dev-dependencies].
