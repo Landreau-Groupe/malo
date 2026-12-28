@@ -622,9 +622,18 @@ pub(crate) fn print_ssh_blocked(
             .iter()
             .any(|h| h.alias == host_alias && h.environment == Environment::Dev)
     {
-        eprintln!(
-            "MariaDB : le mode SSH avancé (allow_raw_approved) est désactivé. Seul l’opérateur peut décider de l’activer dans Paramètres. Aucun accord n’a été enregistré."
-        );
+        if commands
+            .first()
+            .is_some_and(|c| c.starts_with("docker compose "))
+        {
+            eprintln!(
+                "Docker Compose : le mode SSH avancé (allow_raw_approved) est désactivé. Seul l’opérateur peut décider de l’activer dans Paramètres. Aucun accord n’a été enregistré."
+            );
+        } else {
+            eprintln!(
+                "MariaDB : le mode SSH avancé (allow_raw_approved) est désactivé. Seul l’opérateur peut décider de l’activer dans Paramètres. Aucun accord n’a été enregistré."
+            );
+        }
     }
     if reason.to_ascii_lowercase().contains("hôte ssh inconnu") {
         eprintln!(
@@ -893,8 +902,8 @@ fn combine_approval_request(
         .max()
         .unwrap_or(first.overall_risk);
     combined.requires_critical_popup = prepared_batch.iter().any(|p| p.requires_critical_popup);
-    if prepared_batch.iter().any(|p| p.environment.is_prod()) {
-        combined.environment = Environment::Prod;
+    if let Some(max_env) = prepared_batch.iter().map(|p| p.environment).max() {
+        combined.environment = max_env;
     }
     combined
 }
@@ -1050,6 +1059,7 @@ fn build_ssh_exec_approval_request(
     nonce: String,
     kind: ApprovalKind,
     timeout_secs: u64,
+    dev_grant_cooldown_seconds: u64,
 ) -> ApprovalRequest {
     let self_info = malo_os::read_process_info(std::process::id());
     let is_critical = kind.is_critical();
@@ -1085,6 +1095,11 @@ fn build_ssh_exec_approval_request(
         reason_unverified: prepared.reason_unverified.clone(),
         timeout_seconds: timeout_secs,
         allow_ttl_seconds: 0, // A saved dev rule is never a blanket time window.
+        dev_grant_cooldown_seconds: if kind.offers_dev_grant() {
+            dev_grant_cooldown_seconds
+        } else {
+            0
+        },
         commands: prepared.commands.iter().map(|c| c.raw.clone()).collect(),
     }
 }
@@ -1135,7 +1150,8 @@ fn request_human_approval(
         (false, true, false) => ApprovalKind::RawSshExec,
         _ => ApprovalKind::SshExec,
     };
-    let req = build_ssh_exec_approval_request(prepared, id, nonce, kind, timeout_secs);
+    let cd = ctx.config.ssh.dev_grant_cooldown_seconds;
+    let req = build_ssh_exec_approval_request(prepared, id, nonce, kind, timeout_secs, cd);
     malo_core::ipc_proto::validate_approval_request(&req)?;
 
     #[cfg(target_os = "linux")]

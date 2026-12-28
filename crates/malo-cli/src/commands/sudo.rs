@@ -208,6 +208,7 @@ fn request_sudo_critical_approval(
         reason_unverified: sanitize_log_field(reason, MAX_CALLER_REASON_BYTES),
         timeout_seconds: timeout_secs,
         allow_ttl_seconds: 0,
+        dev_grant_cooldown_seconds: 0,
         commands: vec![preview.to_owned()],
     };
 

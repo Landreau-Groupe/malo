@@ -10,14 +10,31 @@ pub fn checksum(bytes: &[u8]) -> String {
 }
 
 const READ: &[&str] = &[
-    "pwd", "hostname", "whoami", "id", "uptime", "uname", "uname -a", "df -h", "free -h", "ls",
-    "ls -l", "ls -la", "date",
+    "pwd",
+    "hostname",
+    "whoami",
+    "id",
+    "uptime",
+    "uname",
+    "uname -a",
+    "df -h",
+    "free -h",
+    "ls",
+    "ls -l",
+    "ls -la",
+    "date",
+    "ss -tlnp",
+    "ss -tulnp",
+    "ss -tln",
 ];
 const DB: &str = "mariadb (lecture)";
+const DOCKER_READ: &str = "docker (lecture)";
+const SYSTEMD_READ: &str = "systemd (lecture)";
+const GIT_READ: &str = "git (lecture)";
 
 #[must_use]
 pub fn valid_label(s: &str) -> bool {
-    READ.contains(&s) || s == DB
+    READ.contains(&s) || matches!(s, DB | DOCKER_READ | SYSTEMD_READ | GIT_READ)
 }
 #[must_use]
 pub fn valid_alias(s: &str) -> bool {
@@ -93,13 +110,257 @@ fn diagnostic(s: &str) -> bool {
     }
 }
 
+fn safe_container_name(word: &str) -> bool {
+    (1..=96).contains(&word.len())
+        && word
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && !word.contains("..")
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn safe_unit_name(word: &str) -> bool {
+    (1..=96).contains(&word.len())
+        && word
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && !word.contains("..")
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b))
+}
+
+fn parse_bounded_u32(word: &str, min: u32, max: u32) -> bool {
+    !word.is_empty()
+        && word.bytes().all(|b| b.is_ascii_digit())
+        && word.parse::<u32>().is_ok_and(|n| (min..=max).contains(&n))
+}
+
+/// Strict read-only Docker diagnostics on `dev` (`docker ps`, `docker logs`, etc.).
+/// Deliberately excludes `docker inspect` (dumps `Config.Env` secrets) and `-f`/`--follow`.
+fn docker_readonly(raw: &str) -> bool {
+    if !crate::sanitize::is_strict_printable_ascii(raw) || raw.contains("  ") {
+        return false;
+    }
+    if matches!(
+        raw,
+        "docker ps"
+            | "docker ps -a"
+            | "docker stats --no-stream"
+            | "docker version"
+            | "docker info"
+    ) {
+        return true;
+    }
+    raw.strip_prefix("docker logs ")
+        .is_some_and(docker_logs_args_ok)
+}
+
+/// Strict read-only `docker compose` diagnostics on `dev` (routed through `allow_raw_approved`
+/// critical first consent; deliberately excludes `config`, `up`, `exec`, `run`, `-f`/`--follow`).
+fn docker_compose_readonly(raw: &str) -> bool {
+    if !crate::sanitize::is_strict_printable_ascii(raw) || raw.contains("  ") {
+        return false;
+    }
+    if matches!(raw, "docker compose ps" | "docker compose ps -a") {
+        return true;
+    }
+    raw.strip_prefix("docker compose logs ")
+        .is_some_and(docker_logs_args_ok)
+}
+
+fn docker_logs_args_ok(rest: &str) -> bool {
+    let tokens: Vec<&str> = rest.split(' ').collect();
+    if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) {
+        return false;
+    }
+    let mut i = 0;
+    let mut seen_tail = false;
+    let mut target: Option<&str> = None;
+    while let Some(&tok) = tokens.get(i) {
+        if let Some(n) = tok.strip_prefix("--tail=") {
+            if seen_tail || !parse_bounded_u32(n, 1, 500) {
+                return false;
+            }
+            seen_tail = true;
+            i += 1;
+        } else if matches!(tok, "--tail" | "-n") {
+            let Some(&n) = tokens.get(i + 1) else {
+                return false;
+            };
+            if seen_tail || !parse_bounded_u32(n, 1, 500) {
+                return false;
+            }
+            seen_tail = true;
+            i += 2;
+        } else if matches!(tok, "--timestamps" | "-t" | "--no-color") {
+            i += 1;
+        } else if !tok.starts_with('-') && target.is_none() && safe_container_name(tok) {
+            target = Some(tok);
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    target.is_some()
+}
+
+/// Strict read-only systemd/journald status checks on `dev` (no `--follow`, no arbitrary files).
+fn systemd_readonly(raw: &str) -> bool {
+    if !crate::sanitize::is_strict_printable_ascii(raw) || raw.contains("  ") {
+        return false;
+    }
+    if let Some(rest) = raw.strip_prefix("systemctl ") {
+        let tokens: Vec<&str> = rest.split(' ').collect();
+        return match tokens.as_slice() {
+            ["status" | "is-active" | "is-enabled", unit]
+            | ["status", unit, "--no-pager"]
+            | ["--no-pager", "status", unit] => safe_unit_name(unit),
+            _ => false,
+        };
+    }
+    let Some(rest) = raw.strip_prefix("journalctl ") else {
+        return false;
+    };
+    let tokens: Vec<&str> = rest.split(' ').collect();
+    if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) {
+        return false;
+    }
+    let mut i = 0;
+    let mut seen_unit = false;
+    let mut seen_lines = false;
+    while let Some(&tok) = tokens.get(i) {
+        if let Some(u) = tok.strip_prefix("--unit=") {
+            if seen_unit || !safe_unit_name(u) {
+                return false;
+            }
+            seen_unit = true;
+            i += 1;
+        } else if tok == "-u" {
+            let Some(&u) = tokens.get(i + 1) else {
+                return false;
+            };
+            if seen_unit || !safe_unit_name(u) {
+                return false;
+            }
+            seen_unit = true;
+            i += 2;
+        } else if let Some(n) = tok.strip_prefix("--lines=") {
+            if seen_lines || !parse_bounded_u32(n, 1, 200) {
+                return false;
+            }
+            seen_lines = true;
+            i += 1;
+        } else if tok == "-n" {
+            let Some(&n) = tokens.get(i + 1) else {
+                return false;
+            };
+            if seen_lines || !parse_bounded_u32(n, 1, 200) {
+                return false;
+            }
+            seen_lines = true;
+            i += 2;
+        } else if tok == "--no-pager" {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    seen_unit
+}
+
+/// Strict read-only git inspection on `dev` (no `-c`/`-C`/`--format`/`--pretty`/`ext::`/paths).
+fn git_readonly(raw: &str) -> bool {
+    if !crate::sanitize::is_strict_printable_ascii(raw) || raw.contains("  ") {
+        return false;
+    }
+    if matches!(
+        raw,
+        "git status"
+            | "git status --short"
+            | "git status -s"
+            | "git branch"
+            | "git branch --show-current"
+            | "git rev-parse HEAD"
+            | "git rev-parse --short HEAD"
+            | "git rev-parse --abbrev-ref HEAD"
+    ) {
+        return true;
+    }
+    let Some(rest) = raw.strip_prefix("git log ") else {
+        return false;
+    };
+    let tokens: Vec<&str> = rest.split(' ').collect();
+    if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) {
+        return false;
+    }
+    let mut i = 0;
+    let mut seen_count = false;
+    let mut seen_oneline = false;
+    let mut seen_stat = false;
+    while let Some(&tok) = tokens.get(i) {
+        if let Some(n) = tok.strip_prefix("--max-count=") {
+            if seen_count || !parse_bounded_u32(n, 1, 50) {
+                return false;
+            }
+            seen_count = true;
+            i += 1;
+        } else if tok == "-n" {
+            let Some(&n) = tokens.get(i + 1) else {
+                return false;
+            };
+            if seen_count || !parse_bounded_u32(n, 1, 50) {
+                return false;
+            }
+            seen_count = true;
+            i += 2;
+        } else if tok == "--oneline" && !seen_oneline {
+            seen_oneline = true;
+            i += 1;
+        } else if tok == "--stat" && !seen_stat {
+            seen_stat = true;
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    seen_count
+}
+
+/// Returns the bounded audit/store label for a rememberable `dev` command, if eligible.
+#[must_use]
+pub fn command_label(command: &str, critical: bool) -> Option<&'static str> {
+    if critical {
+        if diagnostic(command) {
+            return Some(DB);
+        }
+        if docker_compose_readonly(command) {
+            return Some(DOCKER_READ);
+        }
+        return None;
+    }
+    if let Some(&exact) = READ.iter().find(|&&r| r == command) {
+        return Some(exact);
+    }
+    if docker_readonly(command) {
+        return Some(DOCKER_READ);
+    }
+    if systemd_readonly(command) {
+        return Some(SYSTEMD_READ);
+    }
+    if git_readonly(command) {
+        return Some(GIT_READ);
+    }
+    None
+}
+
 #[must_use]
 pub fn can_remember_command(command: &str, critical: bool) -> bool {
-    if critical {
-        diagnostic(command)
-    } else {
-        READ.contains(&command)
-    }
+    command_label(command, critical).is_some()
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -149,14 +410,7 @@ pub fn candidate(
     {
         return None;
     }
-    if !can_remember_command(&cmd.raw, prepared.requires_critical_popup) {
-        return None;
-    }
-    let label = if prepared.requires_critical_popup {
-        DB.to_owned()
-    } else {
-        cmd.raw.clone()
-    };
+    let label = command_label(&cmd.raw, prepared.requires_critical_popup)?.to_owned();
     let bytes = serde_json::to_vec(&(
         selector,
         &host.target,
@@ -219,6 +473,45 @@ mod tests {
         ] {
             assert!(diagnostic(raw));
         }
+    }
+
+    #[test]
+    fn dev_readonly_diagnostics_grammar() {
+        let host = SshHost::simple("dev".into(), Environment::Dev, "dev.invalid".into());
+        let cfg = SshConfig {
+            allow_raw_approved: true,
+            ..Default::default()
+        };
+        for (raw, expect_critical) in [
+            ("docker ps", false),
+            ("docker compose ps", true),
+            ("docker logs --tail 80 leo-web", false),
+            ("docker compose logs --tail=50 --no-color backend", true),
+            ("systemctl status malo-guard.service --no-pager", false),
+            ("systemctl is-active nginx", false),
+            ("journalctl -u nginx -n 40 --no-pager", false),
+            ("git status --short", false),
+            ("git log -n 10 --oneline", false),
+            ("git rev-parse --short HEAD", false),
+            ("ss -tlnp", false),
+        ] {
+            let out = evaluate_ssh_for_host(&cfg, &host, "diagnostic dev", &[raw.into()]);
+            assert!(
+                matches!(out, SshFilterOutcome::AllowedForApproval(_)),
+                "expected allowed for {raw}: {out:?}"
+            );
+            if let SshFilterOutcome::AllowedForApproval(p) = out {
+                assert_eq!(
+                    p.requires_critical_popup, expect_critical,
+                    "unexpected critical flag for {raw}"
+                );
+                let k = candidate("dev", &host, &p);
+                assert!(k.is_some(), "expected dev grant candidate for {raw}");
+                if let Some(grant) = k {
+                    assert!(valid_label(grant.label()), "invalid label for {raw}");
+                }
+            }
+        }
         for s in [
             "mariadb",
             "mariadb -e 'SHOW TABLES' | cat",
@@ -232,11 +525,27 @@ mod tests {
             "mariadb -e 'SELECT * FROM x'",
             "mariadb -e \"SELECT $(id)\"",
             "mariadb -e 'DELETE FROM x'",
+            "docker inspect leo-web",
+            "docker compose config",
+            "docker logs -f leo-web",
+            "docker logs --tail 9999 leo-web",
+            "docker logs ../etc",
+            "docker exec leo-web id",
+            "systemctl restart nginx",
+            "journalctl -u nginx -f",
+            "journalctl --file=/etc/shadow -u nginx",
+            "git log",
+            "git log -n 100 --oneline",
+            "git -c core.sshCommand=id status",
+            "git log -n 5 --format=%H",
             "sudo id",
             "sh",
             "ls *",
         ] {
-            assert!(!diagnostic(s) && !READ.contains(&s));
+            assert!(
+                !can_remember_command(s, false) && !can_remember_command(s, true),
+                "must reject {s}"
+            );
         }
     }
 }

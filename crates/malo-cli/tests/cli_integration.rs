@@ -244,30 +244,29 @@ fn assert_ssh_blocked_and_cleanup(cfg: &Path) -> TestResult {
         ],
     )?;
     assert_eq!(empty_seg.status.code(), Some(1));
-    let too_many = run_malo(
-        cfg,
-        &[
-            "ssh",
-            "exec",
-            "--host",
-            "devbox",
-            "--reason",
-            "t",
-            "--dry-run",
-            "--",
-            "uptime",
-            "--",
-            "id",
-            "--",
-            "whoami",
-            "--",
-            "pwd",
-            "--",
-            "date",
-            "--",
-            "uname",
-        ],
-    )?;
+    let mut batch = vec![
+        "ssh",
+        "exec",
+        "--host",
+        "devbox",
+        "--reason",
+        "t",
+        "--dry-run",
+    ];
+    for cmd in ["uptime", "id", "whoami", "pwd", "date", "uname"] {
+        batch.extend(["--", cmd]);
+    }
+    let dev_six_ok = run_malo(cfg, &batch)?;
+    assert_eq!(
+        dev_six_ok.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&dev_six_ok)
+    );
+    for cmd in ["hostname", "ls", "df -h", "free -h", "uptime"] {
+        batch.extend(["--", cmd]);
+    }
+    let too_many = run_malo(cfg, &batch)?;
     assert_eq!(too_many.status.code(), Some(1));
     let obf = run_malo(
         cfg,
@@ -1987,6 +1986,7 @@ fn redteam_10_agent_cli_and_git_regressions() -> TestResult {
         reason_unverified: "test".to_owned(),
         timeout_seconds: 30,
         allow_ttl_seconds: 0,
+        dev_grant_cooldown_seconds: 0,
         commands: vec![
             "ssh -- app@app.example.invalid".to_owned(),
             "ATTENTION : une session interactive reste active jusqu'à sa fermeture.".to_owned(),

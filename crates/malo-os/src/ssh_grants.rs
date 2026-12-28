@@ -3,6 +3,10 @@
 use crate::{AppPaths, fs_safe};
 use malo_core::{
     MaloError, Result,
+    config::{
+        DEFAULT_DEV_GRANT_COOLDOWN_SECONDS, MAX_DEV_GRANT_COOLDOWN_SECONDS,
+        MIN_DEV_GRANT_COOLDOWN_SECONDS,
+    },
     ssh_grants::{GrantKey, checksum, valid_alias, valid_label},
 };
 use std::{
@@ -13,7 +17,15 @@ use std::{
 };
 const MAX: usize = 256;
 const LIMIT: u64 = 65_536;
-const WINDOW: u64 = 60_000_000_000;
+
+fn window_ns(cooldown_seconds: u64) -> u64 {
+    cooldown_seconds
+        .clamp(
+            MIN_DEV_GRANT_COOLDOWN_SECONDS,
+            MAX_DEV_GRANT_COOLDOWN_SECONDS,
+        )
+        .saturating_mul(1_000_000_000)
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
     pub id: String,
@@ -270,11 +282,19 @@ fn id(p: &AppPaths, k: &GrantKey) -> Result<String> {
 /// # Errors
 /// Fails on storage errors or clock rollback.
 pub fn remember(p: &AppPaths, k: &GrantKey) -> Result<()> {
+    remember_with_cooldown(p, k, DEFAULT_DEV_GRANT_COOLDOWN_SECONDS)
+}
+
+/// Call only after explicit human consent, enforcing `cooldown_seconds` (`15..=300 s`).
+/// # Errors
+/// Fails on storage errors or clock rollback.
+pub fn remember_with_cooldown(p: &AppPaths, k: &GrantKey, cooldown_seconds: u64) -> Result<()> {
+    let win = window_ns(cooldown_seconds);
     let id = id(p, k)?;
     transaction(p, true, |rows| {
         let t = now()?;
         if let Some(row) = rows.iter_mut().find(|g| g.id == id) {
-            if t.checked_sub(row.last_used_ns).ok_or_else(invalid)? < WINDOW {
+            if t.checked_sub(row.last_used_ns).ok_or_else(invalid)? < win {
                 return Err(invalid());
             }
             row.last_used_ns = t;
@@ -289,11 +309,25 @@ pub fn remember(p: &AppPaths, k: &GrantKey) -> Result<()> {
         Ok(())
     })
 }
+
 /// Reserve before notifying; a failed notification consumes the cooldown.
 /// Only Usable authorizes execution, after rechecking the reservation.
 /// # Errors
 /// Fails on notification, storage errors, superseded reservation or rollback.
 pub fn claim(p: &AppPaths, k: &GrantKey, notify: impl FnOnce() -> Result<()>) -> Result<Claim> {
+    claim_with_cooldown(p, k, DEFAULT_DEV_GRANT_COOLDOWN_SECONDS, notify)
+}
+
+/// Reserve before notifying using a configured minimum cooldown (`15..=300 s`).
+/// # Errors
+/// Fails on notification, storage errors, superseded reservation or rollback.
+pub fn claim_with_cooldown(
+    p: &AppPaths,
+    k: &GrantKey,
+    cooldown_seconds: u64,
+    notify: impl FnOnce() -> Result<()>,
+) -> Result<Claim> {
+    let win = window_ns(cooldown_seconds);
     let id = id(p, k)?;
     let reservation = transaction(p, false, |rows| {
         let Some(row) = rows.iter_mut().find(|g| g.id == id) else {
@@ -304,8 +338,8 @@ pub fn claim(p: &AppPaths, k: &GrantKey, notify: impl FnOnce() -> Result<()>) ->
         }
         let t = now()?;
         let elapsed = t.checked_sub(row.last_used_ns).ok_or_else(invalid)?;
-        if elapsed < WINDOW {
-            return Ok(Err(Claim::TooSoon(Duration::from_nanos(WINDOW - elapsed))));
+        if elapsed < win {
+            return Ok(Err(Claim::TooSoon(Duration::from_nanos(win - elapsed))));
         }
         row.last_used_ns = t;
         Ok(Ok(row.clone()))
@@ -356,11 +390,33 @@ mod tests {
         };
         Ok((tmp, p, candidate("test", &h, &req).ok_or_else(invalid)?))
     }
-    fn expire(p: &AppPaths) -> Result<()> {
+    fn expire_by(p: &AppPaths, secs: u64) -> Result<()> {
         transaction(p, false, |rows| {
-            rows.first_mut().ok_or_else(invalid)?.last_used_ns = now()? - WINDOW;
+            rows.first_mut().ok_or_else(invalid)?.last_used_ns = now()? - secs * 1_000_000_000;
             Ok(())
         })
+    }
+    fn expire(p: &AppPaths) -> Result<()> {
+        expire_by(p, DEFAULT_DEV_GRANT_COOLDOWN_SECONDS)
+    }
+    #[test]
+    fn configurable_cooldown_enforces_minimum_floor() -> Result<()> {
+        let (_tmp, p, k) = fixture()?;
+        remember_with_cooldown(&p, &k, 15)?;
+        // Out-of-bounds 1 s request is clamped up to 15 s fail-closed.
+        expire_by(&p, 10)?;
+        assert!(matches!(
+            claim_with_cooldown(&p, &k, 1, || Ok(()))?,
+            Claim::TooSoon(_)
+        ));
+        // After 15 s elapsed, 15 s cooldown succeeds while 60 s still blocks.
+        expire_by(&p, 15)?;
+        assert!(matches!(
+            claim_with_cooldown(&p, &k, 60, || Ok(()))?,
+            Claim::TooSoon(_)
+        ));
+        assert_eq!(claim_with_cooldown(&p, &k, 15, || Ok(()))?, Claim::Usable);
+        Ok(())
     }
     #[test]
     fn races() -> Result<()> {

@@ -64,7 +64,17 @@ fn crown_opacity(floating: bool) -> f32 {
 fn risk_badge_label(req: &ApprovalRequest) -> &'static str {
     match req.kind {
         ApprovalKind::ProdSshExec => "PROD — CRITIQUE",
-        ApprovalKind::DevSqlRead => "SQL — CRITIQUE",
+        ApprovalKind::DevSqlRead => {
+            if req
+                .commands
+                .first()
+                .is_some_and(|c| c.starts_with("docker compose "))
+            {
+                "DOCKER — CRITIQUE"
+            } else {
+                "SQL — CRITIQUE"
+            }
+        }
         ApprovalKind::RawSshExec => "RAW — CRITIQUE",
         ApprovalKind::SudoExec => "SUDO — CRITIQUE",
         _ => req.risk.label_fr(),
@@ -89,7 +99,17 @@ fn title_for(req: &ApprovalRequest) -> &'static str {
         }
         ApprovalKind::FileAccess => "Accès fichier protégé",
         ApprovalKind::DevSshRead => "Exécution SSH · Dev",
-        ApprovalKind::DevSqlRead => "MariaDB · Dev",
+        ApprovalKind::DevSqlRead => {
+            if req
+                .commands
+                .first()
+                .is_some_and(|c| c.starts_with("docker compose "))
+            {
+                "Docker Compose · Dev"
+            } else {
+                "MariaDB · Dev"
+            }
+        }
         ApprovalKind::SshExec => "Exécution SSH distante",
         ApprovalKind::ProdSshExec => "Exécution PRODUCTION",
         ApprovalKind::RawSshExec => "SSH avancé hors filtre",
@@ -838,6 +858,10 @@ impl ApprovalScene {
         ui.pop_clip();
         ui.scrollbar(scroll_r, self.scroll_y, content_h);
 
+        let remember_lbl = format!(
+            "Mémoriser · dev · {} s min",
+            self.req.effective_dev_grant_cooldown_seconds()
+        );
         // Non-critical remember-dev switch sits inside the calm open lens
         if !crit && has_remember {
             let sw_w = content_w.min(290.0);
@@ -845,7 +869,7 @@ impl ApprovalScene {
             if ui.tactile_switch(
                 "sw_rem",
                 Rect::new(cx - sw_w * 0.5, sw_y, sw_w, geom.sw_h2),
-                "Mémoriser · dev · 60 s min",
+                &remember_lbl,
                 self.remember_dev,
                 false,
             ) {
@@ -923,7 +947,7 @@ impl ApprovalScene {
                 if ui.tactile_switch(
                     "sw_rem",
                     Rect::new(cx - geom.sw_w * 0.5, sw_y, geom.sw_w, geom.sw_h2),
-                    "Mémoriser · dev · 60 s min",
+                    &remember_lbl,
                     self.remember_dev,
                     false,
                 ) {

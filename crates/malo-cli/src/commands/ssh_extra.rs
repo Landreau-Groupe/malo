@@ -471,6 +471,7 @@ fn request_ssh_op_approval_mode(
         reason_unverified: sanitize_log_field(reason, MAX_CALLER_REASON_BYTES),
         timeout_seconds: timeout_secs,
         allow_ttl_seconds: 0,
+        dev_grant_cooldown_seconds: 0,
         commands,
     };
     dispatch_approval_request(&req)

@@ -49,10 +49,11 @@ pub(super) fn manage(ctx: &AppContext, action: &GrantAction) -> Result<i32> {
                     "Aucun accord SSH mémorisé. Les commandes dev admissibles proposent ce choix dans la fenêtre."
                 );
             }
+            let cooldown = ctx.config.ssh.dev_grant_cooldown_seconds;
             for row in rows {
                 let when = malo_core::time::format_epoch_rfc3339(row.last_used_ns / 1_000_000_000);
                 println!(
-                    "{}  {} [dev]  {}  ·  60 s minimum  ·  dernière réservation : {when}",
+                    "{}  {} [dev]  {}  ·  {cooldown} s minimum  ·  dernière réservation : {when}",
                     row.id, row.alias, row.label
                 );
             }
@@ -80,11 +81,12 @@ pub(super) fn manage(ctx: &AppContext, action: &GrantAction) -> Result<i32> {
 }
 
 fn notice(ctx: &AppContext, key: &GrantKey) -> Result<()> {
+    let cooldown = ctx.config.ssh.dev_grant_cooldown_seconds;
     if !malo_os::current_platform_info().has_gui_session
         || !malo_os::notify::send_system_notice(
             "Malo · Accord SSH utilisé",
             &format!(
-                "{} · dev · {} · 60 s minimum entre deux usages",
+                "{} · dev · {} · {cooldown} s minimum entre deux usages",
                 key.alias(),
                 key.label()
             ),
@@ -118,14 +120,16 @@ fn reuse_with(
     key: &GrantKey,
     notify: impl FnOnce() -> Result<()>,
 ) -> Result<Reuse> {
-    let (action, detail) = match ssh_grants::claim(&ctx.paths, key, notify) {
+    let cooldown = ctx.config.ssh.dev_grant_cooldown_seconds;
+    let (action, detail) = match ssh_grants::claim_with_cooldown(&ctx.paths, key, cooldown, notify)
+    {
         Ok(Claim::Absent) => return Ok(Reuse::Ask),
         Ok(Claim::Usable) => return Ok(Reuse::Allow),
         Ok(Claim::TooSoon(remaining)) => {
             let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
             (
                 "ssh_grant_rate_limit",
-                format!("60 s minimum entre deux usages ; encore {seconds} s"),
+                format!("{cooldown} s minimum entre deux usages ; encore {seconds} s"),
             )
         }
         Err(err) => ("ssh_grant_blocked", safe_err(&err)),
@@ -147,6 +151,7 @@ fn reuse_with(
 }
 
 pub(super) fn remember(ctx: &AppContext, key: &GrantKey) -> Result<()> {
+    let cooldown = ctx.config.ssh.dev_grant_cooldown_seconds;
     let id = key.id(&ctx.paths.config_file, ctx.paths.portable);
     ctx.append_audit(
         AuditCategory::Ssh,
@@ -156,10 +161,10 @@ pub(super) fn remember(ctx: &AppContext, key: &GrantKey) -> Result<()> {
         "human",
         AuditRisk::High,
         &format!(
-            "Accord humain dev · {} · délai 60 s · {}",
+            "Accord humain dev · {} · délai {cooldown} s · {}",
             key.label(),
             id.get(..12).unwrap_or(&id)
         ),
     )?;
-    ssh_grants::remember(&ctx.paths, key)
+    ssh_grants::remember_with_cooldown(&ctx.paths, key, cooldown)
 }

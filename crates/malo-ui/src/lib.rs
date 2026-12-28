@@ -252,6 +252,7 @@ mod capture_tests {
             reason_unverified: "Lire le résumé exécutif du rapport Q4.".to_owned(),
             timeout_seconds: 120,
             allow_ttl_seconds: 0,
+            dev_grant_cooldown_seconds: 0,
             commands: Vec::new(),
         };
         let mut norm = ApprovalScene::new(norm_req);

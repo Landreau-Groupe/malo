@@ -1940,7 +1940,7 @@ impl MainScene {
         if let Some(gsp) = self.dev_gauge_anchor {
             ui.text_centered(
                 Rect::new(gsp.x - 36.0, gsp.y - 8.0, 72.0, 18.0),
-                "60s",
+                &format!("{}s", self.snap.dev_grant_cooldown_seconds),
                 FontStyle::Bold,
                 12.5,
                 rgba_hex(palette::GLACIER, 0.96),
@@ -2862,15 +2862,18 @@ impl MainScene {
         }
         y += 30.0;
 
-        let notice = "60 s min · Notification & audit obligatoires · Jamais en production.";
-        let notice_h = ui.wrapped_height(iw - 28.0, notice, FontStyle::Regular, 12.0);
+        let notice = format!(
+            "{} s min · Notification & audit obligatoires · Jamais en production.",
+            self.snap.dev_grant_cooldown_seconds
+        );
+        let notice_h = ui.wrapped_height(iw - 28.0, &notice, FontStyle::Regular, 12.0);
         let info_r = Rect::new(x, y, iw, notice_h + 18.0);
         ui.section_deck(info_r, palette::CYAN);
         ui.text_wrapped(
             info_r.x + 14.0,
             info_r.y + 10.0,
             info_r.w - 28.0,
-            notice,
+            &notice,
             FontStyle::Regular,
             12.0,
             rgba_hex(palette::CYAN, 0.96),
@@ -3700,8 +3703,8 @@ impl MainScene {
         }
         y += s1.h + 10.0;
 
-        // Stratum 2: Timeout & Opt-ins
-        let s2 = Rect::new(scroll_r.x, y, inner_w, 236.0);
+        // Stratum 2: Timeout, dev grant cooldown & Opt-ins
+        let s2 = Rect::new(scroll_r.x, y, inner_w, 274.0);
         ui.section_deck(s2, palette::GLASS_RIM);
         let ox = s2.x + 10.0;
         let oiw = s2.w - 20.0;
@@ -3734,6 +3737,32 @@ impl MainScene {
             self.flash(m);
         }
         oy += 36.0;
+
+        ui.text_left(
+            Rect::new(ox + 2.0, oy, 132.0, 28.0),
+            "Accords SSH dev",
+            FontStyle::Bold,
+            12.2,
+            rgba_hex(palette::TEXT_SECONDARY, 1.0),
+        );
+        let cd_opts = [15_u64, 30, 60];
+        let cd_idx = match self.snap.dev_grant_cooldown_seconds {
+            0..=22 => 0,
+            23..=45 => 1,
+            _ => 2,
+        };
+        if let Some(sel) = ui.segmented_3(
+            ["cd_15", "cd_30", "cd_60"],
+            Rect::new(ox + 138.0, oy, (oiw - 138.0).max(168.0), 28.0),
+            ["15 s", "30 s", "60 s"],
+            cd_idx,
+        ) && let Some(&secs) = cd_opts.get(sel)
+        {
+            let m = self.backend.set_dev_grant_cooldown(secs);
+            self.refresh_snap();
+            self.flash(m);
+        }
+        oy += 38.0;
 
         if ui.tactile_switch(
             "sw_notif",

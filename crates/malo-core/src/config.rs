@@ -26,8 +26,13 @@ pub fn critical_approval_timeout(base_timeout_seconds: u64) -> u64 {
 }
 pub const DEFAULT_INPUT_PROMPT_TIMEOUT_SECONDS: u64 = 180;
 pub const MAX_ALLOW_TTL_SECONDS: u64 = 900;
+pub const MIN_DEV_GRANT_COOLDOWN_SECONDS: u64 = 15;
+pub const DEFAULT_DEV_GRANT_COOLDOWN_SECONDS: u64 = 60;
+pub const MAX_DEV_GRANT_COOLDOWN_SECONDS: u64 = 300;
 pub const HARD_MAX_SSH_COMMANDS: usize = 5;
 pub const HARD_MAX_SSH_TOTAL_CHARS: usize = 1_000;
+pub const HARD_MAX_DEV_SSH_COMMANDS: usize = 10;
+pub const HARD_MAX_DEV_SSH_TOTAL_CHARS: usize = 1_500;
 pub const MAX_CONFIG_FILE_BYTES: u64 = 262_144; // 256 KiB cap
 const MAX_RULES_COUNT: usize = 256;
 const MAX_EXCLUSIONS_COUNT: usize = 128;
@@ -97,6 +102,18 @@ const fn default_max_commands() -> usize {
 
 const fn default_max_chars() -> usize {
     HARD_MAX_SSH_TOTAL_CHARS
+}
+
+const fn default_dev_max_commands() -> usize {
+    HARD_MAX_DEV_SSH_COMMANDS
+}
+
+const fn default_dev_max_chars() -> usize {
+    HARD_MAX_DEV_SSH_TOTAL_CHARS
+}
+
+const fn default_dev_grant_cooldown() -> u64 {
+    DEFAULT_DEV_GRANT_COOLDOWN_SECONDS
 }
 
 const fn default_level() -> SecurityLevel {
@@ -205,6 +222,17 @@ pub struct SshConfig {
     pub max_commands: usize,
     #[serde(default = "default_max_chars")]
     pub max_total_chars: usize,
+    /// Relaxed batch ceiling strictly for `dev` hosts to avoid click-fatigue splitting
+    /// (`staging`/`prod` always stay bound by `max_commands` <= 5).
+    #[serde(default = "default_dev_max_commands")]
+    pub dev_max_commands: usize,
+    /// Relaxed total character ceiling strictly for `dev` hosts (`staging`/`prod` stay <= 1000).
+    #[serde(default = "default_dev_max_chars")]
+    pub dev_max_total_chars: usize,
+    /// Minimum spacing in seconds between two automatic reuses of a remembered `dev` SSH grant
+    /// (`15..=300 s`, default `60 s`).
+    #[serde(default = "default_dev_grant_cooldown")]
+    pub dev_grant_cooldown_seconds: u64,
     #[serde(default)]
     pub allow_prod_readonly: bool,
     /// Opt-in flag allowing filtered commands on `prod` hosts via the critical red alert window
@@ -223,11 +251,36 @@ pub struct SshConfig {
     pub hosts: Vec<SshHost>,
 }
 
+impl SshConfig {
+    /// Effective maximum number of commands per `ssh exec` batch for a target environment.
+    #[must_use]
+    pub const fn effective_max_commands(&self, env: Environment) -> usize {
+        if matches!(env, Environment::Dev) {
+            self.dev_max_commands
+        } else {
+            self.max_commands
+        }
+    }
+
+    /// Effective maximum cumulative byte length per `ssh exec` batch for a target environment.
+    #[must_use]
+    pub const fn effective_max_total_chars(&self, env: Environment) -> usize {
+        if matches!(env, Environment::Dev) {
+            self.dev_max_total_chars
+        } else {
+            self.max_total_chars
+        }
+    }
+}
+
 impl Default for SshConfig {
     fn default() -> Self {
         Self {
             max_commands: HARD_MAX_SSH_COMMANDS,
             max_total_chars: HARD_MAX_SSH_TOTAL_CHARS,
+            dev_max_commands: HARD_MAX_DEV_SSH_COMMANDS,
+            dev_max_total_chars: HARD_MAX_DEV_SSH_TOTAL_CHARS,
+            dev_grant_cooldown_seconds: DEFAULT_DEV_GRANT_COOLDOWN_SECONDS,
             allow_prod_readonly: false,
             allow_prod_approved: false,
             allow_raw_approved: false,
@@ -598,7 +651,7 @@ impl MaloConfig {
         Ok(())
     }
 
-    fn validate_ssh(&self) -> Result<()> {
+    fn validate_ssh_limits(&self) -> Result<()> {
         if !(1..=HARD_MAX_SSH_COMMANDS).contains(&self.ssh.max_commands) {
             return Err(MaloError::Config(format!(
                 "ssh.max_commands ({}) hors bornes [1..={HARD_MAX_SSH_COMMANDS}]",
@@ -611,6 +664,31 @@ impl MaloConfig {
                 self.ssh.max_total_chars
             )));
         }
+        if !(1..=HARD_MAX_DEV_SSH_COMMANDS).contains(&self.ssh.dev_max_commands) {
+            return Err(MaloError::Config(format!(
+                "ssh.dev_max_commands ({}) hors bornes [1..={HARD_MAX_DEV_SSH_COMMANDS}]",
+                self.ssh.dev_max_commands
+            )));
+        }
+        if !(1..=HARD_MAX_DEV_SSH_TOTAL_CHARS).contains(&self.ssh.dev_max_total_chars) {
+            return Err(MaloError::Config(format!(
+                "ssh.dev_max_total_chars ({}) hors bornes [1..={HARD_MAX_DEV_SSH_TOTAL_CHARS}]",
+                self.ssh.dev_max_total_chars
+            )));
+        }
+        if !(MIN_DEV_GRANT_COOLDOWN_SECONDS..=MAX_DEV_GRANT_COOLDOWN_SECONDS)
+            .contains(&self.ssh.dev_grant_cooldown_seconds)
+        {
+            return Err(MaloError::Config(format!(
+                "ssh.dev_grant_cooldown_seconds ({}) hors bornes [{MIN_DEV_GRANT_COOLDOWN_SECONDS}..={MAX_DEV_GRANT_COOLDOWN_SECONDS}]",
+                self.ssh.dev_grant_cooldown_seconds
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_ssh(&self) -> Result<()> {
+        self.validate_ssh_limits()?;
         if self.ssh.hosts.len() > MAX_HOSTS_COUNT {
             return Err(MaloError::Config(format!(
                 "nombre maximal d'hôtes SSH dépassé ({MAX_HOSTS_COUNT})"

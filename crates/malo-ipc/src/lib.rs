@@ -854,6 +854,7 @@ mod tests {
             reason_unverified: "test".to_owned(),
             timeout_seconds: 30,
             allow_ttl_seconds: 0,
+            dev_grant_cooldown_seconds: 0,
             commands: Vec::new(),
         }
     }

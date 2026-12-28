@@ -138,6 +138,7 @@ pub fn demo_popup_request() -> Result<ApprovalRequest> {
             .to_owned(),
         timeout_seconds: 180,
         allow_ttl_seconds: 0,
+        dev_grant_cooldown_seconds: 60,
         commands: vec!["mariadb -e 'SELECT 1'".to_owned()],
     })
 }

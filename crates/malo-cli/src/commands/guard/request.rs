@@ -110,6 +110,7 @@ pub(super) fn approval(
         reason_unverified: reason.into(),
         timeout_seconds,
         allow_ttl_seconds: 0,
+        dev_grant_cooldown_seconds: 0,
         commands: Vec::new(),
     };
     validate_approval_request(&req)?;

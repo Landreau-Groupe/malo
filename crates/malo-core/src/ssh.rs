@@ -297,22 +297,20 @@ pub fn evaluate_ssh_for_host(
             reason: "aucune commande fournie".to_owned(),
         };
     }
-    if commands.len() > config.max_commands {
+    let max_cmds = config.effective_max_commands(host.environment);
+    if commands.len() > max_cmds {
         return SshFilterOutcome::Blocked {
             reason: format!(
-                "trop de commandes ({} > plafond {})",
-                commands.len(),
-                config.max_commands
+                "trop de commandes ({} > plafond {max_cmds})",
+                commands.len()
             ),
         };
     }
     let total_chars: usize = commands.iter().map(String::len).sum();
-    if total_chars > config.max_total_chars {
+    let max_chars = config.effective_max_total_chars(host.environment);
+    if total_chars > max_chars {
         return SshFilterOutcome::Blocked {
-            reason: format!(
-                "longueur totale excessive ({total_chars} > plafond {})",
-                config.max_total_chars
-            ),
+            reason: format!("longueur totale excessive ({total_chars} > plafond {max_chars})"),
         };
     }
 
@@ -1965,11 +1963,17 @@ fn push_reason_pattern_alts(
         || lower.contains("longueur totale")
         || lower.contains("aperçu des commandes ssh trop long")
     {
+        let host_env = config
+            .hosts
+            .iter()
+            .find(|h| h.alias == alias)
+            .map_or(Environment::Prod, |h| h.environment);
+        let max_cmds = config.effective_max_commands(host_env);
+        let max_chars = config.effective_max_total_chars(host_env);
         push_unique_capped(
             out,
             format!(
-                "Découpez en plusieurs appels `malo ssh exec` (max {} commandes, max {} caractères au total), ou transférez un script relu via `malo ssh cp <script> {alias}:/chemin -m \"<motif>\"`.",
-                config.max_commands, config.max_total_chars
+                "Découpez en plusieurs appels `malo ssh exec` (max {max_cmds} commandes, max {max_chars} caractères au total), ou transférez un script relu via `malo ssh cp <script> {alias}:/chemin -m \"<motif>\"`."
             ),
         );
     }
@@ -2341,10 +2345,28 @@ mod tests {
 
     #[test]
     fn enforces_batch_caps_and_hardened_ssh_argv() {
-        let cfg = dev_cfg();
+        let mut cfg = dev_cfg();
+        cfg.allow_prod_approved = true;
+        cfg.hosts.push(SshHost::simple(
+            "prod".to_owned(),
+            Environment::Prod,
+            "ops@prod.example.invalid".to_owned(),
+        ));
         let six: Vec<String> = (0..6).map(|_| "uptime".to_owned()).collect();
+        let ten: Vec<String> = (0..10).map(|_| "uptime".to_owned()).collect();
+        let eleven: Vec<String> = (0..11).map(|_| "uptime".to_owned()).collect();
+        // Dev allows up to 10 commands (anti-click-fatigue) and blocks 11.
         assert!(matches!(
-            evaluate_ssh_request(&cfg, "dev", "too many", &six),
+            evaluate_ssh_request(&cfg, "dev", "batch dev ok", &ten),
+            SshFilterOutcome::AllowedForApproval(_)
+        ));
+        assert!(matches!(
+            evaluate_ssh_request(&cfg, "dev", "too many dev", &eleven),
+            SshFilterOutcome::Blocked { .. }
+        ));
+        // Prod stays strictly capped at 5 commands.
+        assert!(matches!(
+            evaluate_ssh_request(&cfg, "prod", "too many prod", &six),
             SshFilterOutcome::Blocked { .. }
         ));
         assert!(build_ssh_argv("-oProxyCommand=id").is_err());

@@ -274,6 +274,7 @@ pub struct Snapshot {
     pub allow_prod_approved: bool,
     pub allow_raw_approved: bool,
     pub allow_sudo_approved: bool,
+    pub dev_grant_cooldown_seconds: u64,
     pub sudo_secret_name: String,
 }
 
@@ -708,6 +709,7 @@ impl MaloBackend {
             allow_prod_approved: self.config.ssh.allow_prod_approved,
             allow_raw_approved: self.config.ssh.allow_raw_approved,
             allow_sudo_approved: self.config.sudo.allow_sudo_approved,
+            dev_grant_cooldown_seconds: self.config.ssh.dev_grant_cooldown_seconds,
             sudo_secret_name: self
                 .config
                 .sudo
@@ -1181,15 +1183,16 @@ impl MaloBackend {
                 {
                     let id = key.id(&self.paths.config_file, self.paths.portable);
                     let short = id.get(..12).unwrap_or(&id);
+                    let cd = self.config.ssh.dev_grant_cooldown_seconds;
                     return match ssh_grants::list(&self.paths) {
                         Ok(rows) if rows.iter().any(|r| r.id == id) => (
                             format!(
-                                "Accord enregistré · ID {short} · 60 s min · notification requise"
+                                "Accord enregistré · ID {short} · {cd} s min · notification requise"
                             ),
                             false,
                         ),
                         Ok(_) => (
-                            format!("Mémorisable après validation · dev · ID {short} · 60 s min"),
+                            format!("Mémorisable après validation · dev · ID {short} · {cd} s min"),
                             false,
                         ),
                         Err(e) => (format!("Magasin indisponible : {}", safe_err(&e)), true),
@@ -1619,6 +1622,31 @@ impl MaloBackend {
             Ok(Some(w)) => format!("Paramètre PROD — ALERTE {w}"),
             Err(e) => {
                 self.config.ssh.allow_prod_approved = prev;
+                format!("Refus : {}", safe_err(&e))
+            }
+        }
+    }
+
+    pub fn set_dev_grant_cooldown(&mut self, seconds: u64) -> String {
+        use malo_core::config::{MAX_DEV_GRANT_COOLDOWN_SECONDS, MIN_DEV_GRANT_COOLDOWN_SECONDS};
+        if !(MIN_DEV_GRANT_COOLDOWN_SECONDS..=MAX_DEV_GRANT_COOLDOWN_SECONDS).contains(&seconds) {
+            return format!(
+                "Délai accords dev invalide : entre {MIN_DEV_GRANT_COOLDOWN_SECONDS} et {MAX_DEV_GRANT_COOLDOWN_SECONDS} s."
+            );
+        }
+        let prev = self.config.ssh.dev_grant_cooldown_seconds;
+        let prev_l = self.config.security_level;
+        self.config.ssh.dev_grant_cooldown_seconds = seconds;
+        match self.save_config(
+            AuditCategory::Ssh,
+            "dev_grant_cooldown_change",
+            &format!("dev_grant_cooldown {prev}s -> {seconds}s"),
+            prev_l,
+        ) {
+            Ok(None) => format!("Délai des accords SSH dev mis à jour : {seconds} s min."),
+            Ok(Some(w)) => format!("Délai accords dev ({seconds} s) — ALERTE {w}"),
+            Err(e) => {
+                self.config.ssh.dev_grant_cooldown_seconds = prev;
                 format!("Refus : {}", safe_err(&e))
             }
         }

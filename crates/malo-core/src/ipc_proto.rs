@@ -3,8 +3,10 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    Environment, HARD_MAX_SSH_COMMANDS, HARD_MAX_SSH_TOTAL_CHARS, MAX_ALLOW_TTL_SECONDS,
-    MAX_CRITICAL_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS, validate_ssh_alias,
+    DEFAULT_DEV_GRANT_COOLDOWN_SECONDS, Environment, HARD_MAX_DEV_SSH_COMMANDS,
+    HARD_MAX_DEV_SSH_TOTAL_CHARS, HARD_MAX_SSH_COMMANDS, HARD_MAX_SSH_TOTAL_CHARS,
+    MAX_ALLOW_TTL_SECONDS, MAX_CRITICAL_TIMEOUT_SECONDS, MAX_DEV_GRANT_COOLDOWN_SECONDS,
+    MAX_TIMEOUT_SECONDS, MIN_DEV_GRANT_COOLDOWN_SECONDS, MIN_TIMEOUT_SECONDS, validate_ssh_alias,
     validate_ssh_target,
 };
 use crate::error::{MaloError, Result};
@@ -89,6 +91,9 @@ pub struct ApprovalRequest {
     pub reason_unverified: String,
     pub timeout_seconds: u64,
     pub allow_ttl_seconds: u64,
+    /// Minimum spacing in seconds displayed for a rememberable `dev` SSH grant (`0` -> default 60 s).
+    #[serde(default)]
+    pub dev_grant_cooldown_seconds: u64,
     pub commands: Vec<String>,
 }
 
@@ -109,6 +114,15 @@ impl ApprovalRequest {
             && self.action == "ssh [dev]"
             && self.allow_ttl_seconds == 0
             && matches!(self.commands.as_slice(), [one] if crate::ssh_grants::can_remember_command(one, self.kind.is_critical()))
+    }
+
+    #[must_use]
+    pub const fn effective_dev_grant_cooldown_seconds(&self) -> u64 {
+        if self.dev_grant_cooldown_seconds == 0 {
+            DEFAULT_DEV_GRANT_COOLDOWN_SECONDS
+        } else {
+            self.dev_grant_cooldown_seconds
+        }
     }
 }
 
@@ -660,6 +674,14 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
             "allow_ttl_seconds hors bornes dans ApprovalRequest".to_owned(),
         ));
     }
+    if req.dev_grant_cooldown_seconds != 0
+        && !(MIN_DEV_GRANT_COOLDOWN_SECONDS..=MAX_DEV_GRANT_COOLDOWN_SECONDS)
+            .contains(&req.dev_grant_cooldown_seconds)
+    {
+        return Err(MaloError::Ipc(
+            "dev_grant_cooldown_seconds hors bornes dans ApprovalRequest".to_owned(),
+        ));
+    }
     if matches!(
         req.kind,
         ApprovalKind::SshExec
@@ -677,7 +699,19 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
                 .to_owned(),
         ));
     }
-    if req.commands.len() > HARD_MAX_SSH_COMMANDS {
+    let is_dev_ssh = matches!(
+        req.kind,
+        ApprovalKind::SshExec
+            | ApprovalKind::RawSshExec
+            | ApprovalKind::DevSshRead
+            | ApprovalKind::DevSqlRead
+    ) && req.action == "ssh [dev]";
+    let max_cmds = if is_dev_ssh {
+        HARD_MAX_DEV_SSH_COMMANDS
+    } else {
+        HARD_MAX_SSH_COMMANDS
+    };
+    if req.commands.len() > max_cmds {
         return Err(MaloError::Ipc(
             "trop de commandes dans ApprovalRequest".to_owned(),
         ));
@@ -707,6 +741,18 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
 
 fn validate_approval_commands(req: &ApprovalRequest) -> Result<()> {
     let total_cmd_bytes: usize = req.commands.iter().map(String::len).sum();
+    let is_dev_ssh = matches!(
+        req.kind,
+        ApprovalKind::SshExec
+            | ApprovalKind::RawSshExec
+            | ApprovalKind::DevSshRead
+            | ApprovalKind::DevSqlRead
+    ) && req.action == "ssh [dev]";
+    let max_total_bytes = if is_dev_ssh {
+        HARD_MAX_DEV_SSH_TOTAL_CHARS
+    } else {
+        HARD_MAX_SSH_TOTAL_CHARS
+    };
     if matches!(
         req.kind,
         ApprovalKind::SshExec
@@ -716,7 +762,7 @@ fn validate_approval_commands(req: &ApprovalRequest) -> Result<()> {
             | ApprovalKind::RawSshExec
             | ApprovalKind::SudoExec
             | ApprovalKind::SshOp
-    ) && total_cmd_bytes > HARD_MAX_SSH_TOTAL_CHARS
+    ) && total_cmd_bytes > max_total_bytes
     {
         return Err(MaloError::Ipc(
             "longueur cumulée des commandes SSH/SUDO dépassée dans ApprovalRequest".to_owned(),
@@ -881,6 +927,7 @@ mod tests {
             reason_unverified: "test".to_owned(),
             timeout_seconds: 30,
             allow_ttl_seconds: 0,
+            dev_grant_cooldown_seconds: 0,
             commands: Vec::new(),
         };
         let ok_resp = ApprovalResponse {
@@ -1048,6 +1095,7 @@ mod tests {
                 reason_unverified: "test critique".to_owned(),
                 timeout_seconds: MAX_CRITICAL_TIMEOUT_SECONDS,
                 allow_ttl_seconds: 0,
+                dev_grant_cooldown_seconds: 0,
                 commands: vec!["systemctl status malo-guard.service".to_owned()],
             };
             assert!(ok_req.kind.is_critical());

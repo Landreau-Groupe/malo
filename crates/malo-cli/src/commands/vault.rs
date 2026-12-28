@@ -1609,6 +1609,7 @@ fn request_vault_exec_approval(
         ),
         timeout_seconds: timeout_secs,
         allow_ttl_seconds: 0,
+        dev_grant_cooldown_seconds: 0,
         commands: vec![cmd_preview.to_owned()],
     };
 
