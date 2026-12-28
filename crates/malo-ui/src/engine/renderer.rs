@@ -8,6 +8,7 @@ use std::num::NonZeroU64;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
+use super::ibl::StudioMaps;
 use super::math::{Mat4, Vec3, Vec4};
 use super::mesh::{self, MeshData, Vertex};
 use super::text::TextEngine;
@@ -56,23 +57,23 @@ struct BloomUniform {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CompositeUniform {
-    params: [f32; 4], // x=bloom_strength, y=exposure, z=sat, w=encode_srgb
+    params: [f32; 4], // x=bloom_strength, y=exposure, z=floating, w=encode_srgb
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct HudUniform {
-    viewport: [f32; 4], // xy=size, z=encode_srgb, w=time
+    viewport: [f32; 4], // xy=size, z=encode_srgb, w=floating
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct HudInstance {
     pub rect: [f32; 4],    // x, y, w, h (physical px)
-    pub uv_rect: [f32; 4], // glyphs: u0,v0,u1,v1 | glass(0): frost,refract,grain,recess | lens(5): zenith,flank,rim,vig
+    pub uv_rect: [f32; 4], // glyphs: u0,v0,u1,v1 | pills(0,2,3): frost,refract,bend,recess | lens(5): zenith,flank,rim,vig
     pub fill: [f32; 4],    // sRGB rgba
     pub border: [f32; 4],  // sRGB rgba
-    pub params: [f32; 4],  // x=radius, y=border_width, z=kind, w=extra
+    pub params: [f32; 4],  // x=radius (glyphs: slope), y=border_width, z=kind, w=extra
 }
 
 #[derive(Clone, Debug)]
@@ -90,9 +91,8 @@ pub enum MeshId {
     ShieldFrame,
     ShieldGlass,
     ShieldChevron,
-    ShieldRim,
+    HaloBand,
     TorusThin,
-    TorusWide,
     CountdownRing,
     GaugeArcRibbon,
     GlassMembrane,
@@ -108,17 +108,18 @@ pub enum MeshId {
     SshCapsule,
     SshLid,
     ProdShieldGlass,
-    ProdShieldRim,
     HexPrism,
     Sphere,
     CapsuleCrown,
     DecisionRibbon,
     DecisionRibbonRail,
     JawClampArc,
+    JawInlay,
     JawShoulder,
     JawStrut,
-    Bolt,
     BoltSocket,
+    JawBolt,
+    JawStatusRing,
     Quad,
 }
 
@@ -369,6 +370,30 @@ impl DrawCall {
         dc
     }
 
+    /// Organic stream of light between two points: no silhouette, both ends melt into what they join.
+    #[must_use]
+    pub fn light_stream(model: Mat4, rgb: [f32; 3], strength: f32, alpha: f32) -> Self {
+        let mut dc = Self::filament(MeshId::TorusThin, model, rgb, strength, alpha);
+        dc.hover_or_ratio = -1.0;
+        dc
+    }
+
+    /// Thin translucent ribbon circling an object, `width` wide, whose edges melt away.
+    #[must_use]
+    pub fn optical_ribbon(
+        ring: Mat4,
+        width: f32,
+        rgb: [f32; 3],
+        strength: f32,
+        alpha: f32,
+    ) -> Self {
+        let model = ring.mul(Mat4::scale(Vec3::new(1.0, 1.0, width)));
+        let mut dc = Self::emissive(MeshId::HaloBand, model, rgb, strength, alpha);
+        dc.hover_or_ratio = -0.25;
+        dc.transparent = true;
+        dc
+    }
+
     #[must_use]
     pub fn pool(model: Mat4, rgb: [f32; 3], strength: f32, alpha: f32) -> Self {
         Self {
@@ -410,6 +435,14 @@ impl DrawCall {
             sort_depth: 10.0,
             point_light: None,
         }
+    }
+
+    /// Wide shadow with a flat core and a slow falloff, cast on the desktop by a floating prompt.
+    #[must_use]
+    pub fn ambient_shadow(model: Mat4, opacity: f32) -> Self {
+        let mut dc = Self::contact_shadow(model, opacity);
+        dc.emissive_strength = -2.0;
+        dc
     }
 
     #[must_use]
@@ -487,6 +520,19 @@ impl DrawCall {
         self
     }
 
+    /// Turns an etched plate into a long glass ribbon: no engraving, and both ends melt away.
+    #[must_use]
+    pub const fn as_ribbon(mut self) -> Self {
+        self.metallic = 0.64;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_opacity(mut self, alpha: f32) -> Self {
+        self.albedo.w = alpha;
+        self
+    }
+
     #[must_use]
     pub const fn with_hover(mut self, hover: f32) -> Self {
         self.hover_or_ratio = hover;
@@ -517,7 +563,9 @@ pub struct SceneFrame<'a> {
     pub width: u32,
     pub height: u32,
     pub time_secs: f32,
-    pub bg_mode: f32, // 0=open gallery, 1=calm capsule, 2=critical capsule
+    pub bg_mode: f32, // 0=open gallery, 1=calm capsule, 2=critical capsule, 3=plain dark stage
+    /// The window floats over the desktop: no backdrop is drawn and the alpha channel is kept.
+    pub floating: bool,
     pub bg_yaw: f32,
     pub bg_pitch: f32,
     pub alert_mix: f32,
@@ -591,6 +639,8 @@ struct RenderTargets {
     bg_backdrop_v: wgpu::BindGroup,
     bg_backdrop_up: wgpu::BindGroup,
     hud_bind: wgpu::BindGroup,
+    /// Premultiplied image to convert when the window compositor expects straight alpha.
+    premul_out: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 pub struct SpatialRenderer {
@@ -598,6 +648,7 @@ pub struct SpatialRenderer {
     queue: wgpu::Queue,
     target_format: wgpu::TextureFormat,
     encode_srgb_manually: bool,
+    straight_alpha: bool,
     msaa_samples: u32,
 
     meshes: Vec<(MeshId, GpuMesh)>,
@@ -638,8 +689,10 @@ pub struct SpatialRenderer {
     comp_bgl: wgpu::BindGroupLayout,
     comp_pipeline: wgpu::RenderPipeline,
     backdrop_seed_pipeline: wgpu::RenderPipeline,
+    unpremul_pipeline: wgpu::RenderPipeline,
     comp_ubo: wgpu::Buffer,
     linear_sampler: wgpu::Sampler,
+    studio: StudioMaps,
 
     hud_bgl: wgpu::BindGroupLayout,
     hud_pipeline: wgpu::RenderPipeline,
@@ -682,7 +735,6 @@ fn create_hdr_tex(
 fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
     let shield_out = mesh::malo_shield_outline();
     let prod_out = mesh::prod_shield_outline();
-    let chevron_out = mesh::malo_chevron_outline();
     let hex_out = mesh::regular_polygon(1.0, 6);
 
     let specs: [(MeshId, MeshData, &str); 37] = [
@@ -708,33 +760,24 @@ fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
         ),
         (
             MeshId::ShieldFrame,
-            mesh::outline_frame(&shield_out, 0.068, 0.22),
+            mesh::bezel(&shield_out, 0.040, 0.040),
             "shield_frame",
         ),
         (
             MeshId::ShieldGlass,
-            mesh::sculpted_shield_body(&shield_out, 0.24, 0.16),
+            mesh::crystal_block(&shield_out, 0.125, 0.118, 0.15),
             "shield_glass",
         ),
         (
             MeshId::ShieldChevron,
-            mesh::extruded_bevel(&chevron_out, 0.15, 0.044, 0.10),
+            mesh::engraved_chevron(0.105),
             "shield_chevron",
         ),
-        (
-            MeshId::ShieldRim,
-            mesh::outline_frame(&shield_out, 0.026, 0.075),
-            "shield_rim",
-        ),
+        (MeshId::HaloBand, mesh::halo_band(160), "halo_band"),
         (
             MeshId::TorusThin,
             mesh::torus_arc(1.0, 0.0070, std::f32::consts::TAU, 0.0, 128, 10, 1.0),
             "torus_thin",
-        ),
-        (
-            MeshId::TorusWide,
-            mesh::torus_arc(1.0, 0.036, std::f32::consts::TAU, 0.0, 128, 16, 0.14),
-            "torus_wide",
         ),
         (
             MeshId::CountdownRing,
@@ -763,12 +806,12 @@ fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
         ),
         (
             MeshId::LeftSweepRailTop,
-            mesh::left_sweep_rail(1.0, 0.0095, 48),
+            mesh::left_sweep_rail(1.0, 0.0060, 48),
             "left_sweep_rail_top",
         ),
         (
             MeshId::LeftSweepRailBot,
-            mesh::left_sweep_rail(-1.0, 0.0095, 48),
+            mesh::left_sweep_rail(-1.0, 0.0060, 48),
             "left_sweep_rail_bot",
         ),
         (
@@ -778,7 +821,7 @@ fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
         ),
         (
             MeshId::VaultPetalLiner,
-            mesh::vault_petal_liner(0.695, 0.492, 1.22),
+            mesh::vault_petal_liner(0.684, 0.472, 1.20),
             "vault_petal_liner",
         ),
         (
@@ -788,33 +831,24 @@ fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
         ),
         (
             MeshId::VaultHingeRing,
-            mesh::lock_hinge_ring(0.24, 0.105, 0.095, 36),
+            mesh::lock_hinge_ring(0.24, 0.105, 0.095),
             "vault_hinge_ring",
         ),
         (
             MeshId::SecretShard,
-            mesh::crystal_shard(0.20, 0.54, 10),
+            mesh::brilliant_gem(0.21, 0.52),
             "secret_shard",
         ),
         (
             MeshId::SshCapsule,
-            mesh::ssh_server_puck(0.35, 0.21, 44),
+            mesh::server_disc(0.35, 0.21),
             "ssh_capsule",
         ),
-        (
-            MeshId::SshLid,
-            mesh::chamfer_cylinder(0.27, 0.040, 0.014, 40),
-            "ssh_lid",
-        ),
+        (MeshId::SshLid, mesh::lens(0.272, 0.014, 0.020), "ssh_lid"),
         (
             MeshId::ProdShieldGlass,
-            mesh::sculpted_shield_body(&prod_out, 0.22, 0.28),
+            mesh::crystal_block(&prod_out, 0.11, 0.095, 0.22),
             "prod_shield_glass",
-        ),
-        (
-            MeshId::ProdShieldRim,
-            mesh::outline_frame(&prod_out, 0.036, 0.085),
-            "prod_shield_rim",
         ),
         (
             MeshId::HexPrism,
@@ -824,7 +858,7 @@ fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
         (MeshId::Sphere, mesh::sphere(0.5, 64, 40), "sphere"),
         (
             MeshId::CapsuleCrown,
-            mesh::open_cylinder_crown(1.0, 0.46, 80),
+            mesh::glass_crown(1.0, 0.46, 0.055, 128),
             "capsule_crown",
         ),
         (
@@ -834,33 +868,19 @@ fn build_meshes(device: &wgpu::Device) -> Vec<(MeshId, GpuMesh)> {
         ),
         (
             MeshId::DecisionRibbonRail,
-            mesh::arc_rail(3.55, 0.010, 1.48, 72),
+            mesh::arc_rail(3.55, 0.0065, 1.48, 72),
             "decision_ribbon_rail",
         ),
+        (MeshId::JawClampArc, mesh::clamp_rail(), "jaw_clamp_arc"),
+        (MeshId::JawInlay, mesh::clamp_inlays(), "jaw_inlay"),
+        (MeshId::JawShoulder, mesh::clamp_sleeves(), "jaw_shoulder"),
+        (MeshId::JawStrut, mesh::clamp_arms(), "jaw_strut"),
+        (MeshId::BoltSocket, mesh::clamp_collars(), "bolt_socket"),
+        (MeshId::JawBolt, mesh::clamp_bolts(), "jaw_bolt"),
         (
-            MeshId::JawClampArc,
-            mesh::jaw_clamp_arc(1.0, 0.165, 0.078, 1.44, 48),
-            "jaw_clamp_arc",
-        ),
-        (
-            MeshId::JawShoulder,
-            mesh::jaw_shoulder_block(0.22, 0.115, 0.155),
-            "jaw_shoulder",
-        ),
-        (
-            MeshId::JawStrut,
-            mesh::jaw_strut_arm(1.0, 0.16, 0.13),
-            "jaw_strut",
-        ),
-        (
-            MeshId::Bolt,
-            mesh::chamfer_cylinder(0.095, 0.18, 0.022, 28),
-            "bolt",
-        ),
-        (
-            MeshId::BoltSocket,
-            mesh::bolt_socket_housing(0.115, 0.18, 32),
-            "bolt_socket",
+            MeshId::JawStatusRing,
+            mesh::clamp_status_rings(),
+            "jaw_status_ring",
         ),
         (MeshId::Quad, mesh::unit_quad(), "quad"),
     ];
@@ -1083,6 +1103,10 @@ impl SpatialRenderer {
             ..Default::default()
         });
 
+        let studio = StudioMaps::new(&device, &queue);
+        let [studio_tex_entry, studio_samp_entry, grain_tex_entry] = StudioMaps::layout_entries();
+        let [studio_tex_bind, studio_samp_bind, grain_tex_bind] = studio.bind_entries();
+
         // Scene shaders & bind group layouts
         let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene"),
@@ -1214,6 +1238,9 @@ impl SpatialRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                studio_tex_entry,
+                studio_samp_entry,
+                grain_tex_entry,
             ],
         });
         let frame_opaque_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1232,6 +1259,9 @@ impl SpatialRenderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
                 },
+                studio_tex_bind,
+                studio_samp_bind,
+                grain_tex_bind,
             ],
         });
 
@@ -1281,6 +1311,9 @@ impl SpatialRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                studio_tex_entry,
+                studio_samp_entry,
+                grain_tex_entry,
             ],
         });
 
@@ -1301,9 +1334,10 @@ impl SpatialRenderer {
                 dst_factor: wgpu::BlendFactor::One,
                 operation: wgpu::BlendOperation::Add,
             },
+            // Added light counts as coverage, or it would vanish from a floating window.
             alpha: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                 operation: wgpu::BlendOperation::Add,
             },
         };
@@ -1436,6 +1470,8 @@ impl SpatialRenderer {
         let bloom_blur = make_bloom_pipe("fs_blur", HDR_FORMAT, "bloom_blur");
         let kawase_down = make_bloom_pipe("fs_kawase_down", HDR_FORMAT, "kawase_down");
         let kawase_up = make_bloom_pipe("fs_kawase_up", HDR_FORMAT, "kawase_up");
+        let unpremul_pipeline =
+            make_bloom_pipe("fs_unpremultiply", target_format, "unpremul_pipeline");
 
         let make_bloom_ubo = |lbl: &str| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -1676,6 +1712,7 @@ impl SpatialRenderer {
             queue,
             target_format,
             encode_srgb_manually,
+            straight_alpha: false,
             msaa_samples,
             meshes,
             bg_pipeline,
@@ -1710,8 +1747,10 @@ impl SpatialRenderer {
             comp_bgl,
             comp_pipeline,
             backdrop_seed_pipeline,
+            unpremul_pipeline,
             comp_ubo,
             linear_sampler,
+            studio,
             hud_bgl,
             hud_pipeline,
             hud_ubo,
@@ -1721,6 +1760,15 @@ impl SpatialRenderer {
             hud_inst_cap,
             targets: None,
             text,
+        }
+    }
+
+    /// Some compositors multiply colour by alpha themselves (`PostMultiplied` surfaces): the image
+    /// is then converted back to straight alpha just before it is presented.
+    pub fn set_straight_alpha_output(&mut self, straight: bool) {
+        if self.straight_alpha != straight {
+            self.straight_alpha = straight;
+            self.targets = None;
         }
     }
 
@@ -1799,6 +1847,7 @@ impl SpatialRenderer {
         let backdrop_q_a_view = create_hdr_tex(&self.device, qw, qh, 1, rt_usage, "backdrop_q_a").1;
         let backdrop_q_b_view = create_hdr_tex(&self.device, qw, qh, 1, rt_usage, "backdrop_q_b").1;
 
+        let [studio_tex_bind, studio_samp_bind, grain_tex_bind] = self.studio.bind_entries();
         let frame_glass_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("frame_glass_bind"),
             layout: &self.frame_glass_bgl,
@@ -1823,6 +1872,9 @@ impl SpatialRenderer {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
                 },
+                studio_tex_bind,
+                studio_samp_bind,
+                grain_tex_bind,
             ],
         });
 
@@ -1905,6 +1957,26 @@ impl SpatialRenderer {
             ],
         });
 
+        let premul_out = self.straight_alpha.then(|| {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("premul_out"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.target_format,
+                usage: rt_usage,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind = make_bg("bg_unpremultiply", &view, &self.bloom_bright_ubo);
+            (view, bind)
+        });
+
         self.targets = Some(RenderTargets {
             width: w,
             height: h,
@@ -1929,6 +2001,7 @@ impl SpatialRenderer {
             bg_backdrop_v,
             bg_backdrop_up,
             hud_bind,
+            premul_out,
         });
     }
 
@@ -2106,8 +2179,8 @@ impl SpatialRenderer {
                 params: [
                     0.36,
                     1.08,
-                    1.0,
-                    if self.encode_srgb_manually { 1.0 } else { 0.0 },
+                    f32::from(frame.floating),
+                    f32::from(self.encode_srgb_manually),
                 ],
             }),
         );
@@ -2118,8 +2191,8 @@ impl SpatialRenderer {
                 viewport: [
                     w,
                     h,
-                    if self.encode_srgb_manually { 1.0 } else { 0.0 },
-                    frame.time_secs,
+                    f32::from(self.encode_srgb_manually),
+                    f32::from(frame.floating),
                 ],
             }),
         );
@@ -2274,7 +2347,7 @@ impl SpatialRenderer {
                     depth_slice: None,
                     resolve_target,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2291,9 +2364,12 @@ impl SpatialRenderer {
                 multiview_mask: None,
             });
 
-            rp.set_pipeline(&self.bg_pipeline);
-            rp.set_bind_group(0, &self.bg_bind, &[]);
-            rp.draw(0..3, 0..1);
+            // The backdrop fills the window with alpha 1: a floating window stays empty instead.
+            if !frame.floating {
+                rp.set_pipeline(&self.bg_pipeline);
+                rp.set_bind_group(0, &self.bg_bind, &[]);
+                rp.draw(0..3, 0..1);
+            }
 
             rp.set_pipeline(&self.scene_opaque);
             rp.set_bind_group(0, &self.frame_opaque_bind, &[]);
@@ -2480,11 +2556,15 @@ impl SpatialRenderer {
             "backdrop_up",
         );
 
-        // Pass 4: Final ACES filmic composite of crisp 3D + bloom into target_view
+        // Pass 4: Final ACES filmic composite of crisp 3D + bloom into the presented image
+        let out_view = targets
+            .premul_out
+            .as_ref()
+            .map_or(target_view, |(view, _)| view);
         run_fs(
             &mut encoder,
             &self.comp_pipeline,
-            target_view,
+            out_view,
             &targets.bg_comp,
             "composite",
         );
@@ -2494,7 +2574,7 @@ impl SpatialRenderer {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hud_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
+                    view: out_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -2525,6 +2605,17 @@ impl SpatialRenderer {
                 }
                 rp.draw(0..6, start..start + count);
             }
+        }
+
+        // Pass 6: straight-alpha conversion, only for `PostMultiplied` window compositors
+        if let Some((_, bind)) = targets.premul_out.as_ref() {
+            run_fs(
+                &mut encoder,
+                &self.unpremul_pipeline,
+                target_view,
+                bind,
+                "unpremultiply",
+            );
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));

@@ -10,7 +10,7 @@ use super::engine::text::{FontStyle, TextEngine};
 pub mod palette {
     pub const TEXT_PRIMARY: u32 = 0xF1F7FF;
     pub const TEXT_SECONDARY: u32 = 0xBED2E6;
-    pub const TEXT_MUTED: u32 = 0x809AB4;
+    pub const TEXT_MUTED: u32 = 0x8FA8C0;
     pub const GLACIER: u32 = 0xCCF2FF;
     pub const CYAN: u32 = 0x67D9F4;
     pub const CYAN_SOFT: u32 = 0x3998BC;
@@ -65,6 +65,15 @@ impl Rect {
     }
 }
 
+/// Centre line of a curved pill: how far it rises at `x` from its middle, and its slope there.
+/// `bend` is the rise of the outer end, its sign telling which end that is: a pill curled to the
+/// left and its neighbour curled to the right draw one single arc. Twin of `arc_rise` in `hud.wgsl`.
+fn arc_rise(x: f32, half_w: f32, bend: f32) -> (f32, f32) {
+    let k = bend.abs() / (3.16 * half_w * half_w).max(1.0);
+    let lead = 2.16 * half_w * bend.signum();
+    (k * x * (x + lead), k * (2.0 * x + lead))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconKind {
     Home,
@@ -111,6 +120,9 @@ pub struct UiFrame<'a> {
     pub clicked_id: Option<&'static str>,
     pub clicked_text_cursor: Option<usize>,
     pub any_hovered: bool,
+    /// Curves the pills drawn next, with their label: rise of their left end (negative) or of
+    /// their right end (positive), in logical pixels. Zero keeps everything straight.
+    pub bend: f32,
     scissor_stack: Vec<Option<[u32; 4]>>,
 }
 
@@ -129,12 +141,39 @@ impl<'a> UiFrame<'a> {
             clicked_id: None,
             clicked_text_cursor: None,
             any_hovered: false,
+            bend: 0.0,
             scissor_stack: vec![None],
         }
     }
 
     fn px(&self, logical: f32) -> f32 {
         logical * self.scale
+    }
+
+    /// Rounds a logical length to a whole number of physical pixels.
+    #[must_use]
+    pub fn whole(&self, logical: f32) -> f32 {
+        (logical * self.scale).round() / self.scale
+    }
+
+    /// Moves the edges of a panel onto whole pixels, so that hairlines stay one pixel wide. The
+    /// small marks that icons are made of keep their exact place.
+    fn snapped(&self, r: Rect) -> Rect {
+        if r.w.min(r.h) < 14.0 {
+            return r;
+        }
+        let (x, y) = (self.whole(r.x), self.whole(r.y));
+        if (r.w - r.h).abs() < 0.01 {
+            let side = self.whole(r.w);
+            return Rect::new(x, y, side, side);
+        }
+        Rect::new(x, y, self.whole(r.x + r.w) - x, self.whole(r.y + r.h) - y)
+    }
+
+    /// Physical rectangle of a panel.
+    fn place(&self, r: Rect) -> [f32; 4] {
+        let r = self.snapped(r);
+        [self.px(r.x), self.px(r.y), self.px(r.w), self.px(r.h)]
     }
 
     fn push_inst(&mut self, inst: HudInstance) {
@@ -206,12 +245,19 @@ impl<'a> UiFrame<'a> {
 
     pub fn shadow(&mut self, r: Rect, radius: f32, blur: f32, color: [f32; 4]) {
         self.push_inst(HudInstance {
-            rect: [self.px(r.x), self.px(r.y), self.px(r.w), self.px(r.h)],
-            uv_rect: [0.0; 4],
+            rect: self.place(r),
+            uv_rect: [0.0, 0.0, self.px(self.bend), 0.0],
             fill: color,
             border: [0.0; 4],
             params: [self.px(radius), 0.0, 2.0, self.px(blur)],
         });
+    }
+
+    /// Dark shadow lifting a floating panel off a bright desktop. It stays within the 24 px kept
+    /// free around prompt cards, so the border of the window never cuts it.
+    pub fn drop_shadow(&mut self, r: Rect, radius: f32) {
+        let below = Rect::new(r.x, r.y + 5.0, r.w, r.h);
+        self.shadow(below, radius, 22.0, rgba_hex(0x02060C, 0.62));
     }
 
     /// True Apple visionOS frosted glass panel sampling the real Dual-Kawase blurred 3D scene
@@ -229,8 +275,13 @@ impl<'a> UiFrame<'a> {
         refract: f32,
     ) {
         self.push_inst(HudInstance {
-            rect: [self.px(r.x), self.px(r.y), self.px(r.w), self.px(r.h)],
-            uv_rect: [frost_opacity.clamp(0.05, 1.0), refract, 0.009, 0.0],
+            rect: self.place(r),
+            uv_rect: [
+                frost_opacity.clamp(0.05, 1.0),
+                refract,
+                self.px(self.bend),
+                0.0,
+            ],
             fill: tint,
             border,
             params: [self.px(radius), self.px(border_w), 0.0, sheen],
@@ -255,7 +306,7 @@ impl<'a> UiFrame<'a> {
                 self.px(d),
                 self.px(d),
             ],
-            uv_rect: [frost_opacity.clamp(0.05, 1.0), 0.45, 0.007, -1.0],
+            uv_rect: [frost_opacity.clamp(0.05, 1.0), 0.45, 0.0, -1.0],
             fill: tint,
             border: [0.0; 4],
             params: [self.px(radius), 0.0, 0.0, 0.14],
@@ -273,8 +324,8 @@ impl<'a> UiFrame<'a> {
         sheen: f32,
     ) {
         self.push_inst(HudInstance {
-            rect: [self.px(r.x), self.px(r.y), self.px(r.w), self.px(r.h)],
-            uv_rect: [0.0; 4],
+            rect: self.place(r),
+            uv_rect: [0.0, 0.0, self.px(self.bend), 0.0],
             fill,
             border,
             params: [self.px(radius), self.px(border_w), 0.0, sheen],
@@ -292,7 +343,7 @@ impl<'a> UiFrame<'a> {
         recess_depth: f32,
     ) {
         self.push_inst(HudInstance {
-            rect: [self.px(r.x), self.px(r.y), self.px(r.w), self.px(r.h)],
+            rect: self.place(r),
             uv_rect: [0.0, 0.0, 0.0, recess_depth],
             fill,
             border,
@@ -303,11 +354,13 @@ impl<'a> UiFrame<'a> {
     /// Spherical optical glass front-dome overlay (drawn ON TOP of capsule interior HUD!).
     /// Projects zenithal skylight crescent, left/right internal coral wall refraction,
     /// double glass wall rim, and subtle edge depth curvature for seamless 3D+HUD fusion.
+    /// `bolt_shift` moves the notches left for the bolts outwards with the jaws, in radii.
     pub fn optical_lens_overlay(
         &mut self,
         cx: f32,
         cy: f32,
         radius: f32,
+        bolt_shift: f32,
         zenith_str: f32,
         flank_str: f32,
         rim_str: f32,
@@ -326,7 +379,7 @@ impl<'a> UiFrame<'a> {
             uv_rect: [zenith_str, flank_str, rim_str, vig_str],
             fill: flank_col,
             border: glacier_col,
-            params: [self.px(radius), 0.0, 5.0, 0.0],
+            params: [self.px(radius), bolt_shift, 5.0, 0.0],
         });
     }
 
@@ -352,8 +405,8 @@ impl<'a> UiFrame<'a> {
         gloss: f32,
     ) {
         self.push_inst(HudInstance {
-            rect: [self.px(r.x), self.px(r.y), self.px(r.w), self.px(r.h)],
-            uv_rect: [0.0; 4],
+            rect: self.place(r),
+            uv_rect: [0.0, 0.0, self.px(self.bend), 0.0],
             fill: top_col,
             border: bot_col,
             params: [self.px(radius), self.px(border_w), 3.0, gloss],
@@ -426,29 +479,60 @@ impl<'a> UiFrame<'a> {
         size: f32,
         color: [f32; 4],
     ) {
+        self.glyph_run(x, y, text, style, size, color, 0.0, None);
+    }
+
+    /// Lays one line of glyphs on a baseline standing on a whole pixel. `tracking` spaces letters
+    /// out, as a share of the size. With `pill`, the line follows the curve that `bend` gives to
+    /// that pill.
+    fn glyph_run(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        style: FontStyle,
+        size: f32,
+        color: [f32; 4],
+        tracking: f32,
+        pill: Option<Rect>,
+    ) {
         let px_size = self.px(size);
-        let mut cursor_x = self.px(x);
-        let base_y = self.px(y);
+        let baseline = (self.px(y) + self.text.line_metrics(style, px_size).ascent).round();
+        let mut pen = self.px(x);
         for ch in text.chars() {
             let g = self.text.glyph(style, ch, px_size);
             if g.width > 0.0 && g.height > 0.0 {
+                // Half-pixel steps: a screen pixel still averages whole texels of the atlas
+                let left = ((pen + g.offset_x) * 2.0).round() * 0.5;
+                let (rise, slope) = pill.map_or((0.0, 0.0), |p| {
+                    let from_middle = left + g.width * 0.5 - self.px(p.x + p.w * 0.5);
+                    arc_rise(from_middle, self.px(p.w * 0.5), self.px(self.bend))
+                });
                 self.push_inst(HudInstance {
-                    rect: [
-                        cursor_x + g.offset_x,
-                        base_y + g.offset_y,
-                        g.width,
-                        g.height,
-                    ],
+                    rect: [left, baseline + g.offset_y - rise, g.width, g.height],
                     uv_rect: g.uv,
                     fill: color,
                     border: [0.0; 4],
-                    params: [0.0, 0.0, 1.0, 0.0],
+                    params: [slope, 0.0, 1.0, 0.0],
                 });
             }
-            cursor_x += g.advance;
+            pen += g.advance + tracking * px_size;
         }
     }
 
+    /// Distance from the top of a line of text to its baseline, to line up different fonts.
+    #[must_use]
+    pub fn ascent(&self, style: FontStyle, size: f32) -> f32 {
+        self.text.line_metrics(style, self.px(size)).ascent / self.scale
+    }
+
+    /// Top of a line of text whose capitals stand in the middle of `r`.
+    fn centered_top(&self, r: Rect, style: FontStyle, size: f32) -> f32 {
+        let line = self.text.line_metrics(style, self.px(size));
+        r.y + r.h * 0.5 + (line.cap_height * 0.5 - line.ascent) / self.scale
+    }
+
+    /// Centres one line in `r` by its capitals, which is what the eye compares with the edges.
     pub fn text_centered(
         &mut self,
         r: Rect,
@@ -459,8 +543,71 @@ impl<'a> UiFrame<'a> {
     ) {
         let w = self.text.measure(text, style, self.px(size)) / self.scale;
         let x = r.x + (r.w - w) * 0.5;
-        let y = r.y + (r.h - size * 1.18) * 0.5;
-        self.text_raw(x, y, text, style, size, color);
+        let y = self.centered_top(r, style, size);
+        let pill = (self.bend.abs() > 0.01).then_some(r);
+        self.glyph_run(x, y, text, style, size, color, 0.0, pill);
+    }
+
+    /// Width of one line of text, in logical pixels.
+    pub fn text_width(&mut self, text: &str, style: FontStyle, size: f32) -> f32 {
+        self.text.measure(text, style, self.px(size)) / self.scale
+    }
+
+    /// One line from the left of `r`, its capitals in the middle of the height, cut with an
+    /// ellipsis when it is too long.
+    pub fn text_left(&mut self, r: Rect, text: &str, style: FontStyle, size: f32, color: [f32; 4]) {
+        let y = self.centered_top(r, style, size);
+        self.text_elided(r.x, y, r.w, text, style, size, color);
+    }
+
+    /// Column heads: small spaced capitals.
+    pub fn overline(&mut self, r: Rect, label: &str, color: [f32; 4]) {
+        const SIZE: f32 = 10.2;
+        let y = self.centered_top(r, FontStyle::Bold, SIZE);
+        self.glyph_run(r.x, y, label, FontStyle::Bold, SIZE, color, 0.06, None);
+    }
+
+    /// Small status tag sized to its label and centred on `middle_y`.
+    pub fn tag(&mut self, x: f32, middle_y: f32, label: &str, hex: u32) {
+        const SIZE: f32 = 10.2;
+        let w = self.text_width(label, FontStyle::Bold, SIZE) + 16.0;
+        let r = Rect::new(x, middle_y - 8.5, w, 17.0);
+        self.glass_panel(r, 8.5, rgba_hex(hex, 0.16), rgba_hex(hex, 0.46), 1.0, 0.0);
+        self.text_centered(r, label, FontStyle::Bold, SIZE, rgba_hex(hex, 1.0));
+    }
+
+    /// Centres a text in `r`, on `max_lines` lines at most. Whatever is cut ends with an ellipsis:
+    /// nothing is hidden silently.
+    pub fn text_block(
+        &mut self,
+        r: Rect,
+        text: &str,
+        style: FontStyle,
+        size: f32,
+        max_lines: usize,
+        color: [f32; 4],
+    ) {
+        let (px_size, max_w) = (self.px(size), self.px(r.w));
+        let mut lines = self.text.wrap(text, style, px_size, max_w);
+        if lines.len() > max_lines {
+            lines.truncate(max_lines);
+            if let Some(last) = lines.last_mut() {
+                let cut = format!("{last} …");
+                *last = self.text.elide(&cut, style, px_size, max_w);
+            }
+        }
+        let lh = self.whole(size * 1.36);
+        let mut y = r.y + (r.h - lh * lines.len() as f32) * 0.5;
+        for line in &lines {
+            self.text_centered(Rect::new(r.x, y, r.w, lh), line, style, size, color);
+            y += lh;
+        }
+    }
+
+    /// Height that [`Self::text_wrapped`] takes for the same text.
+    pub fn wrapped_height(&mut self, max_w: f32, text: &str, style: FontStyle, size: f32) -> f32 {
+        let lines = self.text.wrap(text, style, self.px(size), self.px(max_w));
+        self.whole(size * 1.32) * lines.len() as f32
     }
 
     pub fn text_elided(
@@ -488,7 +635,7 @@ impl<'a> UiFrame<'a> {
         color: [f32; 4],
     ) -> f32 {
         let lines = self.text.wrap(text, style, self.px(size), self.px(max_w));
-        let lh = size * 1.32;
+        let lh = self.whole(size * 1.32);
         let mut cy = y;
         for line in &lines {
             self.text_raw(x, cy, line, style, size, color);
@@ -1051,21 +1198,24 @@ impl<'a> UiFrame<'a> {
         } else {
             rgba_hex(0x0D1726, 0.86)
         };
+        let track = self.snapped(Rect::new(tx, ty, tw, th));
         self.recessed_panel(
-            Rect::new(tx, ty, tw, th),
-            th * 0.5,
+            track,
+            track.h * 0.5,
             track_col,
             rgba_hex(palette::GLACIER, if checked { 0.62 } else { 0.40 }),
             1.05,
             0.95,
         );
-        let knob_d = th - 3.0;
+        // The same whole number of pixels all around the knob
+        let gap = self.whole(2.0);
+        let knob_d = track.h - gap * 2.0;
         let kx = if checked {
-            tx + tw - knob_d - 1.5
+            track.x + track.w - knob_d - gap
         } else {
-            tx + 1.5
+            track.x + gap
         };
-        let ky = ty + 1.5;
+        let ky = track.y + gap;
         // Crisp contact drop shadow beneath the machined chrome steel ball
         self.shadow(
             Rect::new(kx, ky + 1.5, knob_d, knob_d),
@@ -1089,20 +1239,13 @@ impl<'a> UiFrame<'a> {
         } else {
             rgba_hex(palette::TEXT_SECONDARY, 0.98)
         };
-        let ly = r.y + (r.h - 12.5 * 1.18) * 0.5;
-        self.text_elided(
-            text_x,
-            ly,
-            text_w,
-            label,
-            if checked {
-                FontStyle::Bold
-            } else {
-                FontStyle::Regular
-            },
-            12.2,
-            text_col,
-        );
+        let style = if checked {
+            FontStyle::Bold
+        } else {
+            FontStyle::Regular
+        };
+        let ly = self.centered_top(r, style, 12.2);
+        self.text_elided(text_x, ly, text_w, label, style, 12.2, text_col);
         self.clicked_id == Some(id)
     }
 
@@ -1172,7 +1315,7 @@ impl<'a> UiFrame<'a> {
         let hint_w = hint.map_or(0.0, |h| (h.len() as f32 * 7.0 + 18.0).max(38.0));
         let inner_w = (r.w - pad_l * 2.0 - hint_w).max(20.0);
         let font_sz = 12.2_f32;
-        let ty = r.y + (r.h - font_sz * 1.18) * 0.5;
+        let ty = self.centered_top(r, FontStyle::Regular, font_sz);
 
         let char_count = value.chars().count();
         let display = if value.is_empty() {

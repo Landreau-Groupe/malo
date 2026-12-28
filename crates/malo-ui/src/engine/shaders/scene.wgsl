@@ -1,6 +1,6 @@
-// High-Precision Studio PBR + 9-Tap PCF Zenithal Shadow Map + Vertex AO + Local Point Light +
-// High-Contrast Apple/Studio IBL + True Two-Pass Refractive Optical Crystal Glass +
-// Semi-Reflective Architectural Chamber Floor + 3D Volumetric Skylight God-Rays.
+// Studio PBR lit by a pre-filtered photo studio panorama (see `ibl.rs`) + brushed micro-relief +
+// 9-tap PCF zenithal shadow map + vertex AO + local point light + two-pass refractive glass +
+// semi-reflective chamber floor + volumetric skylight.
 
 struct FrameUniform {
     view_proj: mat4x4<f32>,
@@ -22,7 +22,8 @@ struct DrawUniform {
 // mat_kind:
 //   0.0 = High-contrast machined studio PBR (titanium, copper-coral alloy, architectural gallery, SSH pucks)
 //   1.0 = True 2-pass refractive thick optical crystal glass (samples opaque_tex, dispersion, Beer-Lambert)
-//   2.0 = Soft emissive optical energy filament / light ribbon / bokeh orb
+//   2.0 = Soft light: filament (hover >= 0), flat ribbon with melting edges (hover -0.1..-0.5),
+//         mist, bokeh or light stream without silhouette (hover < -0.5). metallic > 0.5 fades both ends
 //   3.0 = Floor radial light pool (emissive_strength >= 0) OR dark contact shadow decal (emissive_strength < 0)
 //   4.0 = Bold luminous graduated arc gauge (60s dev ring, countdown rings)
 //   5.0 = Airy sculpted cylindrical glass countdown crown (180 s / 102 s)
@@ -40,6 +41,12 @@ var shadow_samp: sampler_comparison;
 var opaque_tex: texture_2d<f32>;
 @group(0) @binding(4)
 var opaque_samp: sampler;
+@group(0) @binding(5)
+var studio_tex: texture_2d<f32>;
+@group(0) @binding(6)
+var studio_samp: sampler;
+@group(0) @binding(7)
+var grain_tex: texture_2d<f32>;
 
 @group(1) @binding(0)
 var<uniform> draw: DrawUniform;
@@ -57,6 +64,10 @@ struct VsOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) ao: f32,
+    // Position (world units) and normal in the frame of the part itself: the surface grain is
+    // mapped there, so it never swims when a part turns, slides or breathes.
+    @location(4) part_pos: vec3<f32>,
+    @location(5) part_normal: vec3<f32>,
 };
 
 const PI: f32 = 3.14159265;
@@ -87,59 +98,85 @@ fn vs_main(in: VsIn) -> VsOut {
     out.world_normal = wn;
     out.uv = in.uv;
     out.ao = in.ao;
+    out.part_pos = in.pos * vec3<f32>(length(c0), length(c1), length(c2));
+    out.part_normal = in.normal;
     return out;
 }
 
-// High-contrast studio procedural IBL: crisp white-glacier softbox bands separated by deep
-// dark slate-indigo negative-fill horizon strips — produces authentic machined titanium & thick crystal!
+// Light of the photo studio around the scene, pre-filtered on the CPU: one mip per roughness step.
 fn studio_env(dir_in: vec3<f32>, roughness: f32, alert_mix: f32) -> vec3<f32> {
     let dir = normalize(dir_in);
-    let r2 = roughness * roughness;
-    let sharp = mix(1.0, 0.22, clamp(r2 * 1.45, 0.0, 1.0));
-
-    // Deep dark negative-fill horizon band (gives chrome & brushed titanium dramatic contrast!)
-    let horizon_dark = 1.0 - exp(-pow((dir.y + 0.02) * mix(5.8, 1.8, roughness), 2.0)) * mix(0.84, 0.30, roughness);
-    let base_sky = mix(
-        vec3<f32>(0.016, 0.026, 0.044),
-        vec3<f32>(0.145, 0.215, 0.305),
-        smoothstep(-0.30, 0.92, dir.y),
-    ) * horizon_dark;
-
-    // 1. Overhead circular bright white-glacier skylight oculus softbox
-    let top_oculus = smoothstep(0.66 - roughness * 0.36, 0.92, dir.y)
-        * smoothstep(0.84, 0.10, abs(dir.x - 0.04));
-
-    // 2. Crisp upper-left diagonal key softbox strip (high-contrast silver-white)
-    let left_dot = dot(dir, normalize(vec3<f32>(-0.74, 0.44, 0.50)));
-    let left_strip = smoothstep(0.62 - roughness * 0.38, 0.94, left_dot);
-
-    // 3. Crisp right cool glacier rim softbox strip
-    let right_dot = dot(dir, normalize(vec3<f32>(0.80, 0.34, 0.48)));
-    let right_strip = smoothstep(0.66 - roughness * 0.36, 0.95, right_dot);
-
-    // 4. Tight upper-front gallery reflection bar (illuminates front chamfers & glass domes)
-    let front_dot = dot(dir, normalize(vec3<f32>(-0.18, 0.62, 0.76)));
-    let front_bar = smoothstep(0.72 - roughness * 0.36, 0.96, front_dot);
-
-    // 5. Equatorial side fill (warm copper-coral in critical capsule mode, icy cyan in chamber)
-    let side_band = exp(-pow((dir.y - 0.06) * 4.2, 2.0)) * smoothstep(0.45, 0.95, abs(dir.x));
-    let side_tint = mix(
-        vec3<f32>(0.24, 0.56, 0.78),
-        vec3<f32>(0.92, 0.36, 0.28),
-        alert_mix * 0.78,
+    let ring = select(dir.xz, vec2<f32>(1.0e-3, 0.0), dot(dir.xz, dir.xz) < 1.0e-6);
+    let lod = clamp(roughness, 0.0, 1.0) * 4.0;
+    // The sampler wraps in both directions: keep half a texel away from the poles
+    let pole = exp2(ceil(lod)) / 256.0;
+    let uv = vec2<f32>(
+        atan2(ring.y, ring.x) / (2.0 * PI) + 0.5,
+        clamp(acos(clamp(dir.y, -1.0, 1.0)) / PI, pole, 1.0 - pole),
     );
+    let studio = textureSampleLevel(studio_tex, studio_samp, uv, lod).rgb;
+    // Coral glow on both flanks while a critical request is pending
+    let flank = exp(-pow((dir.y - 0.06) * 3.4, 2.0)) * smoothstep(0.40, 0.95, abs(dir.x));
+    let ember = vec3<f32>(0.92, 0.34, 0.25) * flank * mix(0.60, 0.24, roughness);
+    return studio + ember * alert_mix;
+}
 
-    // 6. Subtle reflective floor bounce below horizon
-    let floor_bounce = smoothstep(-0.08, -0.78, dir.y)
-        * mix(vec3<f32>(0.032, 0.072, 0.115), vec3<f32>(0.095, 0.036, 0.034), alert_mix * 0.55);
+// Split-sum environment reflectance (Karis' analytic fit).
+fn env_brdf(f0: vec3<f32>, roughness: f32, ndv: f32) -> vec3<f32> {
+    let r = roughness * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let a004 = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + vec3<f32>(ab.y);
+}
 
-    return base_sky
-        + vec3<f32>(2.45, 2.65, 2.90) * top_oculus * sharp
-        + vec3<f32>(1.65, 1.90, 2.15) * left_strip * sharp
-        + mix(vec3<f32>(0.95, 1.38, 1.75), vec3<f32>(1.40, 0.72, 0.62), alert_mix * 0.45) * right_strip * sharp
-        + vec3<f32>(1.05, 1.25, 1.48) * front_bar * sharp * 0.68
-        + side_tint * side_band * mix(0.62, 0.22, roughness)
-        + floor_bounce;
+struct Grain {
+    normal: vec3<f32>,
+    gloss: f32,
+};
+
+fn axis_dir(axis: vec3<f32>) -> vec3<f32> {
+    return axis / max(length(axis), 1.0e-5);
+}
+
+// Brushed metal relief (see `ibl.rs`), projected along the three axes of the part.
+fn brushed_grain(part_pos: vec3<f32>, part_normal: vec3<f32>, n: vec3<f32>, strength: f32) -> Grain {
+    let p = part_pos * 0.62;
+    let w_raw = pow(abs(part_normal), vec3<f32>(5.0));
+    let w = w_raw / max(w_raw.x + w_raw.y + w_raw.z, 1.0e-4);
+    let gx = textureSample(grain_tex, studio_samp, p.zy);
+    let gy = textureSample(grain_tex, studio_samp, p.xz);
+    let gz = textureSample(grain_tex, studio_samp, p.xy);
+    let sx = (gx.xy * 2.0 - 1.0) * w.x;
+    let sy = (gy.xy * 2.0 - 1.0) * w.y;
+    let sz = (gz.xy * 2.0 - 1.0) * w.z;
+    let bump = axis_dir(draw.model[0].xyz) * (sy.x + sz.x)
+        + axis_dir(draw.model[1].xyz) * (sx.y + sz.y)
+        + axis_dir(draw.model[2].xyz) * (sx.x + sy.y);
+
+    var out: Grain;
+    out.normal = normalize(n - (bump - n * dot(bump, n)) * strength);
+    out.gloss = dot(vec3<f32>(gx.z, gy.z, gz.z), w) - 0.5;
+    return out;
+}
+
+// Widens the highlight where the surface turns within a pixel: fine bevels glow instead of sparkling.
+fn stable_roughness(roughness: f32, n: vec3<f32>) -> f32 {
+    let du = dpdx(n);
+    let dv = dpdy(n);
+    let spread = min(0.5 * (dot(du, du) + dot(dv, dv)), 0.18);
+    let alpha = roughness * roughness;
+    return sqrt(sqrt(clamp(alpha * alpha + spread, 0.0, 1.0)));
+}
+
+// Ruler line of constant pixel width. `x` counts graduations and changes by `fw` per pixel.
+fn tick_line(x: f32, fw: f32, width_px: f32) -> f32 {
+    let d = abs(fract(x + 0.5) - 0.5) / max(fw, 1.0e-4);
+    // Melts away before neighbouring graduations would merge into a moire
+    return clamp(width_px * 0.5 + 0.5 - d, 0.0, 1.0) * smoothstep(0.42, 0.20, fw);
+}
+
+fn band(x: f32, from_x: f32, to_x: f32, soft: f32) -> f32 {
+    return smoothstep(from_x, from_x + soft, x) * smoothstep(to_x, to_x - soft, x);
 }
 
 fn distribution_ggx(ndh: f32, alpha: f32) -> f32 {
@@ -301,14 +338,17 @@ fn fs_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) v
 
     // Kind 2 (opaque emissive, e.g., oculus skylight dome)
     if mat_kind > 1.5 && mat_kind < 2.5 {
+        // Luminous sky dome: its light dies out towards the architectural ring around it
         let r_uv = length(in.uv * 2.0 - 1.0);
-        let soft_dome = 1.0 - smoothstep(0.55, 1.02, r_uv) * 0.25;
-        return vec4<f32>(safe_hdr(emissive_col * emissive_strength * soft_dome), 1.0);
+        let dome = mix(0.10, 1.0, pow(clamp(1.0 - r_uv * r_uv, 0.0, 1.0), 1.35));
+        return vec4<f32>(safe_hdr(emissive_col * emissive_strength * dome), 1.0);
     }
 
-    // Kind 0: High-Contrast Machined Studio PBR
-    let brush = sin(in.uv.x * 320.0 + in.uv.y * 22.0) * 0.011;
-    let rough_eff = clamp(roughness + brush * metallic, 0.10, 0.96);
+    // Kind 0: machined metal, satin ceramic and architecture
+    let grain = brushed_grain(in.part_pos, in.part_normal, n, 0.016 + 0.050 * metallic);
+    let gn = grain.normal;
+    let gndv = clamp(dot(gn, v), 0.02, 1.0);
+    let rough_eff = clamp(stable_roughness(roughness, n) + grain.gloss * 0.09 * metallic, 0.08, 0.98);
     let f0 = mix(vec3<f32>(0.048), base_col, metallic);
     let alpha_r = rough_eff * rough_eff;
 
@@ -328,37 +368,38 @@ fn fs_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) v
     for (var i = 0; i < 3; i = i + 1) {
         let l = lights_dir[i];
         let h = normalize(v + l);
-        let ndl = max(dot(n, l), 0.0);
-        let ndh = max(dot(n, h), 0.0);
+        let ndl = max(dot(gn, l), 0.0);
+        let ndh = max(dot(gn, h), 0.0);
         let hdv = max(dot(h, v), 0.0);
 
         let d = distribution_ggx(ndh, alpha_r);
-        let g = geometry_schlick(ndv, rough_eff) * geometry_schlick(ndl, rough_eff);
+        let g = geometry_schlick(gndv, rough_eff) * geometry_schlick(ndl, rough_eff);
         let f = fresnel_schlick(hdv, f0);
-        let spec = min((d * g * f) / max(4.0 * ndv * ndl, 0.05), vec3<f32>(2.8));
+        // The panorama already mirrors the lamps: these only add the heart of the highlight
+        let spec = min((d * g * f) / max(4.0 * gndv * ndl, 0.05), vec3<f32>(2.4)) * 0.55;
         let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
         let diffuse = kd * base_col / PI;
         lo += (diffuse + spec) * lights_col[i] * ndl * lights_shad[i];
     }
 
-    // Add real cyan point light from the Vault diamond (illuminates open petal interiors!)
-    lo += eval_local_point_light(in.world_pos, n, v, base_col, metallic, rough_eff, f0);
+    // Cyan light of the Vault diamond on the inside of the petals
+    lo += eval_local_point_light(in.world_pos, gn, v, base_col, metallic, rough_eff, f0);
 
-    // Specular occlusion (Lagarde) + high-contrast IBL
-    let spec_ao = clamp(pow(ndv + ao, exp2(-16.0 * rough_eff - 1.0)) - 1.0 + ao, 0.15, 1.0);
-    let f_ibl = fresnel_schlick(ndv, f0);
-    let env_spec = studio_env(refl, rough_eff, alert_mix) * f_ibl * mix(0.76, 0.28, rough_eff * rough_eff) * spec_ao;
-    let env_diff = studio_env(n, 0.92, alert_mix) * (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic) * base_col * 0.34 * ao;
+    // Studio reflections, dimmed in cavities (Lagarde) and under the parts that shade this one
+    let spec_ao = clamp(pow(gndv + ao, exp2(-16.0 * rough_eff - 1.0)) - 1.0 + ao, 0.12, 1.0);
+    let env_spec = studio_env(reflect(-v, gn), rough_eff, alert_mix)
+        * env_brdf(f0, rough_eff, gndv) * spec_ao * (0.74 + 0.26 * shadow) * 0.94;
+    let env_diff = studio_env(gn, 1.0, alert_mix) * (1.0 - metallic) * base_col * 0.38 * ao;
 
-    // Optional SSH Server Puck micro-LED dots along the front equatorial channel (hover > 1.5 tag!)
+    // Server discs (hover > 1.5): three status lights at the bottom of the light channel, which
+    // the AO channel marks, and a faint glow running all around it
     var led_emit = vec3<f32>(0.0);
     if hover > 1.5 {
-        let groove_band = smoothstep(0.08, 0.01, abs(in.uv.y - 0.46));
-        let dot_a = smoothstep(0.018, 0.005, abs(in.uv.x - 0.21));
-        let dot_b = smoothstep(0.018, 0.005, abs(in.uv.x - 0.25));
-        let dot_c = smoothstep(0.018, 0.005, abs(in.uv.x - 0.29));
-        let leds = (dot_a + dot_b + dot_c) * groove_band;
-        led_emit = mix(vec3<f32>(0.90, 0.98, 1.0), emissive_col, 0.45) * leds * 2.2;
+        let channel = smoothstep(0.42, 0.32, in.ao);
+        let along = abs(in.uv.x - 0.25);
+        let lights = smoothstep(0.0062, 0.0036, along) + smoothstep(0.0062, 0.0036, abs(along - 0.020));
+        led_emit = mix(vec3<f32>(0.90, 0.98, 1.0), emissive_col, 0.45) * lights * channel * 2.6
+            + emissive_col * channel * 0.16;
     }
 
     let hover_val = select(hover, 0.0, hover > 1.5);
@@ -390,7 +431,10 @@ fn fs_glass(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) ve
         let p = in.uv * 2.0 - 1.0;
         let d = length(p);
         if emissive_strength < 0.0 {
-            let occ = pow(clamp(1.0 - d, 0.0, 1.0), 2.2) * base_alpha;
+            // Below -1.5: ambient shadow of a floating prompt (flat core, slow falloff).
+            let contact = pow(clamp(1.0 - d, 0.0, 1.0), 2.2);
+            let ambient = smoothstep(1.0, 0.42, d) * smoothstep(1.0, 0.70, d);
+            let occ = select(contact, ambient, emissive_strength < -1.5) * base_alpha;
             return vec4<f32>(0.004, 0.008, 0.016, clamp(occ, 0.0, 0.86));
         }
         let soft = pow(clamp(1.0 - d, 0.0, 1.0), 2.4);
@@ -435,207 +479,206 @@ fn fs_glass(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) ve
         return vec4<f32>(safe_hdr(col), alpha);
     }
 
-    // Kind 5: Airy Sculpted Cylindrical Glass Countdown Crown (180 s / 102 s)
+    // Kind 5: countdown crown, a thin open tube of polished glass. The AO channel names its parts:
+    // 1.0 outer wall, 0.8 inner wall, 0.5 rounded lips.
     if mat_kind > 4.5 && mat_kind < 5.5 {
         let ratio = clamp(hover, 0.0, 1.0);
-        let front_f = select(0.0, 1.0, is_front);
-        let fresnel = pow(1.0 - ndv, 2.1);
-        let env = studio_env(reflect(-v, n), 0.12, alert_mix) * 0.34;
+        let outer = smoothstep(0.86, 0.94, in.ao);
+        let lip = 1.0 - smoothstep(0.55, 0.70, in.ao);
+        let front = band(in.uv.x, 0.22, 0.78, 0.06);
+        let fresnel = pow(1.0 - ndv, 3.0);
+        let env = studio_env(reflect(-v, n), 0.05, alert_mix);
 
-        // Real subtle glass refraction of background behind the cylindrical crown
-        let view_off = vec2<f32>(n.x, -n.y) * 0.007;
-        let bg_refr = textureSample(opaque_tex, opaque_samp, clamp(screen_uv + view_off, vec2<f32>(0.002), vec2<f32>(0.998))).rgb;
+        // The wall is thin: it bends the view only where the tube turns away
+        let bend = vec2<f32>(n.x, -n.y) * (0.003 + 0.013 * (1.0 - ndv));
+        let behind = textureSampleLevel(opaque_tex, opaque_samp, clamp(screen_uv - bend, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+        let body = mix(behind * vec3<f32>(0.90, 0.97, 1.02), base_col * 0.60, clamp(base_alpha * 0.62, 0.0, 0.60));
 
-        // Crisp luminous white-glacier elliptical top & bottom cylinder lips (strong 3D oval perspective!)
-        let rim_top = smoothstep(0.085, 0.0, in.uv.y);
-        let rim_bot = smoothstep(0.915, 1.0, in.uv.y);
-        let glass_rim = clamp(rim_top + rim_bot, 0.0, 1.0);
+        // Hairline ruler engraved on the front, parted around the readout. It goes dark from both
+        // ends towards the readout as time runs out.
+        let fw = fwidth(in.uv.x);
+        let from_axis = abs(in.uv.x - 0.5);
+        let ruler = outer * smoothstep(0.100, 0.128, from_axis) * smoothstep(0.250, 0.205, from_axis);
+        let minor = tick_line(in.uv.x * 180.0, fw * 180.0, 1.0) * band(in.uv.y, 0.40, 0.62, 0.05);
+        let major = tick_line(in.uv.x * 36.0, fw * 36.0, 1.5) * band(in.uv.y, 0.29, 0.73, 0.05);
+        let ticks = max(minor * 0.62, major) * ruler;
+        let reach = (from_axis - 0.105) / 0.125;
+        let lit = 1.0 - smoothstep(ratio - 0.04, ratio + 0.04, reach);
+        let ink = mix(
+            vec3<f32>(0.26, 0.33, 0.40),
+            mix(vec3<f32>(0.94, 0.98, 1.0), emissive_col, 0.38) * 1.20,
+            lit,
+        );
 
-        // Delicate half-height vertical ruler graduations on FRONT wall only, gracefully parted around "180 s"
-        let mid_band = smoothstep(0.32, 0.40, in.uv.y) * smoothstep(0.68, 0.60, in.uv.y);
-        let center_gap = smoothstep(0.110, 0.155, abs(in.uv.x - 0.5)) * front_f;
-        let edge_fade_x = smoothstep(0.04, 0.16, in.uv.x) * smoothstep(0.96, 0.84, in.uv.x);
-        let tick_f = abs(fract(in.uv.x * 84.0) - 0.5);
-        let tick_aa = max(fwidth(in.uv.x * 84.0), 0.09);
-        let minor_tick = smoothstep(tick_aa * 0.55, 0.0, tick_f - 0.012) * mid_band * center_gap * edge_fade_x;
-        let major_f = abs(fract(in.uv.x * 21.0) - 0.5);
-        let major_tick = smoothstep(tick_aa * 0.22, 0.0, major_f - 0.010)
-            * smoothstep(0.24, 0.33, in.uv.y) * smoothstep(0.76, 0.67, in.uv.y) * center_gap * edge_fade_x;
-
-        // Two tiny luminous circular dots flanking the "180 s" gap (exact detail from concept!)
-        let d_dot_l = length(vec2<f32>((in.uv.x - 0.348) * 5.8, in.uv.y - 0.50));
-        let d_dot_r = length(vec2<f32>((in.uv.x - 0.652) * 5.8, in.uv.y - 0.50));
-        let end_dots = (smoothstep(0.075, 0.025, abs(d_dot_l - 0.065)) + smoothstep(0.075, 0.025, abs(d_dot_r - 0.065))) * front_f;
-
-        let sweep_d = abs(in.uv.x - 0.5) * 2.0;
-        let prog_lit = 1.0 - smoothstep(ratio - 0.02, ratio + 0.02, sweep_d);
-        let tick_col = mix(vec3<f32>(0.84, 0.92, 1.0), emissive_col, prog_lit * 0.32);
-
-        // Airy frosted translucent optical glass cylinder (silky side glass frost + bright elliptical rims!)
-        let body_mix = mix(bg_refr * vec3<f32>(1.04, 1.12, 1.20), base_col * 0.56, 0.30);
-        let side_frost = pow(1.0 - ndv, 1.8) * 0.24;
-        let col = body_mix
-            + vec3<f32>(0.68, 0.80, 0.92) * side_frost
-            + env * (0.16 + 0.82 * fresnel) * mix(0.45, 1.0, front_f)
-            + vec3<f32>(0.94, 0.98, 1.0) * (glass_rim * mix(0.55, 1.15, front_f) + fresnel * 0.38)
-            + tick_col * (minor_tick * 0.42 + major_tick * 0.78 + end_dots * 0.85)
-            + emissive_col * (emissive_strength * rim_top * prog_lit * 0.22 * front_f);
+        let wall = mix(0.55, 1.0, max(outer, lip));
+        let col = body
+            + env * (0.05 + 0.85 * fresnel) * wall
+            + vec3<f32>(0.66, 0.78, 0.90) * lip * mix(0.10, 0.26, front)
+            + ink * ticks
+            + emissive_col * (emissive_strength * lip * front * 0.10);
         let alpha = clamp(
-            base_alpha * mix(0.28, 0.48, front_f)
-                + fresnel * mix(0.24, 0.42, front_f)
-                + glass_rim * mix(0.48, 0.88, front_f)
-                + minor_tick * 0.26
-                + major_tick * 0.42
-                + end_dots * 0.48,
-            0.06,
-            0.94,
+            base_alpha * mix(0.42, 0.66, front) + fresnel * 0.46 + lip * mix(0.20, 0.42, front) + ticks * 0.85,
+            0.04,
+            0.96,
         );
         return vec4<f32>(safe_hdr(col), alpha);
     }
 
-    // Kind 2: Soft Emissive Optical Light Filament / Ribbon / Volumetric Mist Aura (hover < -0.5!)
+    // Kind 2: soft light without any hard edge
     if mat_kind > 1.5 && mat_kind < 2.5 {
-        if hover < -0.5 {
-            // Pure silky volumetric aura sphere: brightest at center, fades seamlessly to 0.0 at rim!
-            let radial_soft = pow(ndv, 3.6);
-            let col = emissive_col * emissive_strength * radial_soft;
-            return vec4<f32>(safe_hdr(col), clamp(base_alpha * radial_soft, 0.0, 1.0));
-        }
-        let core_soft = mix(0.50, 1.15, pow(ndv, 0.65));
         let end_fade = select(
             1.0,
             smoothstep(0.0, 0.16, in.uv.x) * smoothstep(1.0, 0.84, in.uv.x),
             metallic > 0.5,
         );
-        let flow = 0.90 + 0.10 * sin(in.uv.x * 6.28318 * 2.0 - t * 2.2);
-        let pulse = select(
-            1.0,
-            1.0 + 0.42 * exp(-pow((fract(in.uv.x - t * 0.34) - 0.5) * 9.0, 2.0)),
-            emissive_strength > 1.05,
-        );
-        let col = emissive_col * emissive_strength * core_soft * flow * pulse * (1.0 + hover * 0.32);
-        return vec4<f32>(safe_hdr(col), clamp(base_alpha * end_fade, 0.0, 1.0));
+        let stream = metallic > 0.5;
+        let pulse = 1.0 + 0.85 * exp(-pow((fract(in.uv.x - t * 0.26) - 0.5) * 7.0, 2.0));
+        if hover < -0.5 {
+            // Bright at heart, gone at its own silhouette: mist, bokeh or the halo of a light stream
+            let heart = pow(ndv, 3.6) * end_fade;
+            let col = emissive_col * emissive_strength * heart * select(1.0, pulse, stream);
+            return vec4<f32>(safe_hdr(col), clamp(base_alpha * heart, 0.0, 1.0));
+        }
+        if hover < -0.1 {
+            // Thin optical ribbon, uv.y across: both edges melt away
+            let across = clamp(4.0 * in.uv.y * (1.0 - in.uv.y), 0.0, 1.0);
+            let veil = across * across * end_fade;
+            let sheen = studio_env(reflect(-v, n), 0.18, alert_mix) * 0.22;
+            let col = emissive_col * emissive_strength * (0.62 + 0.38 * across) + sheen;
+            return vec4<f32>(safe_hdr(col), clamp(base_alpha * veil * (0.55 + 0.45 * (1.0 - ndv)), 0.0, 1.0));
+        }
+        let core_soft = mix(0.30, 1.10, ndv * ndv);
+        let col = emissive_col * emissive_strength * core_soft * select(1.0, pulse, stream) * (1.0 + hover * 0.32);
+        return vec4<f32>(safe_hdr(col), clamp(base_alpha * end_fade * mix(0.35, 1.0, ndv), 0.0, 1.0));
     }
 
     let refl = reflect(-v, n);
 
-    // Kind 6: High-IOR Brilliant-Cut Refractive Crystal Diamond (Vault centerpiece!)
+    // Kind 6: brilliant-cut crystal. Light enters through a facet, bounces on the opposite side and
+    // leaves split into colours, so each flat facet mirrors its own part of the studio.
     if mat_kind > 5.5 && mat_kind < 6.5 {
-        let fresnel = pow(1.0 - ndv, 3.0);
-        let env = studio_env(refl, 0.04, alert_mix);
-        // Strong diamond refraction + chromatic fire dispersion from opaque_tex
+        let fresnel = pow(1.0 - ndv, 4.0);
+        let far_facet = normalize(vec3<f32>(-n.x, 0.62 - 0.35 * n.y, -n.z));
+        let fire = vec3<f32>(
+            studio_env(reflect(refract(-v, n, 1.0 / 1.95), far_facet), 0.02, alert_mix).r,
+            studio_env(reflect(refract(-v, n, 1.0 / 2.15), far_facet), 0.02, alert_mix).g,
+            studio_env(reflect(refract(-v, n, 1.0 / 2.40), far_facet), 0.02, alert_mix).b,
+        );
+        let skin = studio_env(refl, 0.02, alert_mix);
+
         let refr_vec = vec2<f32>(n.x, -n.y);
-        let r_col = textureSample(opaque_tex, opaque_samp, clamp(screen_uv - refr_vec * 0.052, vec2<f32>(0.002), vec2<f32>(0.998))).r;
-        let g_col = textureSample(opaque_tex, opaque_samp, clamp(screen_uv - refr_vec * 0.040, vec2<f32>(0.002), vec2<f32>(0.998))).g;
-        let b_col = textureSample(opaque_tex, opaque_samp, clamp(screen_uv - refr_vec * 0.028, vec2<f32>(0.002), vec2<f32>(0.998))).b;
-        let refr = vec3<f32>(r_col, g_col, b_col);
+        let behind = textureSampleLevel(opaque_tex, opaque_samp, clamp(screen_uv - refr_vec * 0.040, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
 
         let key_l = normalize(frame.key_dir_alert.xyz);
-        let rim_l = normalize(frame.rim_dir_mode.xyz);
-        let spec_a = pow(max(dot(n, normalize(key_l + v)), 0.0), 160.0) * 2.4;
-        let spec_b = pow(max(dot(n, normalize(rim_l + v)), 0.0), 96.0) * 1.4;
-        let spec_c = pow(max(dot(n, normalize(vec3<f32>(0.0, 0.85, 0.52) + v)), 0.0), 64.0) * 1.2;
-
-        // Internal icy-cyan diamond facet brilliance & dispersion fire
-        let facet_glow = pow(ndv, 1.35) * 0.65 + (1.0 - ndv) * 0.35;
-        let fire = vec3<f32>(0.78, 0.96, 1.0) * spec_a
-            + vec3<f32>(0.55, 0.92, 1.0) * spec_b
-            + vec3<f32>(0.92, 0.98, 1.0) * spec_c;
-        let back_mult = select(0.52, 1.0, is_front);
-        let col = (refr * base_col * 1.45 + emissive_col * emissive_strength * facet_glow
-            + env * (0.28 + 1.15 * fresnel) + fire) * back_mult;
-        let alpha = select(0.45, clamp(base_alpha + fresnel * 0.42 + spec_a * 0.35, 0.38, 0.96), is_front);
+        let glint = pow(max(dot(n, normalize(key_l + v)), 0.0), 220.0) * 2.6;
+        // Its own cold light, stronger in the facets that look down into the stone
+        let glow = emissive_col * emissive_strength * (0.22 + 0.46 * clamp(dot(far_facet, v) * 0.5 + 0.5, 0.0, 1.0));
+        let depth = select(0.50, 1.0, is_front);
+        let tint = mix(vec3<f32>(1.0), base_col, 0.45);
+        let col = (behind * base_col * 0.55
+            + fire * tint * 0.62
+            + skin * (0.17 + 0.83 * fresnel)
+            + glow
+            + vec3<f32>(0.90, 0.98, 1.0) * glint) * depth;
+        let brightness = max(max(col.r, col.g), col.b);
+        let alpha = select(0.55, clamp(base_alpha + 0.30 * brightness + fresnel * 0.40, 0.45, 0.98), is_front);
         return vec4<f32>(safe_hdr(col), alpha);
     }
 
-    // Kind 1: TRUE TWO-PASS REFRACTIVE THICK OPTICAL CRYSTAL GLASS
-    // metallic flags:
-    //   metallic < 0.30  -> sculpted thick crystal (Malo Shield, Prod Shield, Capsule Dome)
-    //   0.30..0.70       -> etched optical glass plates / sweeping ribbon (Files, LeftSweepRibbon)
-    //   metallic > 0.70  -> blown crystal-clear glass dome (SSH bubbles — ultra-clean soft Fresnel!)
+    // Kind 1: thick optical glass. `metallic` tells the shapes apart:
+    //   < 0.30      moulded crystal (Malo shield, prod shield, capsule dome)
+    //   0.30..0.58  etched plates (folders, membranes)
+    //   0.58..0.70  long ribbon of glass, both ends melting away
+    //   > 0.70      blown bubble
     let is_etched = metallic > 0.30 && metallic < 0.70;
+    let is_ribbon = metallic > 0.58 && metallic < 0.70;
     let is_bubble = metallic >= 0.70;
 
-    let env = studio_env(refl, roughness * 0.55, alert_mix);
-    let fresnel = pow(1.0 - ndv, select(2.9, 3.6, is_bubble));
-    let sharp_rim = pow(1.0 - ndv, select(5.2, 5.8, is_bubble));
+    let grazing = 1.0 - ndv;
+    let fresnel = 0.04 + 0.96 * pow(grazing, select(4.4, 5.0, is_bubble));
+    let edge = pow(grazing, select(2.6, 3.4, is_bubble));
+    let env = studio_env(refl, stable_roughness(roughness * 0.72, n), alert_mix);
 
-    // Dual studio softbox specular reflections (crisp razor highlights on curved glass!)
-    let key_l = normalize(frame.key_dir_alert.xyz);
-    let rim_l = normalize(frame.rim_dir_mode.xyz);
-    let sky_l = normalize(vec3<f32>(-0.08, 0.88, 0.47));
-    let spec_exp = mix(140.0, 32.0, roughness);
-    let spec_key = min(pow(max(dot(n, normalize(key_l + v)), 0.0), spec_exp), 2.2);
-    let spec_rim = min(pow(max(dot(n, normalize(rim_l + v)), 0.0), 68.0), 1.6);
-    let spec_sky = min(pow(max(dot(n, normalize(sky_l + v)), 0.0), 42.0), 1.4);
+    // Taken before any early return, where neighbouring pixels still agree
+    let px = max(fwidth(in.uv.y), 1.0e-4);
 
-    // Back-face pass of thick 2-pass crystal: shows internal rear bevel reflections & depth!
+    // Rear wall of a closed crystal, seen through the front one
     if !is_front && !is_etched {
-        let back_fres = pow(1.0 - ndv, 2.4);
-        let back_col = base_col * 0.35
-            + env * (0.14 + 0.52 * back_fres)
-            + emissive_col * (emissive_strength * (0.08 + 0.42 * back_fres));
-        let back_a = clamp(base_alpha * 0.42 + back_fres * 0.32, 0.04, 0.58);
+        let back_col = base_col * 0.32
+            + env * (0.10 + 0.58 * edge)
+            + emissive_col * (emissive_strength * (0.05 + 0.34 * edge));
+        let back_a = clamp(base_alpha * 0.42 + edge * 0.32, 0.03, 0.58);
         return vec4<f32>(safe_hdr(back_col), back_a);
     }
 
-    // Real screen-space refraction + subtle RGB chromatic dispersion at bevels & grazing angles!
-    let refr_strength = select(select(0.030, 0.016, is_etched), 0.022, is_bubble);
+    // What lies behind, bent by the glass. Colours part on the bevels only, as in a prism.
+    let bend_power = select(select(0.034, 0.014, is_etched), 0.020, is_bubble);
     let n_view = vec2<f32>(n.x, -n.y);
-    let base_off = n_view * refr_strength * (0.45 + 0.85 * (1.0 - ndv));
-    let disp_off = n_view * (0.0022 + 0.0042 * fresnel);
-    let bg_r = textureSample(opaque_tex, opaque_samp, clamp(screen_uv - base_off - disp_off, vec2<f32>(0.002), vec2<f32>(0.998))).r;
-    let bg_g = textureSample(opaque_tex, opaque_samp, clamp(screen_uv - base_off, vec2<f32>(0.002), vec2<f32>(0.998))).g;
-    let bg_b = textureSample(opaque_tex, opaque_samp, clamp(screen_uv - base_off + disp_off, vec2<f32>(0.002), vec2<f32>(0.998))).b;
-    let refracted = vec3<f32>(bg_r, bg_g, bg_b);
+    let bend = n_view * bend_power * (0.40 + 0.95 * grazing);
+    let split = n_view * (0.0012 + 0.0085 * smoothstep(0.12, 0.80, grazing));
+    let uv_min = vec2<f32>(0.002);
+    let uv_max = vec2<f32>(0.998);
+    let refracted = vec3<f32>(
+        textureSampleLevel(opaque_tex, opaque_samp, clamp(screen_uv - bend - split, uv_min, uv_max), 0.0).r,
+        textureSampleLevel(opaque_tex, opaque_samp, clamp(screen_uv - bend, uv_min, uv_max), 0.0).g,
+        textureSampleLevel(opaque_tex, opaque_samp, clamp(screen_uv - bend + split, uv_min, uv_max), 0.0).b,
+    );
 
-    // Beer-Lambert optical thickness absorption (thicker near grazing rim -> richer tinted crystal)
-    let thickness = 0.35 + (1.0 - ndv) * 1.45;
-    let absorb = exp(-(vec3<f32>(1.0) - clamp(base_col * 2.2 + vec3<f32>(0.35), vec3<f32>(0.05), vec3<f32>(0.99))) * thickness * select(0.75, 0.25, is_bubble));
-    let transmitted = refracted * absorb;
+    // Beer-Lambert: the longer the way through the glass, the deeper its tint
+    let thickness = 0.35 + grazing * 1.45;
+    let clarity = clamp(base_col * 2.2 + vec3<f32>(0.35), vec3<f32>(0.05), vec3<f32>(0.99));
+    let transmitted = refracted * exp(-(vec3<f32>(1.0) - clarity) * thickness * select(0.75, 0.25, is_bubble));
 
-    // Subtle internal optical caustic streak across thick sculpted crystal (Malo shield!)
-    let caustic_band = exp(-pow(((in.uv.x * 0.72 + in.uv.y * 0.68) - 0.88) * 6.5, 2.0)) * 0.24
-        + exp(-pow(((in.uv.x * 0.65 - in.uv.y * 0.55) + 0.12) * 8.0, 2.0)) * 0.14;
-    let caustics = select(caustic_band * (1.0 - roughness), 0.0, is_bubble || is_etched);
-
-    // Crisp etched holographic data curves + bright frosted top lip for Files plates & Left Sweep Ribbon
-    var etched = 0.0;
-    var top_lip = 0.0;
-    if is_etched {
+    // Light gathered inside a thick moulded block
+    let caustic = exp(-pow(((in.uv.x * 0.72 + in.uv.y * 0.68) - 0.88) * 6.5, 2.0)) * 0.15
+        + exp(-pow(((in.uv.x * 0.65 - in.uv.y * 0.55) + 0.12) * 8.0, 2.0)) * 0.08;
+    var engraved = select(caustic, 0.0, is_bubble || is_etched);
+    var frost = 0.0;
+    if is_etched && !is_ribbon {
+        // Hairlines and rows of micro data, about one pixel thick at any size
         let wave_y = in.uv.y + sin(in.uv.x * 6.8 + 0.5) * 0.038;
-        let line1 = smoothstep(0.013, 0.0, abs(wave_y - 0.60));
-        let line2 = smoothstep(0.010, 0.0, abs(wave_y - 0.48 + sin(in.uv.x * 4.5) * 0.028));
-        let line3 = smoothstep(0.009, 0.0, abs(wave_y - 0.36 - cos(in.uv.x * 5.2) * 0.022));
-        let bars = smoothstep(0.28, 0.0, abs(fract(in.uv.y * 15.0) - 0.5))
-            * smoothstep(0.10, 0.22, in.uv.x) * smoothstep(0.62, 0.42, in.uv.x)
-            * smoothstep(0.14, 0.24, in.uv.y) * smoothstep(0.42, 0.32, in.uv.y);
-        etched = (line1 * 0.32 + line2 * 0.24 + line3 * 0.16 + bars * 0.18)
-            * smoothstep(0.06, 0.18, in.uv.x) * smoothstep(0.94, 0.82, in.uv.x);
-        // Razor-crisp bright frosted top bevel catch-light along folder upper edge
-        top_lip = smoothstep(0.84, 0.99, in.uv.y) * 0.42 + smoothstep(0.12, 0.0, in.uv.y) * 0.18;
+        let curve_a = clamp(1.1 - abs(wave_y - 0.60) / px, 0.0, 1.0);
+        let curve_b = clamp(1.0 - abs(wave_y - 0.48 + sin(in.uv.x * 4.5) * 0.028) / px, 0.0, 1.0);
+        let curve_c = clamp(0.9 - abs(wave_y - 0.36 - cos(in.uv.x * 5.2) * 0.022) / px, 0.0, 1.0);
+        let row = in.uv.y * 30.0;
+        let cell = vec2<f32>(floor(in.uv.x * 26.0), floor(row));
+        let word = step(0.34, fract(sin(dot(cell, vec2<f32>(12.9898, 78.233))) * 43758.547));
+        let data = band(fract(row), 0.28, 0.72, 0.16) * word
+            * band(in.uv.x, 0.10, 0.58, 0.03) * band(in.uv.y, 0.13, 0.40, 0.02)
+            * smoothstep(0.55, 0.25, px * 30.0);
+        engraved = (curve_a * 0.46 + curve_b * 0.34 + curve_c * 0.24) * band(in.uv.x, 0.05, 0.95, 0.14)
+            + data * 0.20;
+        // Sand-blasted upper edge
+        let speckle = textureSampleLevel(
+            grain_tex,
+            studio_samp,
+            in.part_pos.xy * 1.9 + in.part_pos.zz,
+            clamp(log2(px * 480.0), 0.0, 6.0),
+        ).w;
+        frost = smoothstep(0.915, 0.985, in.uv.y) * (0.34 + 0.46 * speckle)
+            + smoothstep(0.045, 0.0, in.uv.y) * 0.14;
     }
 
-    let edge_u = abs(in.uv.x - 0.5) * 2.0;
-    let edge_v = abs(in.uv.y - 0.5) * 2.0;
-    let border = select(pow(max(edge_u, edge_v), 15.0) * 0.38, 0.0, is_etched || is_bubble);
+    let key_l = normalize(frame.key_dir_alert.xyz);
+    let rim_l = normalize(frame.rim_dir_mode.xyz);
+    let glint = min(pow(max(dot(n, normalize(key_l + v)), 0.0), mix(180.0, 48.0, roughness)), 1.0) * 0.55
+        + min(pow(max(dot(n, normalize(rim_l + v)), 0.0), 90.0), 1.0) * 0.18;
 
-    let tint_fill = base_col * select(0.32, 0.12, is_bubble);
-    let refl_weight = select(0.28 + 0.95 * fresnel, 0.16 + 0.88 * fresnel, is_bubble);
-    let rim_emit_w = select(0.08 + border * 0.48 + sharp_rim * 0.72 + hover * 0.35, sharp_rim * 0.34 + hover * 0.24, is_bubble);
+    // Reflections sit on the surface: the transparency of the glass must not dim them
+    let glare = env * (fresnel + 0.035) * ao
+        + vec3<f32>(0.90, 0.96, 1.0) * (glint + engraved * 0.50 + frost);
+    let glare_peak = max(glare.r, max(glare.g, glare.b));
+    let rim_glow = select(0.06 + edge * 0.62 + hover * 0.35, edge * 0.30 + hover * 0.24, is_bubble);
+    let fill = clamp(base_alpha * select(0.65, 0.28, is_bubble), 0.04, 0.55);
+    let body = mix(transmitted, base_col * select(0.32, 0.12, is_bubble), fill)
+        + emissive_col * (emissive_strength * rim_glow);
 
-    var col = mix(transmitted, tint_fill, clamp(base_alpha * select(0.65, 0.28, is_bubble), 0.04, 0.55))
-        + env * refl_weight * 0.44 * ao
-        + vec3<f32>(0.90, 0.96, 1.0) * (spec_key * 0.82 + spec_rim * 0.40 + spec_sky * 0.42 + caustics * 0.46 + etched * 0.64 + top_lip * 0.78)
-        + emissive_col * (emissive_strength * rim_emit_w);
-    col = apply_chamber_fog(col, in.world_pos, alert_mix);
-
-    // Optical glass blends smoothly: high opacity on Fresnel bevels & refracted crystal bodies,
-    // ultra-clean airy transparency in the center of blown SSH bubbles!
-    let alpha = select(
-        clamp(base_alpha * 0.85 + fresnel * 0.52 + border * 0.24 + spec_key * 0.28 + etched * 0.24 + top_lip * 0.36 + hover * 0.08, 0.10, 0.95),
-        clamp(0.05 + fresnel * 0.48 + spec_key * 0.34 + spec_sky * 0.22, 0.04, 0.72),
+    let cover = select(
+        clamp(base_alpha * 0.85 + edge * 0.50 + glare_peak * 0.42 + hover * 0.08, 0.06, 0.96),
+        clamp(0.04 + edge * 0.46 + glare_peak * 0.40, 0.03, 0.78),
         is_bubble,
     );
-    return vec4<f32>(safe_hdr(col), alpha);
+    let col = apply_chamber_fog(body + glare / max(cover, 0.22), in.world_pos, alert_mix);
+    let ends = select(1.0, band(in.uv.x, 0.0, 1.0, 0.28), is_ribbon);
+    return vec4<f32>(safe_hdr(col), cover * ends);
 }

@@ -60,6 +60,9 @@ ab_glyph = "0.2.33"
 png = "0.18.1"
 arboard = { version = "3.7.0", default-features = false }
 raw-window-handle = "0.6.2"
+# Déjà présent via winit et arboard : sert seulement à savoir si un compositeur X11 tourne
+# (`_NET_WM_CM_Sn`), donc si une fenêtre transparente peut vraiment se fondre dans le bureau.
+x11rb = { version = "0.13.2", default-features = false }
 smithay-clipboard = "0.7.3"
 # Dépendances plateforme : à déclarer uniquement sous [target.'cfg(...)'.dependencies].
 libc = "0.2.192"

@@ -4,6 +4,8 @@
 //! - Cross-platform clipboard paste (`malo_os::linux::WaylandClipboard` on WSL2/Wayland, `arboard` otherwise).
 //! - Complete `Zeroizing`-safe text editing (`Left`/`Right`, `Home`/`End`, `Backspace`, `Delete`,
 //!   `Ctrl+A`, `Ctrl+U`, `Ctrl+V`, click-to-place-cursor) without ever copying secrets out of `Zeroizing<String>`.
+//! - Pop-ups are borderless see-through windows floating over the desktop, dragged by their glass or
+//!   chassis; they fall back to a plain dark stage when the desktop cannot blend window alpha.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,18 +15,18 @@ use malo_core::ipc_proto::{
     SshHostPromptRequest, SshHostPromptResponse,
 };
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Icon, Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::backend::MaloBackend;
-use crate::engine::GpuContext;
 use crate::engine::renderer::{SceneFrame, SpatialRenderer};
+use crate::engine::{GpuContext, SurfaceIntent, WindowAlpha};
 use crate::scene_main::{DemoRequest, Domain, MainScene};
 use crate::scene_prompt::{ApprovalScene, SecretPromptScene, SshHostPromptScene};
-use crate::ui_canvas::UiInput;
+use crate::ui_canvas::{Rect, UiInput};
 
 const MALO_ICON_32_RGBA: &[u8] = include_bytes!("../assets/malo-icon-32.rgba");
 
@@ -52,11 +54,105 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
         .map_or(s.len(), |(byte_i, _)| byte_i)
 }
 
+/// Tells whether the pixels Malo leaves empty can show the desktop behind the window.
+fn surface_intent(event_loop: &ActiveEventLoop, floating: bool) -> SurfaceIntent {
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::wayland::ActiveEventLoopExtWayland as _;
+
+        let wayland = event_loop.is_wayland();
+        SurfaceIntent {
+            transparent: floating && (wayland || x11_compositor_running()),
+            wayland,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = event_loop;
+        SurfaceIntent {
+            transparent: floating,
+            wayland: false,
+        }
+    }
+}
+
+/// X11 only blends window alpha while a compositing manager owns the `_NET_WM_CM_Sn` selection.
+#[cfg(target_os = "linux")]
+fn x11_compositor_running() -> bool {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    let Ok((conn, screen)) = x11rb::connect(None) else {
+        return false;
+    };
+    let name = format!("_NET_WM_CM_S{screen}");
+    let Ok(cookie) = conn.intern_atom(false, name.as_bytes()) else {
+        return false;
+    };
+    let Ok(selection) = cookie.reply() else {
+        return false;
+    };
+    let Ok(cookie) = conn.get_selection_owner(selection.atom) else {
+        return false;
+    };
+    cookie.reply().is_ok_and(|r| r.owner != x11rb::NONE)
+}
+
+/// Top-left corner that centres a window on a monitor without ever leaving that monitor.
+fn centered_origin(
+    monitor_pos: PhysicalPosition<i32>,
+    monitor_size: PhysicalSize<u32>,
+    window_size: PhysicalSize<u32>,
+) -> PhysicalPosition<i32> {
+    let margin = |outer: u32, inner: u32| {
+        let half = outer.saturating_sub(inner) / 2;
+        i32::try_from(half).unwrap_or(0)
+    };
+    let dx = margin(monitor_size.width, window_size.width);
+    let dy = margin(monitor_size.height, window_size.height);
+    PhysicalPosition::new(
+        monitor_pos.x.saturating_add(dx),
+        monitor_pos.y.saturating_add(dy),
+    )
+}
+
+/// Wayland compositors place windows themselves and ignore this.
+fn center_on_active_monitor(window: &Window) {
+    let monitor = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor());
+    if let Some(m) = monitor {
+        let origin = centered_origin(m.position(), m.size(), window.outer_size());
+        window.set_outer_position(origin);
+    }
+}
+
+/// Interactive control under the pointer, if any (disabled ones count too).
+fn control_at(controls: &[(&'static str, Rect)], x: f32, y: f32) -> Option<&'static str> {
+    controls
+        .iter()
+        .rev()
+        .find(|(_, rect)| rect.contains(x, y))
+        .map(|&(id, _)| id)
+}
+
+/// A prompt only takes a click that starts and ends on the same control: moving the window, or
+/// sliding onto « Autoriser » with the button already held, can never validate anything.
+fn is_prompt_click(pressed: Option<&'static str>, released: Option<&'static str>) -> bool {
+    pressed.is_some() && pressed == released
+}
+
 pub enum ActiveApp {
     Main(Box<MainScene>),
     Approval(Box<ApprovalScene>),
     Secret(Box<SecretPromptScene>),
     SshHost(Box<SshHostPromptScene>),
+}
+
+impl ActiveApp {
+    /// Standalone authorization windows (`malo popup`), as opposed to `malo gui`.
+    const fn is_prompt(&self) -> bool {
+        !matches!(self, Self::Main(_))
+    }
 }
 
 struct WindowState {
@@ -65,6 +161,8 @@ struct WindowState {
     config: wgpu::SurfaceConfiguration,
     renderer: SpatialRenderer,
     scale_factor: f32,
+    /// The desktop shows through the empty pixels of this window.
+    floating: bool,
     #[cfg(target_os = "linux")]
     wayland_clip: Option<malo_os::linux::WaylandClipboard<Arc<Window>>>,
 }
@@ -85,6 +183,8 @@ struct MaloRunner {
     dragging: bool,
     drag_start: (f32, f32),
     drag_orbit: (f32, f32),
+    /// Prompt control that received the last button press.
+    pressed_control: Option<&'static str>,
     scroll_delta: f32,
     mods: ModifiersState,
     text_cursor_char: usize,
@@ -122,6 +222,7 @@ impl MaloRunner {
             dragging: false,
             drag_start: (0.0, 0.0),
             drag_orbit: (0.0, 0.0),
+            pressed_control: None,
             scroll_delta: 0.0,
             mods: ModifiersState::empty(),
             text_cursor_char: 0,
@@ -138,6 +239,25 @@ impl MaloRunner {
         self.overlay_approval.is_some()
             || self.overlay_secret.is_some()
             || self.overlay_ssh.is_some()
+    }
+
+    /// Control of the active prompt under the pointer; always `None` for the workspace itself.
+    fn prompt_control_under_pointer(&self) -> Option<&'static str> {
+        let controls = if let Some(s) = &self.overlay_approval {
+            &s.controls
+        } else if let Some(s) = &self.overlay_secret {
+            &s.controls
+        } else if let Some(s) = &self.overlay_ssh {
+            &s.controls
+        } else {
+            match &self.app {
+                ActiveApp::Main(_) => return None,
+                ActiveApp::Approval(s) => &s.controls,
+                ActiveApp::Secret(s) => &s.controls,
+                ActiveApp::SshHost(s) => &s.controls,
+            }
+        };
+        control_at(controls, self.mouse_x, self.mouse_y)
     }
 
     fn current_focused(&self) -> Option<&'static str> {
@@ -239,6 +359,7 @@ impl MaloRunner {
         let height_px = ws.config.height.max(1);
         let lw = width_px as f32 / ws.scale_factor;
         let lh = height_px as f32 / ws.scale_factor;
+        let floating = ws.floating;
 
         let input = UiInput {
             mouse_x: self.mouse_x,
@@ -347,6 +468,7 @@ impl MaloRunner {
                         )
                     }
                     ActiveApp::Approval(s) => {
+                        s.floating = floating;
                         let (ratio, secs) = s.tick(dt);
                         let (draws, cam_pos, vp, bm) = s.build_3d(t, ratio, lw, lh);
                         let (hud, _) =
@@ -368,6 +490,7 @@ impl MaloRunner {
                         )
                     }
                     ActiveApp::Secret(s) => {
+                        s.floating = floating;
                         let (ratio, secs) = s.tick();
                         let (draws, cam_pos, vp, bm) = s.build_3d(t, ratio, lw, lh);
                         let (hud, _) =
@@ -379,6 +502,7 @@ impl MaloRunner {
                         (bm, 0.0, 0.0, 0.0, cam_pos, vp, draws, Vec::new(), hud)
                     }
                     ActiveApp::SshHost(s) => {
+                        s.floating = floating;
                         let (ratio, secs) = s.tick();
                         let (draws, cam_pos, vp, bm) = s.build_3d(t, ratio, lw, lh);
                         let (hud, _) =
@@ -402,11 +526,14 @@ impl MaloRunner {
                 }
             };
 
+        // Without window alpha, a prompt stands on a plain dark stage instead of the radar backdrop.
+        let opaque_prompt = self.app.is_prompt() && !floating;
         let frame = SceneFrame {
             width: width_px,
             height: height_px,
             time_secs: t,
-            bg_mode,
+            bg_mode: if opaque_prompt { 3.0 } else { bg_mode },
+            floating,
             bg_yaw,
             bg_pitch,
             alert_mix,
@@ -497,11 +624,15 @@ impl ApplicationHandler for MaloRunner {
         if self.win.is_some() {
             return;
         }
+        let is_prompt = self.app.is_prompt();
+        let intent = surface_intent(event_loop, is_prompt);
         let mut attrs = WindowAttributes::default()
             .with_title(self.title.clone())
             .with_inner_size(LogicalSize::new(self.initial_size.0, self.initial_size.1))
             .with_min_inner_size(LogicalSize::new(self.min_size.0, self.min_size.1))
-            .with_window_icon(load_icon());
+            .with_window_icon(load_icon())
+            .with_transparent(intent.transparent)
+            .with_decorations(!is_prompt);
         if self.always_on_top {
             attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
         }
@@ -513,15 +644,22 @@ impl ApplicationHandler for MaloRunner {
                 return;
             }
         };
-        let desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
-            event_loop.owned_display_handle(),
-        ));
-        let win_clone = Arc::clone(&window);
-        let init_res = GpuContext::create_with_instance_and_surface(desc, move |inst| {
-            inst.create_surface(win_clone)
-                .map_err(|e| format!("surface wgpu : {e}"))
-        });
-        let (gpu, surface, format) = match init_res {
+        if is_prompt {
+            center_on_active_monitor(&window);
+        }
+        let init_res = GpuContext::create_for_window(
+            || {
+                wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+                    event_loop.owned_display_handle(),
+                ))
+            },
+            |inst| {
+                inst.create_surface(Arc::clone(&window))
+                    .map_err(|e| format!("surface wgpu : {e}"))
+            },
+            intent,
+        );
+        let (gpu, surface, setup) = match init_res {
             Ok(v) => v,
             Err(e) => {
                 self.err = Some(e);
@@ -531,16 +669,17 @@ impl ApplicationHandler for MaloRunner {
         };
         let size = window.inner_size();
         let scale_factor = window.scale_factor() as f32;
-        let renderer = gpu.into_renderer(format);
+        let mut renderer = gpu.into_renderer(setup.format);
+        renderer.set_straight_alpha_output(setup.alpha == WindowAlpha::Straight);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
+            format: setup.format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
             desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            alpha_mode: setup.alpha_mode,
             view_formats: vec![],
         };
         surface.configure(renderer.device(), &config);
@@ -552,6 +691,7 @@ impl ApplicationHandler for MaloRunner {
             config,
             renderer,
             scale_factor,
+            floating: setup.alpha.is_transparent(),
             #[cfg(target_os = "linux")]
             wayland_clip,
         });
@@ -629,16 +769,31 @@ impl ApplicationHandler for MaloRunner {
                         self.mouse_down = true;
                         self.dragging = false;
                         self.drag_start = (self.mouse_x, self.mouse_y);
+                        self.pressed_control = self.prompt_control_under_pointer();
                         if let ActiveApp::Main(s) = &self.app {
                             self.drag_orbit = (s.orbit_yaw, s.orbit_pitch);
+                        } else if self.pressed_control.is_none()
+                            && let Some(ws) = self.win.as_ref()
+                            && ws.window.drag_window().is_ok()
+                        {
+                            // The window manager owns the pointer now, and may keep the release.
+                            self.mouse_down = false;
+                            self.dragging = true;
                         }
                     }
                     ElementState::Released => {
-                        if !self.dragging {
+                        let on_prompt = self.app.is_prompt() || self.has_overlay();
+                        let accepted = !on_prompt
+                            || is_prompt_click(
+                                self.pressed_control,
+                                self.prompt_control_under_pointer(),
+                            );
+                        if !self.dragging && accepted {
                             self.mouse_clicked = true;
                         }
                         self.mouse_down = false;
                         self.dragging = false;
+                        self.pressed_control = None;
                     }
                 }
                 if let Some(ws) = self.win.as_ref() {
@@ -1065,4 +1220,53 @@ pub fn run_ssh_host_window(
         ActiveApp::SshHost(s) => s.decision,
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
+
+    use super::{centered_origin, control_at, is_prompt_click};
+    use crate::ui_canvas::Rect;
+
+    const BUTTONS: [(&str, Rect); 2] = [
+        ("btn_allow", Rect::new(40.0, 600.0, 200.0, 48.0)),
+        ("btn_deny", Rect::new(260.0, 600.0, 200.0, 48.0)),
+    ];
+
+    #[test]
+    fn popups_are_centred_on_their_monitor() {
+        let origin = centered_origin(
+            PhysicalPosition::new(1920, -200),
+            PhysicalSize::new(2560, 1440),
+            PhysicalSize::new(760, 720),
+        );
+        assert_eq!(origin, PhysicalPosition::new(1920 + 900, -200 + 360));
+    }
+
+    #[test]
+    fn a_popup_larger_than_the_monitor_keeps_its_corner_visible() {
+        let origin = centered_origin(
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(640, 480),
+            PhysicalSize::new(760, 720),
+        );
+        assert_eq!(origin, PhysicalPosition::new(0, 0));
+    }
+
+    #[test]
+    fn dragging_the_glass_or_sliding_onto_a_button_never_clicks() {
+        let glass = control_at(&BUTTONS, 380.0, 300.0);
+        let allow = control_at(&BUTTONS, 100.0, 620.0);
+        let deny = control_at(&BUTTONS, 300.0, 620.0);
+        assert_eq!(glass, None);
+        assert_eq!(allow, Some("btn_allow"));
+        assert_eq!(deny, Some("btn_deny"));
+
+        assert!(is_prompt_click(allow, allow));
+        assert!(!is_prompt_click(glass, allow));
+        assert!(!is_prompt_click(deny, allow));
+        assert!(!is_prompt_click(allow, glass));
+        assert!(!is_prompt_click(glass, glass));
+    }
 }

@@ -3,9 +3,10 @@
 // REAL 3D architectural rotunda geometry (balconies, pilasters, floor, volumetric rays).
 // Mode 1/2 (Prompt Capsules): Deep slate-teal cartographic radar backdrop with fine
 // topographic contour isolines, crisp orbital reticles, side degree scale & waypoint nodes.
+// Mode 3 (Pop-up window on a desktop that cannot blend alpha): plain dark stage, no radar.
 
 struct BgUniform {
-    resolution_time: vec4<f32>, // xy = size, z = time, w = mode (0=workspace, 1=capsule, 2=critical)
+    resolution_time: vec4<f32>, // xy = size, z = time, w = mode (0=workspace, 1=capsule, 2=critical, 3=plain)
     camera_misc: vec4<f32>,     // x = yaw, y = pitch, z = alert_mix (0..1), w = aspect
 };
 
@@ -82,6 +83,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let sky_glow = exp(-top_d * top_d * 2.4);
         col += mix(vec3<f32>(0.24, 0.34, 0.46), vec3<f32>(0.20, 0.10, 0.11), alert_mix * 0.40) * sky_glow * 0.95;
         return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
+    }
+
+    if mode > 2.5 {
+        var stage = mix(vec3<f32>(0.0150, 0.0240, 0.0370), vec3<f32>(0.0060, 0.0105, 0.0180), smoothstep(0.0, 1.0, uv.y));
+        let warm = mix(vec3<f32>(0.016, 0.040, 0.062), vec3<f32>(0.052, 0.018, 0.018), alert_mix);
+        stage += warm * exp(-r * r * 5.2);
+        stage *= mix(1.0, 0.55, smoothstep(0.30, 1.05, r));
+        return vec4<f32>(stage, 1.0);
     }
 
     // ── Precision dark slate-teal cartographic radar backdrop for Prompt Capsules ──

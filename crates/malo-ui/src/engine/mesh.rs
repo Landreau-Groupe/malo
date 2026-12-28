@@ -10,6 +10,17 @@ use bytemuck::{Pod, Zeroable};
 
 use super::math::{Vec2, Vec3, cubic_bezier};
 
+mod machined;
+mod sculpted;
+pub use machined::{
+    clamp_arms, clamp_bolts, clamp_collars, clamp_inlays, clamp_rail, clamp_sleeves,
+    clamp_status_rings, glass_crown,
+};
+pub use sculpted::{
+    bezel, brilliant_gem, crystal_block, engraved_chevron, halo_band, lens, lock_hinge_ring,
+    server_disc, vault_petal, vault_petal_liner, vault_polar_cap,
+};
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct Vertex {
@@ -61,30 +72,25 @@ impl MeshData {
         self.push_tri(a, b, c);
         self.push_tri(a, c, d);
     }
+}
 
-    fn compute_smooth_normals(&mut self) {
-        let mut acc = vec![Vec3::ZERO; self.vertices.len()];
-        let (tri_chunks, _) = self.indices.as_chunks::<3>();
-        for &[ia, ib, ic] in tri_chunks {
-            let (Some(va), Some(vb), Some(vc)) = (
-                self.vertices.get(ia as usize),
-                self.vertices.get(ib as usize),
-                self.vertices.get(ic as usize),
-            ) else {
-                continue;
-            };
-            let pa = Vec3::new(va.pos[0], va.pos[1], va.pos[2]);
-            let pb = Vec3::new(vb.pos[0], vb.pos[1], vb.pos[2]);
-            let pc = Vec3::new(vc.pos[0], vc.pos[1], vc.pos[2]);
-            let n = (pb - pa).cross(pc - pa);
-            for idx in [ia as usize, ib as usize, ic as usize] {
-                if let Some(slot) = acc.get_mut(idx) {
-                    *slot = *slot + n;
-                }
+#[cfg(test)]
+impl MeshData {
+    /// Checks that triangles wind the same way as their normals and that every index is valid.
+    fn assert_sound(&self) {
+        assert!(!self.indices.is_empty());
+        let (triangles, rest) = self.indices.as_chunks::<3>();
+        assert!(rest.is_empty());
+        for tri in triangles {
+            assert!(tri.iter().all(|&i| (i as usize) < self.vertices.len()));
+            let corner = |i: u32| self.vertices.get(i as usize).copied().unwrap_or_default();
+            let [a, b, c] = tri.map(corner);
+            let vec = |p: [f32; 3]| Vec3::new(p[0], p[1], p[2]);
+            let face = (vec(b.pos) - vec(a.pos)).cross(vec(c.pos) - vec(a.pos));
+            if face.length() > 1.0e-7 {
+                let shade = vec(a.normal) + vec(b.normal) + vec(c.normal);
+                assert!(face.dot(shade) > 0.0, "inverted triangle at {:?}", a.pos);
             }
-        }
-        for (v, n) in self.vertices.iter_mut().zip(acc) {
-            v.normal = n.normalize().to_array();
         }
     }
 }
@@ -227,19 +233,6 @@ pub fn prod_shield_outline() -> Vec<(f32, f32)> {
     pts
 }
 
-/// Angular chamfered chevron core inside the Malo crystalline shield (CCW).
-#[must_use]
-pub fn malo_chevron_outline() -> Vec<(f32, f32)> {
-    vec![
-        (0.0, -0.27),
-        (0.36, 0.05),
-        (0.36, 0.25),
-        (0.0, -0.05),
-        (-0.36, 0.25),
-        (-0.36, 0.05),
-    ]
-}
-
 /// Computes smooth unit 2D outward edge normals for a closed CCW polygon.
 fn outline_normals_2d(outline: &[(f32, f32)]) -> Vec<Vec2> {
     let n = outline.len();
@@ -264,207 +257,6 @@ fn outline_normals_2d(outline: &[(f32, f32)]) -> Vec<Vec2> {
         }
     }
     out
-}
-
-/// Builds a sculpted, domed multi-bevel optical crystal shield body with concentric radial rings
-/// so studio specular highlights glide naturally across the convex optical crystal surface.
-#[must_use]
-pub fn sculpted_shield_body(outline: &[(f32, f32)], depth: f32, dome_bulge: f32) -> MeshData {
-    let mut m = MeshData::default();
-    let n = outline.len();
-    if n < 3 {
-        return m;
-    }
-    let h = depth * 0.5;
-    let norms2d = outline_normals_2d(outline);
-
-    let mut min_x = f32::MAX;
-    let mut max_x = f32::MIN;
-    let mut min_y = f32::MAX;
-    let mut max_y = f32::MIN;
-    for &(x, y) in outline {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-    }
-    let span_x = (max_x - min_x).max(0.001);
-    let span_y = (max_y - min_y).max(0.001);
-
-    // 8-ring precision double-chamfered optical crystal edge band (catches crisp studio rims!)
-    let bevel_rings: [(f32, f32, f32); 8] = [
-        (0.072, -h, 0.92),
-        (0.040, -h * 0.90, 1.0),
-        (0.014, -h * 0.72, 1.0),
-        (0.0, -h * 0.36, 0.85),
-        (0.0, h * 0.36, 0.85),
-        (0.014, h * 0.72, 1.0),
-        (0.040, h * 0.90, 1.0),
-        (0.072, h, 0.92),
-    ];
-    let mut side_ids: Vec<Vec<u32>> = Vec::with_capacity(bevel_rings.len());
-    for (r_idx, &(inset, z, ao)) in bevel_rings.iter().enumerate() {
-        let mut ring = Vec::with_capacity(n);
-        let v_c = r_idx as f32 / (bevel_rings.len() - 1) as f32;
-        for (i, &(x, y)) in outline.iter().enumerate() {
-            let n2 = norms2d.get(i).copied().unwrap_or(Vec2::new(1.0, 0.0));
-            let px = x - n2.x * inset;
-            let py = y - n2.y * inset;
-            let z_slope = (v_c * 2.0 - 1.0) * 0.88;
-            let nn = Vec3::new(n2.x, n2.y, z_slope).normalize();
-            ring.push(m.push_vert_ao(
-                Vec3::new(px, py, z),
-                nn,
-                Vec2::new(i as f32 / n as f32, v_c),
-                ao,
-            ));
-        }
-        side_ids.push(ring);
-    }
-    for r in 0..side_ids.len() - 1 {
-        let (Some(ra), Some(rb)) = (side_ids.get(r), side_ids.get(r + 1)) else {
-            continue;
-        };
-        for i in 0..n {
-            let j = (i + 1) % n;
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (ra.get(i), ra.get(j), rb.get(i), rb.get(j))
-            {
-                m.push_quad(a0, a1, b1, b0);
-            }
-        }
-    }
-
-    // Smoothly domed concentric front (+Z) and back (-Z) optical crystal faces
-    let radial_steps = 6_usize;
-    for side_sign in [1.0_f32, -1.0_f32] {
-        let center_z = side_sign * (h + dome_bulge);
-        let c_idx = m.push_vert(
-            Vec3::new(0.0, 0.0, center_z),
-            Vec3::new(0.0, 0.0, side_sign),
-            Vec2::new(0.5, 0.5),
-        );
-        let mut cap_rings: Vec<Vec<u32>> = Vec::with_capacity(radial_steps);
-        for rs in 1..=radial_steps {
-            let t = rs as f32 / radial_steps as f32; // 0 = center, 1 = perimeter
-            // Smooth optical spherical dome profile: z = h + dome * (1 - t^2)
-            let z_off = h + dome_bulge * (1.0 - t * t);
-            let mut ring = Vec::with_capacity(n);
-            for (i, &(x, y)) in outline.iter().enumerate() {
-                let n2 = norms2d.get(i).copied().unwrap_or(Vec2::new(1.0, 0.0));
-                let edge_x = x - n2.x * 0.072;
-                let edge_y = y - n2.y * 0.072;
-                let px = edge_x * t;
-                let py = edge_y * t;
-                // Analytic convex dome normal with subtle recessed inner channel groove at t ~ 0.84
-                let groove = (-((t - 0.86) * 16.0).powi(2)).exp();
-                let slope = 2.0 * dome_bulge * t + (t - 0.86) * groove * 0.55;
-                let z_final = z_off - groove * 0.016;
-                let nn = Vec3::new(n2.x * slope * 0.92, n2.y * slope * 0.92, side_sign).normalize();
-                let u = (px - min_x) / span_x;
-                let v = (py - min_y) / span_y;
-                let ao = 1.0 - groove * 0.18;
-                ring.push(m.push_vert_ao(
-                    Vec3::new(px, py, side_sign * z_final),
-                    nn,
-                    Vec2::new(u, v),
-                    ao,
-                ));
-            }
-            cap_rings.push(ring);
-        }
-        // Center fan
-        if let Some(first_ring) = cap_rings.first() {
-            for i in 0..n {
-                let j = (i + 1) % n;
-                if let (Some(&a), Some(&b)) = (first_ring.get(i), first_ring.get(j)) {
-                    if side_sign > 0.0 {
-                        m.push_tri(c_idx, a, b);
-                    } else {
-                        m.push_tri(c_idx, b, a);
-                    }
-                }
-            }
-        }
-        // Concentric rings
-        for r in 0..cap_rings.len() - 1 {
-            let (Some(ra), Some(rb)) = (cap_rings.get(r), cap_rings.get(r + 1)) else {
-                continue;
-            };
-            for i in 0..n {
-                let j = (i + 1) % n;
-                if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                    (ra.get(i), ra.get(j), rb.get(i), rb.get(j))
-                {
-                    if side_sign > 0.0 {
-                        m.push_quad(a0, b0, b1, a1);
-                    } else {
-                        m.push_quad(a0, a1, b1, b0);
-                    }
-                }
-            }
-        }
-    }
-    m
-}
-
-/// Builds a precision 8-sided chamfered metallic frame tracing any closed 2D outline
-/// using outward edge normals (uniform thickness even around sharp ear tips!).
-#[must_use]
-pub fn outline_frame(outline: &[(f32, f32)], thickness: f32, depth: f32) -> MeshData {
-    let mut m = MeshData::default();
-    let n = outline.len();
-    if n < 3 {
-        return m;
-    }
-    let norms2d = outline_normals_2d(outline);
-    let ht = thickness * 0.5;
-    let hz = depth * 0.5;
-    let c = 0.72_f32;
-    // Octagonal chamfered machined cross-section: (radial_offset, z_offset)
-    let profile: [(f32, f32); 8] = [
-        (-ht * c, hz),
-        (ht * c, hz),
-        (ht, hz * c),
-        (ht, -hz * c),
-        (ht * c, -hz),
-        (-ht * c, -hz),
-        (-ht, -hz * c),
-        (-ht, hz * c),
-    ];
-    let mut rings: Vec<Vec<u32>> = Vec::with_capacity(n);
-    for (i, &(x, y)) in outline.iter().enumerate() {
-        let u = i as f32 / n as f32;
-        let n2 = norms2d.get(i).copied().unwrap_or(Vec2::new(1.0, 0.0));
-        let mut ring = Vec::with_capacity(8);
-        for (p_idx, &(dr, dz)) in profile.iter().enumerate() {
-            let p = Vec3::new(x + n2.x * dr, y + n2.y * dr, dz);
-            let nn = Vec3::new(
-                n2.x * dr / ht.max(1.0e-4),
-                n2.y * dr / ht.max(1.0e-4),
-                dz / hz.max(1.0e-4),
-            )
-            .normalize();
-            ring.push(m.push_vert(p, nn, Vec2::new(u, p_idx as f32 / 8.0)));
-        }
-        rings.push(ring);
-    }
-    for i in 0..n {
-        let j = (i + 1) % n;
-        let (Some(ra), Some(rb)) = (rings.get(i), rings.get(j)) else {
-            continue;
-        };
-        for k in 0..8 {
-            let kn = (k + 1) % 8;
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (ra.get(k), ra.get(kn), rb.get(k), rb.get(kn))
-            {
-                m.push_quad(a0, b0, b1, a1);
-            }
-        }
-    }
-    m.compute_smooth_normals();
-    m
 }
 
 /// Builds a chamfered extruded solid from a closed counter-clockwise 2D polygon (star-shaped).
@@ -700,11 +492,9 @@ pub fn curved_folder_plate(
             let py = oy - n2.y * ins;
             let (bz, dz_dx) = bend_z(px);
             let nn = Vec3::new(n2.x - dz_dx * (dz / ht) * 0.3, n2.y, dz / ht * 0.7).normalize();
-            ring.push(m.push_vert(
-                Vec3::new(px, py, bz + dz),
-                nn,
-                Vec2::new(i as f32 / n as f32, v_c),
-            ));
+            // The whole edge falls in the sand-blasted band of the glass shader
+            let uv = Vec2::new((px / width + 0.5).clamp(0.0, 1.0), 0.945 + 0.055 * v_c);
+            ring.push(m.push_vert(Vec3::new(px, py, bz + dz), nn, uv));
         }
         side_rings.push(ring);
     }
@@ -825,449 +615,6 @@ pub fn curved_rail_bar(width: f32, height: f32, thickness: f32, bend_depth: f32)
     m
 }
 
-/// Full-meridian machined spherical shell petal (`lat = -half_arc_v..+half_arc_v`).
-/// Pairs seamlessly with `vault_polar_cap` so the closed Vault Orb is 100% watertight with
-/// crisp beveled mechanical seams and ZERO polar holes!
-#[must_use]
-pub fn vault_petal(outer_r: f32, thickness: f32, half_arc_u: f32, half_arc_v: f32) -> MeshData {
-    let mut m = MeshData::default();
-    let su = 16_usize;
-    let sv = 18_usize;
-    let inner_r = (outer_r - thickness).max(0.1);
-
-    let sample_dir = |u: f32, v: f32| -> Vec3 {
-        let lon = (u * 2.0 - 1.0) * half_arc_u;
-        let lat = (v * 2.0 - 1.0) * half_arc_v;
-        let (slat, clat) = lat.sin_cos();
-        let (slon, clon) = lon.sin_cos();
-        Vec3::new(clat * slon, slat, clat * clon)
-    };
-
-    let mut outer_ids = Vec::with_capacity((su + 1) * (sv + 1));
-    let mut inner_ids = Vec::with_capacity((su + 1) * (sv + 1));
-    for iv in 0..=sv {
-        let v = iv as f32 / sv as f32;
-        for iu in 0..=su {
-            let u = iu as f32 / su as f32;
-            let d = sample_dir(u, v);
-            let edge_u = (u - 0.5).abs() * 2.0;
-            let edge_v = (v - 0.5).abs() * 2.0;
-            let edge_t = edge_u.max(edge_v);
-            // Multi-step precision aerospace bevel & subtle panel groove near the seam
-            let step_groove = (-((edge_t - 0.82) * 14.0).powi(2)).exp() * thickness * 0.14;
-            let seam_r = outer_r - (edge_t.powi(6) * thickness * 0.34) - step_groove;
-            let outer_ao = (1.0 - edge_t.powi(6) * 0.38 - step_groove * 2.2).clamp(0.45, 1.0);
-            // Deep recessed mechanical interior gets strong AO so cyan core light pops dramatically
-            let inner_ao = (0.28 + (1.0 - edge_t) * 0.24).clamp(0.22, 0.55);
-            outer_ids.push(m.push_vert_ao(d * seam_r, d, Vec2::new(u, v), outer_ao));
-            inner_ids.push(m.push_vert_ao(d * inner_r, -d, Vec2::new(u, v), inner_ao));
-        }
-    }
-    let stride = (su + 1) as u32;
-    for iv in 0..sv as u32 {
-        for iu in 0..su as u32 {
-            let idx = |r: u32, c: u32| (r * stride + c) as usize;
-            if let (Some(&o00), Some(&o10), Some(&o01), Some(&o11)) = (
-                outer_ids.get(idx(iv, iu)),
-                outer_ids.get(idx(iv, iu + 1)),
-                outer_ids.get(idx(iv + 1, iu)),
-                outer_ids.get(idx(iv + 1, iu + 1)),
-            ) {
-                m.push_quad(o00, o10, o11, o01);
-            }
-            if let (Some(&i00), Some(&i10), Some(&i01), Some(&i11)) = (
-                inner_ids.get(idx(iv, iu)),
-                inner_ids.get(idx(iv, iu + 1)),
-                inner_ids.get(idx(iv + 1, iu)),
-                inner_ids.get(idx(iv + 1, iu + 1)),
-            ) {
-                m.push_quad(i10, i00, i01, i11);
-            }
-        }
-    }
-    // Stitch perimeter machined side walls with crisp side normals
-    for iu in 0..su as u32 {
-        let i0 = iu as usize;
-        let i1 = (iu + 1) as usize;
-        if let (Some(&o0), Some(&o1), Some(&in0), Some(&in1)) = (
-            outer_ids.get(i0),
-            outer_ids.get(i1),
-            inner_ids.get(i0),
-            inner_ids.get(i1),
-        ) {
-            m.push_quad(in0, in1, o1, o0);
-        }
-        let top = (sv as u32 * stride) as usize;
-        if let (Some(&o0), Some(&o1), Some(&in0), Some(&in1)) = (
-            outer_ids.get(top + i0),
-            outer_ids.get(top + i1),
-            inner_ids.get(top + i0),
-            inner_ids.get(top + i1),
-        ) {
-            m.push_quad(o0, o1, in1, in0);
-        }
-    }
-    for iv in 0..sv as u32 {
-        let l0 = (iv * stride) as usize;
-        let l1 = ((iv + 1) * stride) as usize;
-        if let (Some(&o0), Some(&o1), Some(&in0), Some(&in1)) = (
-            outer_ids.get(l0),
-            outer_ids.get(l1),
-            inner_ids.get(l0),
-            inner_ids.get(l1),
-        ) {
-            m.push_quad(o0, o1, in1, in0);
-        }
-        let r0 = l0 + su;
-        let r1 = l1 + su;
-        if let (Some(&o0), Some(&o1), Some(&in0), Some(&in1)) = (
-            outer_ids.get(r0),
-            outer_ids.get(r1),
-            inner_ids.get(r0),
-            inner_ids.get(r1),
-        ) {
-            m.push_quad(in0, in1, o1, o0);
-        }
-    }
-    m
-}
-
-/// Precision machined spherical polar end-cap (closes the north & south poles of the Vault Orb).
-#[must_use]
-pub fn vault_polar_cap(outer_r: f32, thickness: f32, min_lat: f32) -> MeshData {
-    let mut m = MeshData::default();
-    let su = 40_usize;
-    let sv = 10_usize;
-    let inner_r = (outer_r - thickness).max(0.1);
-    let mut outer_rings = Vec::with_capacity(sv + 1);
-    let mut inner_rings = Vec::with_capacity(sv + 1);
-    for iv in 0..=sv {
-        let v = iv as f32 / sv as f32;
-        let lat = min_lat + (FRAC_PI_2 - min_lat) * v;
-        let (slat, clat) = lat.sin_cos();
-        let mut o_ring = Vec::with_capacity(su + 1);
-        let mut i_ring = Vec::with_capacity(su + 1);
-        for iu in 0..=su {
-            let u = iu as f32 / su as f32;
-            let lon = u * TAU;
-            let (slon, clon) = lon.sin_cos();
-            let d = Vec3::new(clat * clon, slat, clat * slon);
-            // Subtle chamfer lip along the lower collar rim
-            let r_eff = if iv == 0 {
-                outer_r - thickness * 0.22
-            } else {
-                outer_r
-            };
-            o_ring.push(m.push_vert(d * r_eff, d, Vec2::new(u, v)));
-            i_ring.push(m.push_vert(d * inner_r, -d, Vec2::new(u, v)));
-        }
-        outer_rings.push(o_ring);
-        inner_rings.push(i_ring);
-    }
-    for iv in 0..sv {
-        let (Some(oa), Some(ob), Some(ia), Some(ib)) = (
-            outer_rings.get(iv),
-            outer_rings.get(iv + 1),
-            inner_rings.get(iv),
-            inner_rings.get(iv + 1),
-        ) else {
-            continue;
-        };
-        for iu in 0..su {
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (oa.get(iu), oa.get(iu + 1), ob.get(iu), ob.get(iu + 1))
-            {
-                m.push_quad(a0, b0, b1, a1);
-            }
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (ia.get(iu), ia.get(iu + 1), ib.get(iu), ib.get(iu + 1))
-            {
-                m.push_quad(a0, a1, b1, b0);
-            }
-        }
-    }
-    // Stitch lower annular skirt rim
-    if let (Some(o0), Some(i0)) = (outer_rings.first(), inner_rings.first()) {
-        for iu in 0..su {
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (o0.get(iu), o0.get(iu + 1), i0.get(iu), i0.get(iu + 1))
-            {
-                m.push_quad(a0, a1, b1, b0);
-            }
-        }
-    }
-    m
-}
-
-/// Machined multi-step annular lock bezel / mechanical bearing hub with recessed groove & micro-bolts.
-#[must_use]
-pub fn lock_hinge_ring(outer_r: f32, inner_r: f32, depth: f32, segs: usize) -> MeshData {
-    let mut m = MeshData::default();
-    let s = segs.max(24);
-    let hz = depth * 0.5;
-    let mid_r = f32::midpoint(outer_r, inner_r);
-    let dr = (outer_r - inner_r).max(0.02);
-    // 12-point stepped aerospace bearing flange profile (r, z, ao)
-    let prof: [(f32, f32, f32); 12] = [
-        (inner_r, hz * 0.45, 0.35),
-        (inner_r + dr * 0.14, hz * 0.88, 0.92),
-        (mid_r - dr * 0.12, hz * 0.88, 0.96),
-        (mid_r - dr * 0.04, hz * 0.52, 0.24), // dark recessed bearing groove
-        (mid_r + dr * 0.12, hz * 0.52, 0.24),
-        (mid_r + dr * 0.20, hz, 1.0), // raised machined outer flange
-        (outer_r - dr * 0.12, hz, 1.0),
-        (outer_r, hz * 0.65, 0.92),
-        (outer_r, -hz * 0.72, 0.72),
-        (outer_r - dr * 0.15, -hz, 0.55),
-        (inner_r + dr * 0.15, -hz, 0.40),
-        (inner_r, -hz * 0.65, 0.32),
-    ];
-    let mut rings = Vec::with_capacity(s + 1);
-    for i in 0..=s {
-        let u = i as f32 / s as f32;
-        let a = u * TAU;
-        let (sa, ca) = a.sin_cos();
-        let mut ring = Vec::with_capacity(prof.len());
-        for (k, &(r, z, ao)) in prof.iter().enumerate() {
-            let p = Vec3::new(ca * r, sa * r, z);
-            let nr = (r - mid_r) / (dr * 0.5).max(1.0e-4);
-            let n = Vec3::new(ca * nr, sa * nr, z / hz.max(1.0e-4)).normalize();
-            ring.push(m.push_vert_ao(p, n, Vec2::new(u, k as f32 / prof.len() as f32), ao));
-        }
-        rings.push(ring);
-    }
-    for i in 0..s {
-        let (Some(ra), Some(rb)) = (rings.get(i), rings.get(i + 1)) else {
-            continue;
-        };
-        for k in 0..prof.len() {
-            let kn = (k + 1) % prof.len();
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (ra.get(k), ra.get(kn), rb.get(k), rb.get(kn))
-            {
-                m.push_quad(a0, b0, b1, a1);
-            }
-        }
-    }
-    // 6 recessed micro-fastener studs seated around the outer flange
-    let stud_r = dr * 0.11;
-    let stud_orbit = mid_r + dr * 0.30;
-    for b_idx in 0..6 {
-        let ang = (b_idx as f32 + 0.5) / 6.0 * TAU;
-        let cx = ang.cos() * stud_orbit;
-        let cy = ang.sin() * stud_orbit;
-        let top_c = m.push_vert_ao(
-            Vec3::new(cx, cy, hz + stud_r * 0.55),
-            Vec3::new(0.0, 0.0, 1.0),
-            Vec2::new(0.5, 0.5),
-            0.95,
-        );
-        let mut top_ring = Vec::with_capacity(8);
-        let mut base_ring = Vec::with_capacity(8);
-        for k in 0..8 {
-            let ka = k as f32 / 8.0 * TAU;
-            let (sk, ck) = ka.sin_cos();
-            let nr = Vec3::new(ck, sk, 0.25).normalize();
-            top_ring.push(m.push_vert_ao(
-                Vec3::new(
-                    cx + ck * stud_r * 0.8,
-                    cy + sk * stud_r * 0.8,
-                    hz + stud_r * 0.5,
-                ),
-                nr,
-                Vec2::new(0.5, 0.5),
-                0.90,
-            ));
-            base_ring.push(m.push_vert_ao(
-                Vec3::new(cx + ck * stud_r, cy + sk * stud_r, hz * 0.92),
-                Vec3::new(ck, sk, 0.0),
-                Vec2::new(0.5, 0.5),
-                0.30,
-            ));
-        }
-        for k in 0..8 {
-            let kn = (k + 1) % 8;
-            if let (Some(&t0), Some(&t1), Some(&b0), Some(&b1)) = (
-                top_ring.get(k),
-                top_ring.get(kn),
-                base_ring.get(k),
-                base_ring.get(kn),
-            ) {
-                m.push_tri(top_c, t0, t1);
-                m.push_quad(b0, b1, t1, t0);
-            }
-        }
-    }
-    m
-}
-
-/// Multi-tier brilliant-cut faceted crystal diamond (floats inside the opened Vault Orb!).
-#[must_use]
-pub fn crystal_shard(radius: f32, height: f32, sides: usize) -> MeshData {
-    let mut m = MeshData::default();
-    let s = sides.max(6);
-    let top = Vec3::new(0.0, height * 0.54, 0.0);
-    let crown_y = height * 0.28;
-    let girdle_y = height * 0.06;
-    let pav_y = -height * 0.22;
-    let bot = Vec3::new(0.0, -height * 0.50, 0.0);
-
-    let ring_pt = |i: usize, phase: f32, rad: f32, y: f32| -> Vec3 {
-        let a = (i as f32 + phase) / s as f32 * TAU;
-        Vec3::new(a.cos() * rad, y, a.sin() * rad)
-    };
-    let push_flat_tri = |m: &mut MeshData, a: Vec3, b: Vec3, c: Vec3| {
-        let n = (b - a).cross(c - a).normalize();
-        let ia = m.push_vert(a, n, Vec2::new(0.5, 1.0));
-        let ib = m.push_vert(b, n, Vec2::new(0.0, 0.5));
-        let ic = m.push_vert(c, n, Vec2::new(1.0, 0.5));
-        m.push_tri(ia, ib, ic);
-    };
-
-    for i in 0..s {
-        let j = (i + 1) % s;
-        let c0 = ring_pt(i, 0.0, radius * 0.62, crown_y);
-        let c1 = ring_pt(j, 0.0, radius * 0.62, crown_y);
-        let g0 = ring_pt(i, 0.5, radius, girdle_y);
-        let g_prev = ring_pt((i + s - 1) % s, 0.5, radius, girdle_y);
-        let p0 = ring_pt(i, 0.0, radius * 0.56, pav_y);
-        let p1 = ring_pt(j, 0.0, radius * 0.56, pav_y);
-
-        // Top star facets
-        push_flat_tri(&mut m, top, c1, c0);
-        // Upper crown kite facets
-        push_flat_tri(&mut m, c0, c1, g0);
-        push_flat_tri(&mut m, c0, g0, g_prev);
-        // Lower girdle -> pavilion facets
-        push_flat_tri(&mut m, g0, p1, p0);
-        push_flat_tri(&mut m, g_prev, g0, p0);
-        // Deep pavilion apex facets
-        push_flat_tri(&mut m, bot, p0, p1);
-    }
-    m
-}
-
-/// Multi-step precision-machined SSH server chassis puck (aligned along Y axis) with baked groove AO.
-#[must_use]
-pub fn ssh_server_puck(radius: f32, height: f32, segs: usize) -> MeshData {
-    let mut m = MeshData::default();
-    let s = segs.max(24);
-    let hh = height * 0.5;
-    // Stepped precision aerospace puck profile (r, y, ao)
-    let profile: [(f32, f32, f32); 13] = [
-        (0.0, -hh, 0.35),
-        (radius * 0.80, -hh, 0.42),
-        (radius * 0.88, -hh * 0.85, 0.68),
-        (radius, -hh * 0.56, 0.88),
-        (radius, -hh * 0.16, 0.90),
-        (radius * 0.91, -hh * 0.04, 0.28), // deep dark recessed equatorial LED channel
-        (radius * 0.91, hh * 0.04, 0.28),
-        (radius, hh * 0.16, 0.94),
-        (radius, hh * 0.66, 0.98),
-        (radius * 0.91, hh * 0.94, 1.0),
-        (radius * 0.82, hh, 1.0),
-        (radius * 0.68, hh * 0.94, 0.62), // recessed luminous top diffuser seat
-        (0.0, hh * 0.94, 0.72),
-    ];
-    let mut rings = Vec::with_capacity(profile.len());
-    for (p_idx, &(r, y, ao)) in profile.iter().enumerate() {
-        let mut ring = Vec::with_capacity(s + 1);
-        let v = p_idx as f32 / (profile.len() - 1) as f32;
-        for i in 0..=s {
-            let u = i as f32 / s as f32;
-            let a = u * TAU;
-            let (sa, ca) = a.sin_cos();
-            let p = Vec3::new(ca * r, y, sa * r);
-            let n = if p_idx == 0 {
-                Vec3::new(0.0, -1.0, 0.0)
-            } else if p_idx >= profile.len() - 2 {
-                Vec3::new(0.0, 1.0, 0.0)
-            } else {
-                let ny = match p_idx {
-                    1 | 2 => -0.58,
-                    9 | 10 => 0.62,
-                    _ => 0.0,
-                };
-                Vec3::new(ca, ny, sa).normalize()
-            };
-            ring.push(m.push_vert_ao(p, n, Vec2::new(u, v), ao));
-        }
-        rings.push(ring);
-    }
-    for r in 0..rings.len() - 1 {
-        let (Some(ra), Some(rb)) = (rings.get(r), rings.get(r + 1)) else {
-            continue;
-        };
-        for i in 0..s {
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (ra.get(i), ra.get(i + 1), rb.get(i), rb.get(i + 1))
-            {
-                m.push_quad(a0, b0, b1, a1);
-            }
-        }
-    }
-    m
-}
-
-/// Smooth chamfered cylinder/puck aligned along Y (used for lids, pivot bolts, micro-collars).
-#[must_use]
-pub fn chamfer_cylinder(radius: f32, height: f32, bevel: f32, segs: usize) -> MeshData {
-    let mut m = MeshData::default();
-    let s = segs.max(12);
-    let hh = height * 0.5;
-    let b = bevel.min(hh * 0.45).min(radius * 0.35);
-    let profile = [
-        (0.0, -hh),
-        (radius - b, -hh),
-        (radius, -hh + b),
-        (radius, hh - b),
-        (radius - b, hh),
-        (0.0, hh),
-    ];
-    let mut rings = Vec::with_capacity(profile.len());
-    for (p_idx, &(r, y)) in profile.iter().enumerate() {
-        let mut ring = Vec::with_capacity(s + 1);
-        let v = p_idx as f32 / (profile.len() - 1) as f32;
-        for i in 0..=s {
-            let u = i as f32 / s as f32;
-            let a = u * TAU;
-            let (sa, ca) = a.sin_cos();
-            let p = Vec3::new(ca * r, y, sa * r);
-            let n = if p_idx == 0 {
-                Vec3::new(0.0, -1.0, 0.0)
-            } else if p_idx == profile.len() - 1 {
-                Vec3::new(0.0, 1.0, 0.0)
-            } else {
-                Vec3::new(
-                    ca,
-                    if p_idx == 1 || p_idx == 4 {
-                        y.signum() * 0.5
-                    } else {
-                        0.0
-                    },
-                    sa,
-                )
-                .normalize()
-            };
-            ring.push(m.push_vert(p, n, Vec2::new(u, v)));
-        }
-        rings.push(ring);
-    }
-    for r in 0..rings.len() - 1 {
-        let (Some(ra), Some(rb)) = (rings.get(r), rings.get(r + 1)) else {
-            continue;
-        };
-        for i in 0..s {
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (ra.get(i), ra.get(i + 1), rb.get(i), rb.get(i + 1))
-            {
-                m.push_quad(a0, b0, b1, a1);
-            }
-        }
-    }
-    m
-}
-
 /// High-resolution smooth UV sphere (used for optical capsule domes, glass bubbles, photon beads).
 #[must_use]
 pub fn sphere(radius: f32, segs_u: usize, segs_v: usize) -> MeshData {
@@ -1295,40 +642,6 @@ pub fn sphere(radius: f32, segs_u: usize, segs_v: usize) -> MeshData {
             let d = (iv + 1) * stride + iu;
             m.push_quad(a, b, c, d);
         }
-    }
-    m
-}
-
-/// Vertical open cylindrical glass collar / graduated countdown crown (sits cleanly atop the
-/// Critical Quarantine Capsule, with `uv.x = 0.5` facing directly toward the camera +Z!).
-#[must_use]
-pub fn open_cylinder_crown(radius: f32, height: f32, segs: usize) -> MeshData {
-    let mut m = MeshData::default();
-    let s = segs.max(32);
-    let hh = height * 0.5;
-    for iu in 0..=s {
-        let u = iu as f32 / s as f32;
-        // Center u = 0.5 at +Z (facing camera), wrap smoothly around -Z behind
-        let theta = (u - 0.5) * TAU + FRAC_PI_2;
-        let (st, ct) = theta.sin_cos();
-        let n = Vec3::new(ct, 0.0, st);
-        m.push_vert(
-            Vec3::new(ct * radius, hh, st * radius),
-            n,
-            Vec2::new(u, 0.0),
-        );
-        m.push_vert(
-            Vec3::new(ct * radius, -hh, st * radius),
-            n,
-            Vec2::new(u, 1.0),
-        );
-    }
-    for iu in 0..s as u32 {
-        let t0 = iu * 2;
-        let b0 = t0 + 1;
-        let t1 = t0 + 2;
-        let b1 = t0 + 3;
-        m.push_quad(t0, b0, b1, t1);
     }
     m
 }
@@ -1443,394 +756,95 @@ pub fn bezier_tube(
     m
 }
 
-/// Precision-machined chamfered C-clamp jaw arc (unit-normalized around `radius`, with heavy
-/// 10-point stepped aerospace profile & baked recessed channel AO).
-#[must_use]
-pub fn jaw_clamp_arc(radius: f32, width: f32, thickness: f32, sweep: f32, segs: usize) -> MeshData {
-    let mut m = MeshData::default();
-    let s = segs.max(32);
-    let ht = thickness * 0.5;
-    let hw = width * 0.5;
-    let c = 0.76_f32;
-    // Stepped I-channel aerospace profile: (radial_offset, z_offset, ao)
-    let profile: [(f32, f32, f32); 10] = [
-        (-ht * c, -hw, 0.55),
-        (ht * c, -hw, 0.72),
-        (ht, -hw * c, 0.90),
-        (ht, hw * c, 1.0),
-        (ht * c, hw, 1.0),
-        (-ht * 0.35, hw, 0.96),
-        (-ht * 0.80, hw * 0.80, 0.85),
-        (-ht, hw * 0.45, 0.42), // recessed dark inner side bevel
-        (-ht, -hw * 0.45, 0.35),
-        (-ht * 0.80, -hw * 0.80, 0.45),
-    ];
-    let mut rings = Vec::with_capacity(s + 1);
-    for i in 0..=s {
-        let u = i as f32 / s as f32;
-        let a = (u - 0.5) * sweep;
-        let (sa, ca) = a.sin_cos();
-        // Slight sculptural taper toward mid-span + thicker shoulder reinforcement near ends
-        let end_boost = 1.0 + 0.14 * ((u * 2.0 - 1.0).powi(4));
-        let mut ring = Vec::with_capacity(profile.len());
-        for (k, &(dr, dz, ao)) in profile.iter().enumerate() {
-            let r = radius + dr * end_boost;
-            let p = Vec3::new(ca * r, sa * r, dz * end_boost);
-            let nr = dr / ht.max(1.0e-4);
-            let nz = dz / hw.max(1.0e-4);
-            let n = Vec3::new(ca * nr, sa * nr, nz).normalize();
-            ring.push(m.push_vert_ao(p, n, Vec2::new(u, k as f32 / profile.len() as f32), ao));
-        }
-        rings.push(ring);
-    }
-    for i in 0..s {
-        let (Some(ra), Some(rb)) = (rings.get(i), rings.get(i + 1)) else {
-            continue;
-        };
-        for k in 0..profile.len() {
-            let kn = (k + 1) % profile.len();
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (ra.get(k), ra.get(kn), rb.get(k), rb.get(kn))
-            {
-                m.push_quad(a0, b0, b1, a1);
-            }
-        }
-    }
-    // Clean beveled end caps
-    for (ring_opt, flip) in [(rings.first(), true), (rings.last(), false)] {
-        let Some(ring) = ring_opt else { continue };
-        let end_a = if flip { -0.5 * sweep } else { 0.5 * sweep };
-        let (sa, ca) = end_a.sin_cos();
-        let cap_n = if flip {
-            Vec3::new(sa, -ca, 0.0)
-        } else {
-            Vec3::new(-sa, ca, 0.0)
-        };
-        let center = m.push_vert_ao(
-            Vec3::new(ca * radius, sa * radius, 0.0),
-            cap_n,
-            Vec2::new(0.5, 0.5),
-            0.85,
-        );
-        for k in 0..profile.len() {
-            let kn = (k + 1) % profile.len();
-            if let (Some(&va), Some(&vb)) = (ring.get(k), ring.get(kn)) {
-                if flip {
-                    m.push_tri(center, vb, va);
-                } else {
-                    m.push_tri(center, va, vb);
-                }
-            }
-        }
-    }
-    m
-}
-
-/// Sculpted telescopic machined hydraulic clamping strut extending along +X from `0..length`.
-/// Features a stepped piston waist, chamfered clevis end, and baked joint AO.
-#[must_use]
-pub fn jaw_strut_arm(length: f32, width: f32, depth: f32) -> MeshData {
-    let mut m = MeshData::default();
-    let hw = width * 0.5;
-    let hd = depth * 0.5;
-    let c = 0.74_f32;
-    let prof: [(f32, f32); 8] = [
-        (-hw * c, -hd),
-        (hw * c, -hd),
-        (hw, -hd * c),
-        (hw, hd * c),
-        (hw * c, hd),
-        (-hw * c, hd),
-        (-hw, hd * c),
-        (-hw, -hd * c),
-    ];
-    // Stepped aerospace piston linkage: collar -> recessed neck -> flared outer clevis
-    let x_stops: [(f32, f32, f32); 7] = [
-        (0.0, 0.96, 0.38),
-        (length * 0.14, 1.05, 0.92),
-        (length * 0.24, 0.76, 0.34), // dark recessed hydraulic neck
-        (length * 0.56, 0.76, 0.85),
-        (length * 0.66, 1.08, 0.98), // stepped outer sleeve
-        (length * 0.92, 1.12, 1.0),
-        (length, 0.98, 0.80),
-    ];
-    let mut rings = Vec::with_capacity(x_stops.len());
-    for (s_idx, &(x, sc, ao)) in x_stops.iter().enumerate() {
-        let mut ring = Vec::with_capacity(8);
-        let u = s_idx as f32 / (x_stops.len() - 1) as f32;
-        for (k, &(dy, dz)) in prof.iter().enumerate() {
-            let p = Vec3::new(x, dy * sc, dz * sc);
-            let n = Vec3::new(0.0, dy / hw.max(1.0e-4), dz / hd.max(1.0e-4)).normalize();
-            ring.push(m.push_vert_ao(p, n, Vec2::new(u, k as f32 / 8.0), ao));
-        }
-        rings.push(ring);
-    }
-    for s in 0..rings.len() - 1 {
-        let (Some(ra), Some(rb)) = (rings.get(s), rings.get(s + 1)) else {
-            continue;
-        };
-        for k in 0..8 {
-            let kn = (k + 1) % 8;
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (ra.get(k), ra.get(kn), rb.get(k), rb.get(kn))
-            {
-                m.push_quad(a0, b0, b1, a1);
-            }
-        }
-    }
-    if let Some(first) = rings.first() {
-        let c0 = m.push_vert_ao(
-            Vec3::ZERO,
-            Vec3::new(-1.0, 0.0, 0.0),
-            Vec2::new(0.5, 0.5),
-            0.35,
-        );
-        for k in 0..8 {
-            let kn = (k + 1) % 8;
-            if let (Some(&va), Some(&vb)) = (first.get(k), first.get(kn)) {
-                m.push_tri(c0, vb, va);
-            }
-        }
-    }
-    if let Some(last) = rings.last() {
-        let c1 = m.push_vert_ao(
-            Vec3::new(length, 0.0, 0.0),
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec2::new(0.5, 0.5),
-            0.85,
-        );
-        for k in 0..8 {
-            let kn = (k + 1) % 8;
-            if let (Some(&va), Some(&vb)) = (last.get(k), last.get(kn)) {
-                m.push_tri(c1, va, vb);
-            }
-        }
-    }
-    m
-}
-
-/// Heavy chamfered aerospace clevis terminal shoulder block capping the 4 ends of the C-clamp rails.
-#[must_use]
-pub fn jaw_shoulder_block(length: f32, width: f32, depth: f32) -> MeshData {
-    let mut m = MeshData::default();
-    let hl = length * 0.5;
-    let hw = width * 0.5;
-    let hd = depth * 0.5;
-    let b = 0.78_f32;
-    let prof: [(f32, f32); 8] = [
-        (-hw * b, -hd),
-        (hw * b, -hd),
-        (hw, -hd * b),
-        (hw, hd * b),
-        (hw * b, hd),
-        (-hw * b, hd),
-        (-hw, hd * b),
-        (-hw, -hd * b),
-    ];
-    let stops: [(f32, f32, f32); 5] = [
-        (-hl, 0.80, 0.65),
-        (-hl * 0.82, 1.0, 0.96),
-        (0.0, 1.02, 1.0),
-        (hl * 0.82, 0.98, 0.98),
-        (hl, 0.78, 0.88),
-    ];
-    let mut rings = Vec::with_capacity(stops.len());
-    for (idx, &(x, sc, ao)) in stops.iter().enumerate() {
-        let mut ring = Vec::with_capacity(8);
-        let u = idx as f32 / (stops.len() - 1) as f32;
-        for (k, &(dy, dz)) in prof.iter().enumerate() {
-            let p = Vec3::new(x, dy * sc, dz * sc);
-            let n = Vec3::new(0.0, dy / hw.max(1.0e-4), dz / hd.max(1.0e-4)).normalize();
-            ring.push(m.push_vert_ao(p, n, Vec2::new(u, k as f32 / 8.0), ao));
-        }
-        rings.push(ring);
-    }
-    for s in 0..rings.len() - 1 {
-        let (Some(ra), Some(rb)) = (rings.get(s), rings.get(s + 1)) else {
-            continue;
-        };
-        for k in 0..8 {
-            let kn = (k + 1) % 8;
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (ra.get(k), ra.get(kn), rb.get(k), rb.get(kn))
-            {
-                m.push_quad(a0, b0, b1, a1);
-            }
-        }
-    }
-    if let Some(first) = rings.first() {
-        let c0 = m.push_vert_ao(
-            Vec3::new(-hl, 0.0, 0.0),
-            Vec3::new(-1.0, 0.0, 0.0),
-            Vec2::new(0.5, 0.5),
-            0.70,
-        );
-        for k in 0..8 {
-            let kn = (k + 1) % 8;
-            if let (Some(&va), Some(&vb)) = (first.get(k), first.get(kn)) {
-                m.push_tri(c0, vb, va);
-            }
-        }
-    }
-    if let Some(last) = rings.last() {
-        let c1 = m.push_vert_ao(
-            Vec3::new(hl, 0.0, 0.0),
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec2::new(0.5, 0.5),
-            0.95,
-        );
-        for k in 0..8 {
-            let kn = (k + 1) % 8;
-            if let (Some(&va), Some(&vb)) = (last.get(k), last.get(kn)) {
-                m.push_tri(c1, va, vb);
-            }
-        }
-    }
-    m
-}
-
-/// Multi-stage recessed circular bolt housing seated on the glass capsule (aligned along Y).
-#[must_use]
-pub fn bolt_socket_housing(radius: f32, height: f32, segs: usize) -> MeshData {
-    let mut m = MeshData::default();
-    let s = segs.max(24);
-    let hh = height * 0.5;
-    // Outer seat flange -> raised bevel rim -> deep dark countersunk well -> raised inner hex pin
-    let profile: [(f32, f32, f32); 12] = [
-        (0.0, -hh, 0.22),
-        (radius * 1.12, -hh, 0.25),
-        (radius * 1.05, -hh * 0.55, 0.65),
-        (radius * 0.96, hh * 0.45, 0.95),
-        (radius * 0.84, hh * 0.82, 1.0),
-        (radius * 0.68, hh * 0.82, 0.90),
-        (radius * 0.62, hh * 0.15, 0.18), // deep dark countersunk collar well
-        (radius * 0.44, hh * 0.15, 0.18),
-        (radius * 0.42, hh * 0.95, 0.96), // inner stepped machined bolt head
-        (radius * 0.28, hh, 1.0),
-        (radius * 0.16, hh * 0.60, 0.20), // central hex socket recess
-        (0.0, hh * 0.60, 0.18),
-    ];
-    let mut rings = Vec::with_capacity(profile.len());
-    for (p_idx, &(r, y, ao)) in profile.iter().enumerate() {
-        let mut ring = Vec::with_capacity(s + 1);
-        let v = p_idx as f32 / (profile.len() - 1) as f32;
-        for i in 0..=s {
-            let u = i as f32 / s as f32;
-            let a = u * TAU;
-            let (sa, ca) = a.sin_cos();
-            let p = Vec3::new(ca * r, y, sa * r);
-            let n = if p_idx == 0 {
-                Vec3::new(0.0, -1.0, 0.0)
-            } else if p_idx == 4 || p_idx == 5 || p_idx == 9 || p_idx >= 10 {
-                Vec3::new(0.0, 1.0, 0.0)
-            } else if p_idx == 6 || p_idx == 7 {
-                Vec3::new(-ca * 0.6, 0.8, -sa * 0.6).normalize()
-            } else {
-                Vec3::new(ca, 0.25, sa).normalize()
-            };
-            ring.push(m.push_vert_ao(p, n, Vec2::new(u, v), ao));
-        }
-        rings.push(ring);
-    }
-    for r in 0..rings.len() - 1 {
-        let (Some(ra), Some(rb)) = (rings.get(r), rings.get(r + 1)) else {
-            continue;
-        };
-        for i in 0..s {
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (ra.get(i), ra.get(i + 1), rb.get(i), rb.get(i + 1))
-            {
-                m.push_quad(a0, b0, b1, a1);
-            }
-        }
-    }
-    m
-}
-
 /// Real 3D architectural rotunda chamber: lower curved plinth, smooth recessed curved gallery bays,
 /// overhanging upper circular balcony, and visible stepped overhead circular skylight oculus.
 #[must_use]
 pub fn chamber_rotunda() -> MeshData {
-    let mut m = MeshData::default();
-    let segs = 96_usize;
-    // Revolution profile (radius, y, ao) carefully scaled so the stepped circular skylight oculus
-    // and both curved gallery tiers frame the camera viewport just like the validated concept!
-    let profile: [(f32, f32, f32); 22] = [
-        (9.35, -1.80, 0.34),  // floor contact cove
-        (9.45, -1.52, 0.64),  // lower plinth vertical face
-        (9.55, -1.16, 0.94),  // lower plinth top front bevel
-        (9.86, -1.06, 1.00),  // lower plinth bright catch-light ledge
-        (11.35, -1.04, 0.56), // recessed floor behind lower plinth
-        (11.45, -0.92, 0.42), // lower bay shadow groove
-        (11.45, 0.78, 0.64),  // main curved lower gallery wall
-        (11.30, 0.92, 0.26),  // deep shadow cove under upper balcony
-        (9.42, 0.96, 0.24),   // upper balcony underside overhang
-        (9.22, 1.06, 0.60),   // upper balcony lower chamfer
-        (9.20, 1.48, 0.92),   // upper balcony curved fascia
-        (9.38, 1.60, 1.00),   // upper balcony bright top catch-light lip
-        (10.65, 1.62, 0.64),  // upper balcony deck
-        (10.80, 1.72, 0.44),  // upper gallery base shadow
-        (10.80, 2.52, 0.66),  // upper gallery perimeter wall
-        (10.20, 2.68, 0.44),  // ceiling cove transition
-        (6.40, 2.86, 0.72),   // curved coffered ceiling outer ring
-        (4.35, 3.00, 0.88),   // outer oculus stepped architectural collar
-        (4.15, 3.18, 0.46),   // inner oculus vertical shadow reveal
-        (3.32, 3.24, 0.96),   // inner bright oculus bezel
-        (3.15, 3.52, 0.78),   // skylight shaft inner wall
-        (3.15, 3.95, 1.00),   // skylight shaft top
+    const SEGS: usize = 144;
+    // Depth and count of the shallow bays carved in the recessed walls
+    const BAY: f32 = 0.14;
+    const BAYS: f32 = 24.0;
+    // Revolution profile (radius, y, ambient occlusion, bays), scaled so that both curved galleries
+    // and the oculus frame the viewport
+    let profile: [(f32, f32, f32, bool); 32] = [
+        (9.30, -1.80, 0.34, false),
+        (9.40, -1.60, 0.62, false),
+        (9.46, -1.22, 0.92, false), // lower plinth
+        (9.54, -1.10, 1.00, false),
+        (9.72, -1.05, 1.00, false), // its lit ledge
+        (11.30, -1.04, 0.56, false),
+        (11.45, -0.92, 0.42, true),
+        (11.45, 0.78, 0.64, true), // main gallery wall
+        (11.30, 0.92, 0.26, false),
+        (9.52, 0.96, 0.24, false), // underside of the balcony
+        (9.40, 0.93, 0.70, false),
+        (9.28, 0.97, 0.80, false),
+        (9.20, 1.09, 0.90, false),
+        (9.20, 1.42, 0.94, false), // balcony fascia
+        (9.26, 1.54, 1.00, false),
+        (9.42, 1.60, 1.00, false),
+        (10.65, 1.62, 0.64, false),
+        (10.80, 1.72, 0.44, true),
+        (10.80, 2.52, 0.66, true), // upper gallery wall
+        (10.20, 2.68, 0.44, false),
+        (6.40, 2.86, 0.72, false), // coffered ceiling
+        (4.72, 2.98, 0.84, false),
+        (4.60, 2.92, 1.00, false), // outer lip of the oculus ring
+        (4.44, 2.92, 1.00, false),
+        (4.32, 3.00, 0.90, false),
+        (4.24, 3.12, 0.48, false),
+        (3.66, 3.17, 0.78, false), // its sloping face
+        (3.54, 3.13, 1.00, false),
+        (3.42, 3.15, 1.00, false), // inner lip
+        (3.34, 3.25, 0.86, false),
+        (3.30, 3.48, 0.52, false),
+        (3.30, 3.95, 0.40, false),
     ];
-
-    let mut rings = Vec::with_capacity(profile.len());
-    for (p_idx, &(r, y, ao)) in profile.iter().enumerate() {
-        let mut ring = Vec::with_capacity(segs + 1);
-        let v = p_idx as f32 / (profile.len() - 1) as f32;
-        let (r_prev, y_prev, _) = profile
-            .get(p_idx.saturating_sub(1))
-            .copied()
-            .unwrap_or((r, y, ao));
-        let (r_next, y_next, _) = profile
-            .get((p_idx + 1).min(profile.len() - 1))
-            .copied()
-            .unwrap_or((r, y, ao));
-        let dr = r_next - r_prev;
-        let dy = y_next - y_prev;
-        let t_len = (dr * dr + dy * dy).sqrt().max(1.0e-4);
-        let nr = -dy / t_len;
-        let ny = dr / t_len;
-
-        for i in 0..=segs {
-            let u = i as f32 / segs as f32;
-            let a = u * TAU;
-            let (sa, ca) = a.sin_cos();
-            // Subtle smooth architectural bay modulation on the recessed walls (zero boxy pillars!)
-            let in_recess = (5..=7).contains(&p_idx) || (13..=15).contains(&p_idx);
-            let flute = if in_recess {
-                (a * 12.0).cos().powi(2) * 0.14
-            } else {
-                0.0
-            };
-            let r_eff = r - flute;
-            let ao_eff = if in_recess {
-                (ao - flute * 1.1).clamp(0.20, 1.0)
-            } else {
-                ao
-            };
-            let pos = Vec3::new(ca * r_eff, y, sa * r_eff);
-            let n = Vec3::new(ca * nr, ny, sa * nr).normalize();
-            ring.push(m.push_vert_ao(pos, n, Vec2::new(u * 4.0, v), ao_eff));
-        }
-        rings.push(ring);
-    }
-    for r in 0..rings.len() - 1 {
-        let (Some(ra), Some(rb)) = (rings.get(r), rings.get(r + 1)) else {
+    let facing = |a: &(f32, f32, f32, bool), b: &(f32, f32, f32, bool)| {
+        let (dr, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = dr.hypot(dy).max(1.0e-4);
+        (-dy / len, dr / len)
+    };
+    let span = (profile.len() - 1) as f32;
+    let mut m = MeshData::default();
+    for (k, pair) in profile.windows(2).enumerate() {
+        let [low, high] = pair else {
             continue;
         };
-        for i in 0..segs {
-            if let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-                (ra.get(i), ra.get(i + 1), rb.get(i), rb.get(i + 1))
-            {
-                m.push_quad(a0, a1, b1, b0);
+        let own = facing(low, high);
+        // Neighbouring faces share a normal along a gentle curve and keep their own past 25°
+        let joint = |other: Option<(f32, f32)>| match other {
+            Some(n) if own.0 * n.0 + own.1 * n.1 > 0.90 => (own.0 + n.0, own.1 + n.1),
+            _ => own,
+        };
+        let before = k.checked_sub(1).and_then(|j| profile.get(j));
+        let after = profile.get(k + 2);
+        let n_low = joint(before.map(|p| facing(p, low)));
+        let n_high = joint(after.map(|p| facing(high, p)));
+        let mut prev: Option<(u32, u32)> = None;
+        for i in 0..=SEGS {
+            let u = i as f32 / SEGS as f32;
+            let (sa, ca) = (u * TAU).sin_cos();
+            let wave = (u * TAU * BAYS * 0.5).cos().powi(2);
+            let lean = BAY * 0.5 * BAYS * (u * TAU * BAYS).sin();
+            let mut put = |p: &(f32, f32, f32, bool), n: (f32, f32), v: f32| {
+                let (r, ao, turn) = if p.3 {
+                    let ao = (p.2 - wave * BAY * 1.1).clamp(0.20, 1.0);
+                    (p.0 - wave * BAY, ao, lean / p.0 * n.0.abs())
+                } else {
+                    (p.0, p.2, 0.0)
+                };
+                // The bays also turn the wall sideways, which is what makes them readable
+                let normal = Vec3::new(ca * n.0 - sa * turn, n.1, sa * n.0 + ca * turn);
+                let uv = Vec2::new(u * 4.0, v / span);
+                m.push_vert_ao(Vec3::new(ca * r, p.1, sa * r), normal, uv, ao)
+            };
+            let a = put(low, n_low, k as f32);
+            let b = put(high, n_high, k as f32 + 1.0);
+            if let Some((pa, pb)) = prev {
+                m.push_quad(pa, a, b, pb);
             }
+            prev = Some((a, b));
         }
     }
     m
@@ -1957,7 +971,7 @@ pub fn left_sweep_ribbon(segs: usize) -> MeshData {
     let p1 = Vec3::new(-4.55, 0.56, -0.78);
     let p2 = Vec3::new(-4.72, -0.52, 0.25);
     let p3 = Vec3::new(-3.55, -1.10, 0.20);
-    let ribbon_h = 0.68_f32;
+    let ribbon_h = 0.50_f32;
     for i in 0..=s {
         let u = i as f32 / s as f32;
         let c = cubic_bezier(p0, p1, p2, p3, u);
@@ -1991,7 +1005,7 @@ pub fn left_sweep_rail(side_sign: f32, tube_r: f32, segs: usize) -> MeshData {
     let p1 = Vec3::new(-4.55, 0.56, -0.78);
     let p2 = Vec3::new(-4.72, -0.52, 0.25);
     let p3 = Vec3::new(-3.55, -1.10, 0.20);
-    let ribbon_h = 0.68_f32;
+    let ribbon_h = 0.50_f32;
     for iu in 0..=s {
         let u = iu as f32 / s as f32;
         let h_u = ribbon_h * (0.68 + 0.32 * (u * PI).sin());
@@ -2020,12 +1034,6 @@ pub fn left_sweep_rail(side_sign: f32, tube_r: f32, segs: usize) -> MeshData {
         }
     }
     m
-}
-
-/// Recessed dark anodized mechanical rib liner fitting inside each Vault petal.
-#[must_use]
-pub fn vault_petal_liner(outer_r: f32, half_arc_u: f32, half_arc_v: f32) -> MeshData {
-    vault_petal(outer_r, 0.042, half_arc_u * 0.88, half_arc_v * 0.88)
 }
 
 /// Thick upright or tilted luminous gauge arc (e.g. `60s` indicator ring around `dev` SSH node).

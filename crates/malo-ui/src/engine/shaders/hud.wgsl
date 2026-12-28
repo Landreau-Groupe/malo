@@ -4,7 +4,7 @@
 // with double specular bevel rims, inner thickness shadows, and seamless 3D capsule fusion.
 
 struct HudUniform {
-    viewport: vec4<f32>, // xy = physical width, height; z = encode_srgb (0 or 1); w = time
+    viewport: vec4<f32>, // xy = physical width, height; z = encode_srgb (0 or 1); w = floating window (0 or 1)
 };
 
 @group(0) @binding(0)
@@ -19,10 +19,10 @@ var backdrop_tex: texture_2d<f32>;
 // Per-instance record (80 bytes aligned cleanly for WGSL).
 struct Inst {
     @location(0) rect: vec4<f32>,        // x, y, w, h (physical px)
-    @location(1) uv_rect: vec4<f32>,     // glyphs: u0,v0,u1,v1 | glass(0): frost, refract, grain, recess | lens(5): zenith, flank_coral, rim, vignette
+    @location(1) uv_rect: vec4<f32>,     // glyphs: u0,v0,u1,v1 | pills(0,2,3): frost, refract, bend, recess | lens(5): zenith, flank_coral, rim, vignette
     @location(2) fill: vec4<f32>,        // sRGB rgba fill (or glyph color)
     @location(3) border: vec4<f32>,      // sRGB rgba border/rim (or bottom color for kind 3)
-    @location(4) params: vec4<f32>,      // x = radius, y = border_width, z = kind, w = extra
+    @location(4) params: vec4<f32>,      // x = radius (glyphs: slope of the line), y = border_width (lens: bolt shift), z = kind, w = extra
 };
 // kind:
 //   0 = rounded glass/frosted SDF rect (uv_rect.x > 0 activates real blurred 3D backdrop sampling!)
@@ -55,6 +55,16 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
+// A floating window has no backdrop of its own: every colour must stay below its alpha, and panels
+// must stay dense enough to read over a white page as well as over a dark editor.
+fn is_floating() -> bool {
+    return hud.viewport.w > 0.5;
+}
+
+fn max3(c: vec3<f32>) -> f32 {
+    return max(c.r, max(c.g, c.b));
+}
+
 fn encode_out_linear(lin: vec3<f32>) -> vec3<f32> {
     let clamped = clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0));
     return select(clamped, linear_to_srgb(clamped), hud.viewport.z > 0.5);
@@ -72,6 +82,13 @@ fn sdf_round_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+// Centre line of a curved pill: how far it rises at x from its middle. bend is the rise of the
+// outer end, its sign telling which end that is; two neighbours of opposite signs draw one arc.
+fn arc_rise(x: f32, half_w: f32, bend: f32) -> f32 {
+    let k = abs(bend) / max(3.16 * half_w * half_w, 1.0);
+    return k * x * (x + 2.16 * half_w * sign(bend));
+}
+
 fn hash_grain(p: vec2<f32>) -> f32 {
     let h = dot(p, vec2<f32>(127.1, 311.7));
     return fract(sin(h) * 43758.5453) - 0.5;
@@ -84,8 +101,16 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
     );
     let c = corners[vi];
-    let pad = select(0.0, inst.params.w + 2.0, inst.params.z > 1.5 && inst.params.z < 2.5);
-    let p_px = inst.rect.xy - vec2<f32>(pad) + c * (inst.rect.zw + vec2<f32>(pad * 2.0));
+    let kind = inst.params.z;
+    let is_glyph = kind > 0.5 && kind < 1.5;
+    let is_shadow = kind > 1.5 && kind < 2.5;
+    // Room for the blur of shadows and for the raised end of curved pills
+    let bend = select(0.0, abs(inst.uv_rect.z), !is_glyph && kind < 3.5);
+    let pad = select(0.0, inst.params.w + 2.0, is_shadow) + select(0.0, bend + 1.0, bend > 0.01);
+    // The letters of a curved label lean along its line
+    let lean = select(0.0, inst.params.x * (0.5 - c.x) * inst.rect.z, is_glyph);
+    let p_px = inst.rect.xy - vec2<f32>(pad) + c * (inst.rect.zw + vec2<f32>(pad * 2.0))
+        + vec2<f32>(0.0, lean);
     let ndc = vec2<f32>(
         (p_px.x / hud.viewport.x) * 2.0 - 1.0,
         1.0 - (p_px.y / hud.viewport.y) * 2.0,
@@ -108,7 +133,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // Kind 1: Crisp glyph from atlas
     if kind > 0.5 && kind < 1.5 {
-        let cov = textureSample(atlas_tex, atlas_samp, in.uv).r;
+        // Light ink on dark glass looks thinner than it is: lift it slightly, leave dark ink alone
+        let ink = dot(in.fill.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let lift = mix(1.0, 0.84, smoothstep(0.25, 0.65, ink));
+        let cov = pow(textureSample(atlas_tex, atlas_samp, in.uv).r, lift);
         let alpha = in.fill.a * cov;
         if alpha <= 0.002 {
             discard;
@@ -118,7 +146,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let half_s = in.size_px * 0.5;
-    let p = in.local_px - half_s;
+    var p = in.local_px - half_s;
+    if kind < 3.5 {
+        p.y += arc_rise(p.x, half_s.x, in.glass_opts.z);
+    }
     let rad = min(in.params.x, min(half_s.x, half_s.y));
 
     // Kind 2: Soft outer shadow / backlit glow
@@ -175,8 +206,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Soft curved bottom bounce crescent along the bottom rim of the sphere
         let bot_bounce = exp(-pow((rr - 0.955) * 26.0, 2.0)) * smoothstep(0.45, 0.94, pn.y) * 0.50;
 
-        // 4. Mask out the 4 corner metallic bolt sockets (at ±41°, ±139°, r ≈ 0.86) so real 3D metal stays 100% crisp!
-        let bolt_x = 0.648;
+        // 4. Mask out the 4 corner metallic bolt sockets (at ±41°, ±139°, r ≈ 0.86) so real 3D metal
+        // stays 100% crisp; they slide outwards with the jaws once the target is acknowledged
+        let bolt_x = 0.648 + in.params.y;
         let bolt_y = 0.564;
         let db = min(
             min(length(pn - vec2<f32>(bolt_x, bolt_y)), length(pn - vec2<f32>(-bolt_x, bolt_y))),
@@ -202,7 +234,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             0.0,
             0.72,
         );
-        return vec4<f32>(light_add * circle_cov, spec_a * circle_cov);
+        // Light added over the desktop has to bring its own coverage, or it would not be premultiplied.
+        let lens_a = select(spec_a, clamp(max(spec_a, max3(light_add)), 0.0, 1.0), is_floating());
+        return vec4<f32>(light_add * circle_cov, lens_a * circle_cov);
     }
 
     // Kind 4: Circular progress arc / ring
@@ -230,7 +264,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let y_norm = clamp(in.local_px.y / max(in.size_px.y, 1.0), 0.0, 1.0);
+    let y_norm = clamp((p.y + half_s.y) / max(in.size_px.y, 1.0), 0.0, 1.0);
     let x_norm = clamp(in.local_px.x / max(in.size_px.x, 1.0), 0.0, 1.0);
 
     // Kind 3: Sculpted 3D bevelled optical glass button OR chrome studio-horizon watch-crown knob!
@@ -279,7 +313,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Kind 0: Rounded glass/frosted panel
     let frost_mix = clamp(in.glass_opts.x, 0.0, 1.0);
     let refract_amt = in.glass_opts.y;
-    let grain_amt = in.glass_opts.z;
     let inner_recess = in.glass_opts.w;
 
     if frost_mix > 0.01 {
@@ -293,16 +326,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         // Tiny chromatic dispersion only right at the curved optical glass bevel edge
         let disp = dir_from_center * (edge_band * edge_band * refract_amt * 0.0026);
-        let bg_r = textureSample(backdrop_tex, atlas_samp, clamp(uv_b + disp, vec2<f32>(0.002), vec2<f32>(0.998))).r;
-        let bg_g = textureSample(backdrop_tex, atlas_samp, uv_b).g;
-        let bg_b = textureSample(backdrop_tex, atlas_samp, clamp(uv_b - disp, vec2<f32>(0.002), vec2<f32>(0.998))).b;
-        var glass_lin = vec3<f32>(bg_r, bg_g, bg_b);
+        let bg_r = textureSample(backdrop_tex, atlas_samp, clamp(uv_b + disp, vec2<f32>(0.002), vec2<f32>(0.998)));
+        let bg_g = textureSample(backdrop_tex, atlas_samp, uv_b);
+        let bg_b = textureSample(backdrop_tex, atlas_samp, clamp(uv_b - disp, vec2<f32>(0.002), vec2<f32>(0.998)));
+        // The backdrop is premultiplied (alpha is 1.0 everywhere in an opaque window).
+        var glass_lin = vec3<f32>(
+            bg_r.r / max(bg_r.a, 0.02),
+            bg_g.g / max(bg_g.a, 0.02),
+            bg_b.b / max(bg_b.a, 0.02),
+        );
 
         // Dampen extreme background highlights so white typography stays effortlessly legible
         glass_lin = glass_lin / (vec3<f32>(1.0) + glass_lin * 0.34);
 
         // Blend smoked slate-indigo glass body tint over the blurred backdrop (linear space)
         let tint_lin = srgb_to_linear(in.fill.rgb);
+        // Where nothing of the 3D scene lies behind the panel, only its own smoked tint is left.
+        glass_lin = mix(tint_lin, glass_lin, clamp(bg_g.a, 0.0, 1.0));
         var out_lin = mix(glass_lin, tint_lin, in.fill.a);
 
         // Overhead frosted skylight sheen + subtle vertical glass depth gradient
@@ -316,7 +356,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         out_lin += vec3<f32>(0.052, 0.078, 0.104) * inner_bevel * (0.42 + 0.58 * (1.0 - y_norm));
 
         // Ultra-fine frosted glass micro-grain (eliminates any subtle banding!)
-        out_lin += vec3<f32>(hash_grain(floor(in.pos.xy)) * grain_amt);
+        out_lin += vec3<f32>(hash_grain(floor(in.pos.xy)) * 0.008);
 
         // Double specular visionOS hairline rim (razor-sharp glacier top edge fading smoothly down!)
         let bw = in.params.y;
@@ -333,7 +373,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Soft radial feathering for seamless spherical capsule interior (inner_recess < -0.1!)
         // Keeps the 3D corner bolt housings at r ≈ 0.86..0.92 razor-sharp with ZERO flat sticker edge!
         var feather = 1.0;
+        var density = select(frost_mix, clamp(frost_mix, 0.90, 0.93), is_floating());
         if inner_recess < -0.1 {
+            // The glass shells of a floating capsule are already about 88 % opaque behind this disc.
+            density = select(frost_mix, 0.30, is_floating());
             let rn = length(p) / max(min(half_s.x, half_s.y), 1.0);
             feather = smoothstep(0.95, 0.72, rn);
             if feather <= 0.002 {
@@ -341,7 +384,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         }
 
-        let final_a = shape_cov * frost_mix * feather;
+        let final_a = shape_cov * density * feather;
         let encoded = encode_out_linear(out_lin);
         return vec4<f32>(encoded * final_a, final_a);
     }
@@ -351,12 +394,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var a_base = in.fill.a;
     let sheen_top = pow(clamp(1.0 - y_norm * 2.8, 0.0, 1.0), 2.0) * in.params.w;
     rgb_srgb += vec3<f32>(0.86, 0.95, 1.0) * sheen_top * 0.14;
-    // Recessed inner top shadow + crisp lower rim catch-light for carved switch rails & dark command troughs
+    // Carved troughs: a soft shadow falls from the upper lip and hugs its corners, a thin line of
+    // light rests on the lower lip. Both are measured in hairlines, whatever the height.
     if inner_recess > 0.01 {
-        let top_shadow = pow(clamp(1.0 - y_norm * 2.2, 0.0, 1.0), 1.9) * inner_recess;
-        let bot_lip = pow(clamp((y_norm - 0.72) / 0.28, 0.0, 1.0), 1.8) * inner_recess;
-        rgb_srgb *= 1.0 - 0.40 * top_shadow;
-        rgb_srgb += vec3<f32>(0.13, 0.18, 0.24) * bot_lip;
+        let depth = max(-d, 0.0) / max(in.params.y, 1.0);
+        let under_lip = exp(-depth / 3.4) * smoothstep(0.80, 0.0, y_norm) * inner_recess;
+        let low_lip = exp(-abs(depth - 1.6) / 0.9) * smoothstep(0.55, 1.0, y_norm) * inner_recess;
+        rgb_srgb *= 1.0 - 0.62 * under_lip;
+        rgb_srgb += vec3<f32>(0.10, 0.14, 0.19) * low_lip;
+        a_base = min(a_base + 0.22 * under_lip, 1.0);
     }
 
     let bw = in.params.y;

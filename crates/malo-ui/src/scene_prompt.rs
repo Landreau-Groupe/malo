@@ -37,6 +37,30 @@ const MAX_REASON_BYTES: usize = 512;
 const PROMPT_FOV_Y: f32 = 0.68;
 const PROMPT_CAM_Z: f32 = 6.6;
 
+/// Sideways travel of the clamp jaws once the target is acknowledged, in glass sphere radii.
+const CLAMP_OPEN_TRAVEL: f32 = 0.075;
+
+/// Soft shadow detaching a floating prompt from the desktop. It faces the camera, stays densest
+/// behind the object and dies out before the border of the window.
+fn desktop_shadow(center: Vec3, half_w: f32, half_h: f32) -> DrawCall {
+    const DEPTH: f32 = -1.2;
+    // Farther than the object, so scaled up to cover the size asked for on screen.
+    let k = (PROMPT_CAM_Z - DEPTH) / PROMPT_CAM_Z;
+    let m = Mat4::translate(Vec3::new(center.x * k, center.y * k, DEPTH))
+        .mul(Mat4::rotate_x(FRAC_PI_2))
+        .mul(Mat4::scale(Vec3::new(
+            half_w * 2.0 * k,
+            1.0,
+            half_h * 2.0 * k,
+        )));
+    DrawCall::ambient_shadow(m, 0.46)
+}
+
+/// Smoked density of the countdown crown: thicker when only the desktop lies behind it.
+fn crown_opacity(floating: bool) -> f32 {
+    if floating { 0.78 } else { 0.30 }
+}
+
 fn risk_badge_label(req: &ApprovalRequest) -> &'static str {
     match req.kind {
         ApprovalKind::ProdSshExec => "PROD — CRITIQUE",
@@ -170,6 +194,10 @@ pub struct ApprovalScene {
     pub tab_order: Vec<&'static str>,
     pub active_input: Option<&'static str>,
     pub last_clicked_cursor: Option<usize>,
+    /// Controls of the last frame: anywhere else, the pointer drags the window.
+    pub controls: Vec<(&'static str, Rect)>,
+    /// The prompt floats over the desktop, without a backdrop of its own.
+    pub floating: bool,
 }
 
 impl ApprovalScene {
@@ -192,6 +220,8 @@ impl ApprovalScene {
             tab_order: Vec::new(),
             active_input: None,
             last_clicked_cursor: None,
+            controls: Vec::new(),
+            floating: false,
         }
     }
 
@@ -296,19 +326,34 @@ impl ApprovalScene {
 
         let breath = (time_secs * 1.1).sin() * 0.010;
 
-        // Soft behind-capsule atmospheric energy pool
-        let pool_m = Mat4::translate(Vec3::new(center.x, center.y, -2.2))
-            .mul(Mat4::rotate_x(FRAC_PI_2))
-            .mul(Mat4::scale(Vec3::new(r_w * 3.0, 1.0, r_w * 3.0)));
-        draws.push(DrawCall::pool(
-            pool_m,
-            accent,
-            if self.is_critical { 0.34 } else { 0.24 },
-            0.30,
-        ));
+        if self.floating {
+            draws.push(desktop_shadow(
+                Vec3::new(center.x, center.y, 0.0),
+                (geom.radius_px * 1.62).min(geom.cx - 6.0) * px_w,
+                (geom.radius_px * 1.62).min(geom.cy.min(height - geom.cy) - 6.0) * px_w,
+            ));
+        } else {
+            // Soft behind-capsule atmospheric energy pool
+            let pool_m = Mat4::translate(Vec3::new(center.x, center.y, -2.2))
+                .mul(Mat4::rotate_x(FRAC_PI_2))
+                .mul(Mat4::scale(Vec3::new(r_w * 3.0, 1.0, r_w * 3.0)));
+            draws.push(DrawCall::pool(
+                pool_m,
+                accent,
+                if self.is_critical { 0.34 } else { 0.24 },
+                0.30,
+            ));
+        }
 
         if self.is_critical {
             // ── 1. DOUBLE-SHELL THICK REFRACTIVE OPTICAL GLASS SPHERE ──────────────
+            // Floating over a white page, the inner shell becomes a dense smoked core: about 88 %
+            // opaque behind the text, before the 2D lens adds its own share.
+            let (core_alpha, shell_alpha) = if self.floating {
+                (0.88, 0.22)
+            } else {
+                (0.20, 0.15)
+            };
             let inner_d = r_w * 1.92;
             draws.push(
                 DrawCall::thick_glass(
@@ -316,7 +361,7 @@ impl ApprovalScene {
                     Mat4::translate(Vec3::new(center.x, center.y + breath, -0.22))
                         .mul(Mat4::scale(Vec3::new(inner_d, inner_d, inner_d * 0.44))),
                     hex_linear(0x0A1422),
-                    0.20,
+                    core_alpha,
                     coral_glow,
                     0.90,
                 )
@@ -329,146 +374,38 @@ impl ApprovalScene {
                     Mat4::translate(Vec3::new(center.x, center.y + breath, -0.02))
                         .mul(Mat4::scale(Vec3::new(outer_d, outer_d, outer_d * 0.50))),
                     hex_linear(0x102033),
-                    0.15,
+                    shell_alpha,
                     glacier,
                     0.85,
                 )
                 .with_sort_bias(0.5),
             );
 
-            // Crisp outer equatorial glass wall catch-light ring
-            draws.push(
-                DrawCall::additive_emissive(
-                    MeshId::TorusThin,
-                    Mat4::translate(Vec3::new(center.x, center.y + breath, 0.03))
-                        .mul(Mat4::scale(Vec3::new(r_w * 1.01, r_w * 1.01, 1.0))),
-                    glacier,
-                    0.68,
-                    0.50,
-                )
-                .with_sort_bias(0.2),
-            );
-
-            // ── 2. HEAVY AEROSPACE TITANIUM & SATIN COPPER-CORAL C-CLAMP JAWS + SHOULDERS ──
-            let tighten = (1.0 - ratio) * 0.028;
-            let open_spread = self.jaw_open_anim * 0.085;
-            let jaw_r = r_w * (1.145 - tighten + open_spread);
-
-            for (rot_z, side_sign) in [(0.0_f32, 1.0_f32), (PI, -1.0_f32)] {
-                let shift_x = side_sign * open_spread * r_w * 0.35;
-                // Outer machined bright brushed-titanium C-clamp structural rail
-                let jm = Mat4::translate(Vec3::new(center.x + shift_x, center.y, 0.02))
+            // ── 2. TITANIUM & SATIN COPPER C-CLAMP: TWO RIGID JAWS GRIPPING THE GLASS ──
+            // Every part of a jaw shares one matrix, so nothing can drift apart: the jaws tighten
+            // as time runs out and slide away once the target has been acknowledged.
+            let grip = r_w * (1.0 - (1.0 - ratio) * 0.022);
+            let open = self.jaw_open_anim * CLAMP_OPEN_TRAVEL * r_w;
+            let parts = [
+                (MeshId::JawClampArc, cool_silver, 0.92, 0.27, 0.02),
+                (MeshId::JawInlay, coral_copper, 0.88, 0.25, 0.16),
+                (MeshId::JawShoulder, brushed_titanium, 0.93, 0.24, 0.0),
+                (MeshId::JawStrut, cool_silver, 0.92, 0.20, 0.0),
+                (MeshId::BoltSocket, brushed_titanium, 0.92, 0.22, 0.0),
+                (MeshId::JawBolt, dark_titanium, 0.88, 0.30, 0.0),
+                (MeshId::JawStatusRing, dark_titanium, 0.20, 0.50, 1.55),
+            ];
+            for (rot_z, side) in [(0.0_f32, 1.0_f32), (PI, -1.0)] {
+                let hub = Vec3::new(center.x + side * open, center.y + breath, 0.0);
+                let jaw = Mat4::translate(hub)
                     .mul(Mat4::rotate_z(rot_z))
-                    .mul(Mat4::scale(Vec3::new(jaw_r, jaw_r, r_w * 0.62)));
-                draws.push(
-                    DrawCall::pbr(MeshId::JawClampArc, jm, cool_silver, 0.90, 0.22)
-                        .with_emissive_tint(coral_copper, 0.03),
-                );
-                // Rich satin anodized rose-copper outer & inner bevel channels (metallic IBL, NOT neon!)
-                let outer_coral_m = Mat4::translate(Vec3::new(center.x + shift_x, center.y, 0.045))
-                    .mul(Mat4::rotate_z(rot_z))
-                    .mul(Mat4::scale(Vec3::new(
-                        jaw_r * 1.016,
-                        jaw_r * 1.016,
-                        r_w * 0.30,
-                    )));
-                draws.push(
-                    DrawCall::pbr(MeshId::JawClampArc, outer_coral_m, coral_copper, 0.84, 0.26)
-                        .with_emissive_tint(coral_glow, 0.14),
-                );
-                let inner_coral_m = Mat4::translate(Vec3::new(center.x + shift_x, center.y, 0.06))
-                    .mul(Mat4::rotate_z(rot_z))
-                    .mul(Mat4::scale(Vec3::new(
-                        jaw_r * 0.962,
-                        jaw_r * 0.962,
-                        r_w * 0.34,
-                    )));
-                draws.push(
-                    DrawCall::pbr(MeshId::JawClampArc, inner_coral_m, coral_copper, 0.80, 0.28)
-                        .with_emissive_tint(coral_glow, 0.18),
-                );
-            }
-
-            // 4 chunky chamfered titanium terminal shoulder blocks + stepped telescopic struts +
-            // multi-stage recessed socket bolt housings with contact AO shadows on the glass!
-            let corner_angles_deg: [f32; 4] = [41.0, -41.0, 139.0, -139.0];
-            for deg in corner_angles_deg {
-                let a = deg.to_radians();
-                let (sa, ca) = a.sin_cos();
-                let side_sign = ca.signum();
-                let shift_x = side_sign * open_spread * r_w * 0.35;
-
-                // Heavy chamfered terminal clevis shoulder block capping each C-rail tip cleanly!
-                let sh_x = center.x + shift_x + ca * (jaw_r * 1.00);
-                let sh_y = center.y + sa * (jaw_r * 1.00);
-                let tang_rot = a + FRAC_PI_2;
-                let sh_m = Mat4::translate(Vec3::new(sh_x, sh_y, 0.065))
-                    .mul(Mat4::rotate_z(tang_rot))
-                    .mul(Mat4::scale(Vec3::new(r_w * 0.84, r_w * 0.82, r_w * 0.78)));
-                draws.push(DrawCall::pbr(
-                    MeshId::JawShoulder,
-                    sh_m,
-                    cool_silver,
-                    0.92,
-                    0.20,
-                ));
-
-                // Telescopic hydraulic clamping strut bridging flush from glass collar into shoulder block
-                let r_start = r_w * 0.84;
-                let r_end = jaw_r * 0.995;
-                let strut_len = (r_end - r_start).max(0.05);
-                let sx = center.x + shift_x * 0.32 + ca * r_start;
-                let sy = center.y + sa * r_start;
-                let sm = Mat4::translate(Vec3::new(sx, sy, 0.06))
-                    .mul(Mat4::rotate_z(a))
-                    .mul(Mat4::scale(Vec3::new(strut_len, r_w * 0.56, r_w * 0.50)));
-                draws.push(DrawCall::pbr(
-                    MeshId::JawStrut,
-                    sm,
-                    brushed_titanium,
-                    0.90,
-                    0.22,
-                ));
-
-                // Soft dark contact AO shadow seated right on the glass sphere beneath the bolt socket
-                let bx = center.x + ca * (r_w * 0.86);
-                let by = center.y + sa * (r_w * 0.86);
-                let ao_m = Mat4::translate(Vec3::new(bx, by, 0.085))
-                    .mul(Mat4::rotate_x(FRAC_PI_2))
-                    .mul(Mat4::scale(Vec3::new(r_w * 0.30, 1.0, r_w * 0.30)));
-                draws.push(DrawCall::contact_shadow(ao_m, 0.68).with_sort_bias(-0.15));
-
-                // Multi-stage recessed circular bolt housing seated cleanly on the glass sphere rim
-                let sock_m = Mat4::translate(Vec3::new(bx, by, 0.135))
-                    .mul(Mat4::rotate_x(FRAC_PI_2))
-                    .mul(Mat4::scale(Vec3::new(r_w * 0.82, r_w * 0.44, r_w * 0.82)));
-                draws.push(DrawCall::pbr(
-                    MeshId::BoltSocket,
-                    sock_m,
-                    brushed_titanium,
-                    0.90,
-                    0.24,
-                ));
-                let pin_m = Mat4::translate(Vec3::new(bx, by, 0.175))
-                    .mul(Mat4::rotate_x(FRAC_PI_2))
-                    .mul(Mat4::scale(Vec3::new(r_w * 0.24, r_w * 0.16, r_w * 0.24)));
-                draws.push(DrawCall::pbr(
-                    MeshId::Bolt,
-                    pin_m,
-                    dark_titanium,
-                    0.88,
-                    0.30,
-                ));
-                let led_m = Mat4::translate(Vec3::new(bx, by, 0.190))
-                    .mul(Mat4::rotate_x(FRAC_PI_2))
-                    .mul(Mat4::scale(Vec3::new(r_w * 0.11, r_w * 0.09, r_w * 0.11)));
-                draws.push(DrawCall::additive_emissive(
-                    MeshId::Bolt,
-                    led_m,
-                    coral_glow,
-                    1.35,
-                    0.95,
-                ));
+                    .mul(Mat4::scale(Vec3::new(grip, grip, grip)));
+                for (mesh, rgb, metallic, roughness, glow) in parts {
+                    draws.push(
+                        DrawCall::pbr(mesh, jaw, rgb, metallic, roughness)
+                            .with_emissive_tint(coral_glow, glow),
+                    );
+                }
             }
 
             // ── 3. AIRY SCULPTED VERTICAL GRADUATED GLASS COUNTDOWN CROWN ON TOP ───
@@ -478,13 +415,10 @@ impl ApprovalScene {
             let crown_m = Mat4::translate(Vec3::new(center.x, crown_wy, 0.12))
                 .mul(Mat4::rotate_x(0.38))
                 .mul(Mat4::scale(Vec3::new(crown_rx, crown_ry, crown_rz)));
-            draws.push(DrawCall::crown(
-                crown_m,
-                hex_linear(0x182C42),
-                coral_glow,
-                ratio,
-                1.18,
-            ));
+            draws.push(
+                DrawCall::crown(crown_m, hex_linear(0x182C42), coral_glow, ratio, 1.18)
+                    .with_opacity(crown_opacity(self.floating)),
+            );
         } else {
             // ── CALM NORMAL / SINGLE-FILE LENS SILHOUETTE (NO JAWS, NO STRAY CIRCLE!) ─
             let crown_rx = r_w * 0.48;
@@ -493,13 +427,10 @@ impl ApprovalScene {
             let crown_m = Mat4::translate(Vec3::new(center.x, crown_wy, 0.12))
                 .mul(Mat4::rotate_x(0.38))
                 .mul(Mat4::scale(Vec3::new(crown_rx, crown_ry, crown_rz)));
-            draws.push(DrawCall::crown(
-                crown_m,
-                hex_linear(0x12283E),
-                cyan,
-                ratio,
-                1.18,
-            ));
+            draws.push(
+                DrawCall::crown(crown_m, hex_linear(0x12283E), cyan, ratio, 1.18)
+                    .with_opacity(crown_opacity(self.floating)),
+            );
         }
 
         let bg_mode = if self.is_critical { 2.0 } else { 1.0 };
@@ -529,16 +460,21 @@ impl ApprovalScene {
         let timer_sz = if geom.compact { 22.0 } else { 28.0 };
         let timer_r = Rect::new(
             cx - 86.0,
-            geom.crown_cy - timer_sz * 0.70,
+            geom.crown_cy - timer_sz * 0.79,
             172.0,
             timer_sz * 1.24,
         );
         // Subtle soft dark backing aura for crisp legibility without any hard pill border
+        let (halo_h, halo_a) = if self.floating {
+            (timer_sz * 1.15, 0.92)
+        } else {
+            (24.0, 0.72)
+        };
         ui.shadow(
-            Rect::new(cx - 46.0, geom.crown_cy - 12.0, 92.0, 24.0),
-            12.0,
+            Rect::new(cx - 48.0, geom.crown_cy - halo_h * 0.5, 96.0, halo_h),
+            halo_h * 0.5,
             16.0,
-            rgba_hex(0x060D18, 0.72),
+            rgba_hex(0x060D18, halo_a),
         );
         ui.text_centered(
             timer_r,
@@ -579,6 +515,9 @@ impl ApprovalScene {
             let lens_h = (geom.radius_px * 1.66).clamp(240.0, 294.0);
             let lens_r = Rect::new(cx - lens_w * 0.5, geom.cy - lens_h * 0.5, lens_w, lens_h);
             let corner = 34.0_f32;
+            if self.floating {
+                ui.drop_shadow(lens_r, corner);
+            }
             ui.shadow(lens_r, corner, 28.0, rgba_hex(palette::CYAN, 0.16));
             ui.frosted_panel(
                 lens_r,
@@ -629,17 +568,26 @@ impl ApprovalScene {
             });
         let hdr_h = if geom.compact { 66.0 } else { 82.0 };
         let avail_inner_h = (inner_bot - inner_top).max(160.0);
+        let target_sz = if geom.compact { 13.5 } else { 15.0 };
+        let target_lines = ui.text.wrap(
+            &self.req.target,
+            FontStyle::Bold,
+            target_sz * input.scale,
+            (content_w - 8.0) * input.scale,
+        );
         let est_body_h = if self.req.commands.is_empty() {
             122.0
         } else {
             138.0
         };
-        let extra_v = (avail_inner_h - (hdr_h + est_body_h + switches_total_h)).max(0.0);
+        let more_target_h = target_lines.len().saturating_sub(1) as f32 * target_sz * 1.32;
+        let extra_v =
+            (avail_inner_h - (hdr_h + est_body_h + more_target_h + switches_total_h)).max(0.0);
         let top_pad = if crit { extra_v * 0.40 } else { extra_v * 0.36 };
 
         let mut y = inner_top + top_pad;
         let badge_txt = risk_badge_label(&self.req);
-        let badge_w = (badge_txt.len() as f32 * 7.8 + 26.0).clamp(108.0, 200.0);
+        let badge_w = (ui.text_width(badge_txt, FontStyle::Bold, 11.2) + 30.0).clamp(96.0, 220.0);
         ui.pill_badge(
             Rect::new(cx - badge_w * 0.5, y, badge_w, 22.0),
             badge_txt,
@@ -680,15 +628,19 @@ impl ApprovalScene {
         ui.push_clip(scroll_r);
         let mut sy = scroll_r.y - self.scroll_y;
 
-        // Exact Target
-        ui.text_centered(
-            Rect::new(scroll_r.x, sy, scroll_r.w, 20.0),
-            &self.req.target,
-            FontStyle::Bold,
-            if geom.compact { 13.5 } else { 15.0 },
-            rgba_hex(palette::TEXT_PRIMARY, 1.0),
-        );
-        sy += if geom.compact { 24.0 } else { 28.0 };
+        // Exact target, always in full: a long path takes as many lines as it needs
+        let t_lh = ui.whole(target_sz * 1.32);
+        for line in &target_lines {
+            ui.text_centered(
+                Rect::new(scroll_r.x, sy, scroll_r.w, t_lh),
+                line,
+                FontStyle::Bold,
+                target_sz,
+                rgba_hex(palette::TEXT_PRIMARY, 1.0),
+            );
+            sy += t_lh;
+        }
+        sy += if geom.compact { 6.0 } else { 8.0 };
 
         // Carved dark optical glass command trough
         if !self.req.commands.is_empty() {
@@ -713,7 +665,7 @@ impl ApprovalScene {
                 cmd_sz * input.scale,
                 (scroll_r.w - 32.0) * input.scale,
             );
-            let lh = cmd_sz * 1.42;
+            let lh = ui.whole(cmd_sz * 1.42);
             let box_h = (wrapped.len() as f32 * lh + 16.0).max(34.0);
             let cmd_r = Rect::new(scroll_r.x + 4.0, sy, scroll_r.w - 8.0, box_h);
             ui.recessed_panel(
@@ -761,7 +713,7 @@ impl ApprovalScene {
             r_sz * input.scale,
             (scroll_r.w - 34.0) * input.scale,
         );
-        let r_lh = r_sz * 1.38;
+        let r_lh = ui.whole(r_sz * 1.38);
         let rh = (r_lines.len() as f32 * r_lh + 14.0).max(30.0);
         let reason_r = Rect::new(scroll_r.x + 6.0, sy, scroll_r.w - 12.0, rh);
         ui.glass_panel(
@@ -786,12 +738,13 @@ impl ApprovalScene {
         sy += rh + 8.0;
 
         if !self.req.caller_cmd_untrusted.is_empty() {
-            ui.text_centered(
+            ui.text_block(
                 Rect::new(scroll_r.x, sy, scroll_r.w, 15.0),
                 &format!("Appelant déclaré : {}", self.req.caller_cmd_untrusted),
                 FontStyle::Regular,
                 10.5,
-                rgba_hex(palette::TEXT_MUTED, 0.88),
+                1,
+                rgba_hex(palette::TEXT_MUTED, 0.94),
             );
             sy += 18.0;
         }
@@ -855,6 +808,7 @@ impl ApprovalScene {
                 cx,
                 geom.cy,
                 geom.radius_px * 1.005,
+                self.jaw_open_anim * CLAMP_OPEN_TRAVEL,
                 1.08,
                 0.92,
                 1.0,
@@ -864,7 +818,7 @@ impl ApprovalScene {
             );
         }
 
-        // ── 4. SCULPTED ACTION PILLS HUGGING THE LOWER CAPSULE CURVE ────────────────
+        // ── 4. ACTION PILLS: ONE SHARED ARC ANSWERING THE LOWER CURVE OF THE CAPSULE ─
         let allow_ok = self.allow_unlocked && (!crit || self.critical_ack);
         let show_ttl = !crit && self.req.allow_ttl_seconds > 0 && !self.req.can_remember_dev();
         let allow_lbl = if self.req.can_remember_dev() && self.remember_dev {
@@ -907,6 +861,12 @@ impl ApprovalScene {
             let bw_deny = if geom.compact { 174.0 } else { 192.0 };
             let gap = 16.0;
             let bx = cx - (bw_allow + bw_deny + gap) * 0.5;
+            let arc = match (crit, geom.compact) {
+                (false, _) => 0.0,
+                (true, true) => 6.5,
+                (true, false) => 8.0,
+            };
+            ui.bend = -arc;
             if ui.button_smoked_glass(
                 "btn_allow",
                 Rect::new(bx, geom.btn_y, bw_allow, geom.btn_h),
@@ -915,6 +875,7 @@ impl ApprovalScene {
             ) {
                 self.finish_allow(false);
             }
+            ui.bend = arc;
             if ui.button_primary(
                 "btn_deny",
                 Rect::new(bx + bw_allow + gap, geom.btn_y, bw_deny, geom.btn_h),
@@ -924,13 +885,28 @@ impl ApprovalScene {
             ) {
                 self.finish_deny("");
             }
+            ui.bend = 0.0;
         }
 
         // Minimal refusal reason input bar at bottom edge
         let inp_w = 420.0_f32.min(width - 48.0);
+        let inp_r = Rect::new(cx - inp_w * 0.5, geom.refusal_y, inp_w, geom.refusal_h);
+        if self.floating {
+            // The field itself is a translucent trough: give it a dense glass slab to sit on.
+            ui.frosted_panel(
+                inp_r,
+                11.0,
+                rgba_hex(0x0A1424, 0.86),
+                rgba_hex(0, 0.0),
+                0.0,
+                0.20,
+                0.98,
+                0.0,
+            );
+        }
         ui.text_input(
             "input_refusal",
-            Rect::new(cx - inp_w * 0.5, geom.refusal_y, inp_w, geom.refusal_h),
+            inp_r,
             &self.refusal_reason,
             "Motif du refus (facultatif) · Échap pour refuser",
             false,
@@ -941,6 +917,7 @@ impl ApprovalScene {
             self.focused = Some(cid);
         }
         self.last_clicked_cursor = ui.clicked_text_cursor;
+        self.controls = ui.hits.iter().map(|h| (h.id, h.rect)).collect();
         self.tab_order = ui.tab_order;
         self.active_input = self.focused.filter(|&id| id == "input_refusal");
         (ui.batches, ui.any_hovered)
@@ -969,6 +946,10 @@ pub struct SecretPromptScene {
     pub decision: Option<SecretPromptResponse>,
     pub tab_order: Vec<&'static str>,
     pub last_clicked_cursor: Option<usize>,
+    /// Controls of the last frame: anywhere else, the pointer drags the window.
+    pub controls: Vec<(&'static str, Rect)>,
+    /// The prompt floats over the desktop, without a backdrop of its own.
+    pub floating: bool,
 }
 
 impl SecretPromptScene {
@@ -985,6 +966,8 @@ impl SecretPromptScene {
             decision: None,
             tab_order: Vec::new(),
             last_clicked_cursor: None,
+            controls: Vec::new(),
+            floating: false,
         }
     }
 
@@ -1078,50 +1061,59 @@ impl SecretPromptScene {
 
         let cyan = hex_linear(0x67D9F4);
         let glacier = hex_linear(0xE2F7FF);
-        let titanium = hex_linear(0xC2D4E4);
+        let satin_ceramic = hex_linear(0xC4D2E0);
         let dark_titan = hex_linear(0x223042);
 
-        // High-IOR brilliant-cut refractive crystal diamond + cyan point light illuminating the petals!
+        if self.floating {
+            draws.push(desktop_shadow(
+                Vec3::new(0.0, orb_y - 0.04, 0.0),
+                170.0 * px_w,
+                (orb_cy_px - 4.0) * px_w,
+            ));
+        }
+
+        // Brilliant-cut stone: its cold light reaches the ribs of the petals around it
         let shard_m = Mat4::translate(Vec3::new(0.0, orb_y + bob, 0.0))
             .mul(Mat4::rotate_y(time_secs * 0.65))
             .mul(Mat4::scale(Vec3::new(1.12, 1.18, 1.12)));
         draws.push(
-            DrawCall::additive_emissive(
+            DrawCall::diamond_crystal(
                 MeshId::SecretShard,
-                shard_m.mul(Mat4::scale(Vec3::new(0.52, 0.52, 0.52))),
-                glacier,
-                1.85,
-                0.95,
+                shard_m,
+                hex_linear(0xA6EEFF),
+                cyan,
+                0.72,
             )
             .with_point_light(cyan, 4.5, 3.0),
         );
-        draws.push(DrawCall::diamond_crystal(
-            MeshId::SecretShard,
-            shard_m,
-            hex_linear(0x88EAFF),
-            cyan,
-            1.15,
-        ));
-        draws.push(DrawCall::soft_volumetric_aura(
-            Mat4::translate(Vec3::new(0.0, orb_y, -0.05))
-                .mul(Mat4::scale(Vec3::new(1.05, 1.05, 0.55))),
-            cyan,
-            0.70,
-            0.65,
-        ));
-        // Pair of stepped titanium vault petals + dark inner mechanical liners flanking the crystal
+        for (size, strength, veil) in [(0.34_f32, 1.40_f32, 0.50_f32), (1.05, 0.60, 0.55)] {
+            draws.push(DrawCall::soft_volumetric_aura(
+                Mat4::translate(Vec3::new(0.0, orb_y, -0.05))
+                    .mul(Mat4::scale(Vec3::new(size, size, size * 0.55))),
+                cyan,
+                strength,
+                veil,
+            ));
+        }
+        // Two petals of the vault, with their ribbed inner side, cradle the stone
         for side in [-1.0_f32, 1.0_f32] {
             let pm = Mat4::translate(Vec3::new(side * 0.36, orb_y - 0.04, -0.05))
                 .mul(Mat4::rotate_y(side * 1.48))
                 .mul(Mat4::rotate_x(0.32))
                 .mul(Mat4::scale(Vec3::new(0.48, 0.48, 0.48)));
-            draws.push(DrawCall::pbr(MeshId::VaultPetal, pm, titanium, 0.90, 0.20));
+            draws.push(DrawCall::pbr(
+                MeshId::VaultPetal,
+                pm,
+                satin_ceramic,
+                0.56,
+                0.40,
+            ));
             draws.push(DrawCall::pbr(
                 MeshId::VaultPetalLiner,
                 pm,
                 dark_titan,
-                0.84,
-                0.34,
+                0.72,
+                0.40,
             ));
         }
         // Graduated horological ring orbiting smoothly below the diamond
@@ -1154,6 +1146,9 @@ impl SecretPromptScene {
         let ch = (height - top_y - 24.0).clamp(360.0, 432.0);
         let card = Rect::new(cx - cw * 0.5, top_y, cw, ch);
 
+        if self.floating {
+            ui.drop_shadow(card, 28.0);
+        }
         ui.shadow(card, 28.0, 28.0, rgba_hex(palette::CYAN, 0.16));
         ui.frosted_panel(
             card,
@@ -1201,11 +1196,12 @@ impl SecretPromptScene {
             rgba_hex(palette::TEXT_PRIMARY, 1.0),
         );
         y += 28.0;
-        ui.text_centered(
+        ui.text_block(
             Rect::new(card.x + 20.0, y, cw - 40.0, 20.0),
             &format!("{}  ·  ${}", self.req.secret_name, self.req.env_var),
             FontStyle::Bold,
             14.0,
+            1,
             rgba_hex(palette::CYAN, 1.0),
         );
         y += 28.0;
@@ -1219,11 +1215,14 @@ impl SecretPromptScene {
             1.0,
             0.80,
         );
-        ui.text_centered(
-            cmd_r,
+        let cmd_in = Rect::new(cmd_r.x + 12.0, cmd_r.y, cmd_r.w - 24.0, cmd_r.h);
+        let one_line = ui.text_width(&self.req.command_preview, FontStyle::Mono, 12.2) <= cmd_in.w;
+        ui.text_block(
+            cmd_in,
             &self.req.command_preview,
             FontStyle::Mono,
-            12.2,
+            if one_line { 12.2 } else { 10.6 },
+            2,
             rgba_hex(palette::TEXT_PRIMARY, 1.0),
         );
         y += 48.0;
@@ -1237,22 +1236,32 @@ impl SecretPromptScene {
             1.0,
             0.3,
         );
-        ui.text_centered(
-            reason_r,
+        ui.text_block(
+            Rect::new(reason_r.x + 14.0, reason_r.y, reason_r.w - 28.0, reason_r.h),
             &format!("Motif non vérifié : {}", self.req.reason_unverified),
             FontStyle::Regular,
-            11.5,
+            11.8,
+            1,
             rgba_hex(0xFCE4BF, 1.0),
         );
         y += 44.0;
 
-        ui.text_raw(
+        let (hint, hint_hex) = if self.error_text.is_empty() {
+            (
+                "Valeur masquée (Ctrl+V pour coller · effacée au refus)",
+                palette::TEXT_SECONDARY,
+            )
+        } else {
+            (self.error_text.as_str(), palette::CORAL)
+        };
+        ui.text_elided(
             card.x + 28.0,
             y,
-            "Valeur masquée (Ctrl+V pour coller · effacée au refus)",
+            cw - 56.0,
+            hint,
             FontStyle::Bold,
             11.2,
-            rgba_hex(palette::TEXT_SECONDARY, 1.0),
+            rgba_hex(hint_hex, 1.0),
         );
         y += 18.0;
         ui.text_input(
@@ -1263,16 +1272,6 @@ impl SecretPromptScene {
             true,
             None,
         );
-        if !self.error_text.is_empty() {
-            ui.text_raw(
-                card.x + 28.0,
-                y + 42.0,
-                &self.error_text,
-                FontStyle::Bold,
-                11.2,
-                rgba_hex(palette::CORAL, 1.0),
-            );
-        }
 
         let by = card.y + card.h - 94.0;
         let can_ok =
@@ -1321,6 +1320,7 @@ impl SecretPromptScene {
             self.focused = Some(cid);
         }
         self.last_clicked_cursor = ui.clicked_text_cursor;
+        self.controls = ui.hits.iter().map(|h| (h.id, h.rect)).collect();
         self.tab_order = ui.tab_order;
         (ui.batches, ui.any_hovered)
     }
@@ -1359,6 +1359,10 @@ pub struct SshHostPromptScene {
     pub decision: Option<SshHostPromptResponse>,
     pub tab_order: Vec<&'static str>,
     pub last_clicked_cursor: Option<usize>,
+    /// Controls of the last frame: anywhere else, the pointer drags the window.
+    pub controls: Vec<(&'static str, Rect)>,
+    /// The prompt floats over the desktop, without a backdrop of its own.
+    pub floating: bool,
 }
 
 impl SshHostPromptScene {
@@ -1389,6 +1393,8 @@ impl SshHostPromptScene {
             decision: None,
             tab_order: Vec::new(),
             last_clicked_cursor: None,
+            controls: Vec::new(),
+            floating: false,
         }
     }
 
@@ -1500,6 +1506,14 @@ impl SshHostPromptScene {
         let node_cy_px = (height * 0.11).clamp(52.0, 74.0);
         let node_y = (height * 0.5 - node_cy_px) * px_w;
 
+        if self.floating {
+            draws.push(desktop_shadow(
+                Vec3::new(0.0, node_y, 0.0),
+                180.0 * px_w,
+                (node_cy_px - 4.0) * px_w,
+            ));
+        }
+
         let col = match self.env_idx {
             1 => hex_linear(0xF2B86B),
             2 => hex_linear(0xE86A60),
@@ -1507,21 +1521,25 @@ impl SshHostPromptScene {
         };
         let m = Mat4::translate(Vec3::new(0.0, node_y, 0.0))
             .mul(Mat4::rotate_x(0.22))
-            .mul(Mat4::rotate_y(time_secs * 0.45))
+            .mul(Mat4::rotate_y((time_secs * 0.45).sin() * 0.30))
             .mul(Mat4::scale(Vec3::new(1.18, 1.18, 1.18)));
         draws.push(
-            DrawCall::pbr(MeshId::SshCapsule, m, hex_linear(0xD4E2F0), 0.88, 0.18)
-                .with_emissive_tint(col, 0.05)
+            DrawCall::pbr(MeshId::SshCapsule, m, hex_linear(0xD4E2F0), 0.88, 0.26)
+                .with_emissive_tint(col, 0.02)
                 .with_hover(2.0),
         );
-        draws.push(DrawCall::glass(
-            MeshId::SshLid,
-            m.mul(Mat4::translate(Vec3::new(0.0, 0.115, 0.0))),
-            col,
-            0.58,
-            col,
-            1.35,
-        ));
+        // Status lens set in the recessed deck of the disc, lit in the colour of the environment
+        let deck = m.mul(Mat4::translate(Vec3::new(0.0, 0.082, 0.0)));
+        draws.push(DrawCall::glass(MeshId::SshLid, deck, col, 0.48, col, 1.10));
+        draws.push(
+            DrawCall::soft_volumetric_aura(
+                deck.mul(Mat4::scale(Vec3::new(0.40, 0.10, 0.40))),
+                col,
+                1.10,
+                0.55,
+            )
+            .with_sort_bias(-0.05),
+        );
         // Blown crystal-clear refractive optical glass bubble (ZERO harsh marker outline!)
         draws.push(
             DrawCall::blown_glass_bubble(
@@ -1537,21 +1555,17 @@ impl SshHostPromptScene {
         if self.env_idx == 2 {
             let sm = Mat4::translate(Vec3::new(0.0, node_y, 0.0))
                 .mul(Mat4::scale(Vec3::new(0.78, 0.78, 0.78)));
-            draws.push(DrawCall::thick_glass(
-                MeshId::ProdShieldGlass,
-                sm,
-                hex_linear(0x4C1519),
-                0.24,
-                col,
-                1.25,
-            ));
-            draws.push(DrawCall::additive_emissive(
-                MeshId::ProdShieldRim,
-                sm,
-                col,
-                1.15,
-                0.85,
-            ));
+            draws.push(
+                DrawCall::thick_glass(
+                    MeshId::ProdShieldGlass,
+                    sm,
+                    hex_linear(0x6A1D24),
+                    0.26,
+                    col,
+                    0.78,
+                )
+                .with_sort_bias(-0.4),
+            );
         }
         let rm = Mat4::translate(Vec3::new(0.0, node_y - 0.14, 0.0))
             .mul(Mat4::rotate_x(1.36))
@@ -1591,6 +1605,9 @@ impl SshHostPromptScene {
             2 => palette::CORAL,
             _ => palette::CYAN,
         };
+        if self.floating {
+            ui.drop_shadow(card, 26.0);
+        }
         ui.shadow(card, 26.0, 26.0, rgba_hex(accent, 0.18));
         ui.frosted_panel(
             card,
@@ -1620,18 +1637,20 @@ impl SshHostPromptScene {
             0.0,
         );
 
-        ui.text_centered(
+        ui.text_block(
             Rect::new(card.x + 20.0, card.y + 20.0, cw - 40.0, 24.0),
             &format!("Nouvel hôte SSH · {}  ({secs} s)", self.req.alias),
             FontStyle::Bold,
             17.0,
+            1,
             rgba_hex(palette::TEXT_PRIMARY, 1.0),
         );
-        ui.text_centered(
-            Rect::new(card.x + 24.0, card.y + 46.0, cw - 48.0, 18.0),
+        ui.text_block(
+            Rect::new(card.x + 28.0, card.y + 46.0, cw - 56.0, 18.0),
             &format!("En attente : {}", self.req.command_preview),
             FontStyle::Mono,
             11.2,
+            1,
             rgba_hex(palette::TEXT_SECONDARY, 0.95),
         );
 
@@ -1745,9 +1764,10 @@ impl SshHostPromptScene {
         );
         y += 40.0;
         if !self.error_text.is_empty() {
-            ui.text_raw(
-                x0,
+            ui.text_elided(
+                x0 + 2.0,
                 y,
+                fw - 4.0,
                 &self.error_text,
                 FontStyle::Bold,
                 11.2,
@@ -1798,6 +1818,7 @@ impl SshHostPromptScene {
             self.focused = Some(cid);
         }
         self.last_clicked_cursor = ui.clicked_text_cursor;
+        self.controls = ui.hits.iter().map(|h| (h.id, h.rect)).collect();
         self.tab_order = ui.tab_order;
         (ui.batches, ui.any_hovered)
     }

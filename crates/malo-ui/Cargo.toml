@@ -19,6 +19,9 @@ png.workspace = true
 arboard.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

@@ -124,6 +124,16 @@ pub struct MainScene {
     ribbon_anchors: Vec<Vec2>,
 }
 
+/// Day and hour of a journal date (`2026-12-28T09:07:00Z` → `28/12 09:07`), short enough for its
+/// column. Anything written differently stays as it is.
+fn short_time(stamp: &str) -> String {
+    let dated = stamp.as_bytes().get(4) == Some(&b'-');
+    match (stamp.get(5..7), stamp.get(8..10), stamp.get(11..16)) {
+        (Some(month), Some(day), Some(hour)) if dated => format!("{day}/{month} {hour}"),
+        _ => stamp.to_owned(),
+    }
+}
+
 impl MainScene {
     #[must_use]
     pub fn new(backend: MaloBackend) -> Self {
@@ -146,7 +156,7 @@ impl MainScene {
             orbit_pitch: 0.0,
             exploded: false,
             explode_anim: 0.0,
-            vault_open_anim: 0.27,
+            vault_open_anim: 0.34,
             files_slide_anim: 0.0,
             hover_domain: None,
             scroll_y: 0.0,
@@ -326,9 +336,9 @@ impl MainScene {
         let vault_target = if self.domain == Domain::Vault {
             1.0
         } else if self.hover_domain == Some(Domain::Vault) {
-            0.40
+            0.46
         } else {
-            0.27
+            0.34
         };
         let files_target = if self.domain == Domain::Files {
             0.78
@@ -382,9 +392,9 @@ impl MainScene {
         let vault_target = if self.domain == Domain::Vault {
             1.0
         } else if self.hover_domain == Some(Domain::Vault) {
-            0.40
+            0.46
         } else {
-            0.27
+            0.34
         };
         self.vault_open_anim = smooth_lerp(self.vault_open_anim, vault_target, 4.5, dt);
 
@@ -531,7 +541,8 @@ impl MainScene {
         let mut extras = Vec::with_capacity(32);
 
         let brushed_titanium = hex_linear(0xA6BCCF);
-        let cool_silver = hex_linear(0xC8DAE8);
+        let satin_ceramic = hex_linear(0xBCCAD8);
+        let spine_titanium = hex_linear(0x7F95AA);
         let porcelain_silver = hex_linear(0xDCE8F4);
         let dark_titan = hex_linear(0x223042);
         let chamber_slate = hex_linear(0x2F4154);
@@ -571,6 +582,24 @@ impl MainScene {
             )
             .with_cast_shadow(false),
         );
+        // Indirect light washing the balcony and the plinth: it sets the galleries apart in depth
+        let cove_tint = if self.snap.alert_mode {
+            hex_linear(0xD98A84)
+        } else {
+            hex_linear(0x8FC2E2)
+        };
+        for (y, radius, width, strength) in [
+            (0.90_f32, 9.36_f32, 0.30_f32, 0.34_f32),
+            (-1.00, 9.66, 0.16, 0.26),
+        ] {
+            let ring = Mat4::translate(Vec3::new(0.0, y, -1.55))
+                .mul(Mat4::rotate_x(FRAC_PI_2))
+                .mul(Mat4::scale(Vec3::new(radius, radius, 1.0)));
+            draws.push(
+                DrawCall::optical_ribbon(ring, width, cove_tint, strength, 0.34)
+                    .with_sort_bias(20.0),
+            );
+        }
         // Layered 3D volumetric skylight god-rays streaming down from the visible oculus onto Malo
         let cone_tint = if self.snap.alert_mode {
             hex_linear(0xFF9088)
@@ -617,7 +646,7 @@ impl MainScene {
                 .mul(core_rot)
                 .mul(Mat4::scale(Vec3::new(core_scale, core_scale, core_scale)));
 
-            // Floor contact occlusion shadow + soft luminous floor reflection pool beneath the shield
+            // Contact shadow and soft pool of light on the floor beneath the shield
             draws.push(DrawCall::contact_shadow(
                 Mat4::translate(Vec3::new(core_pos.x, floor_y + 0.015, core_pos.z))
                     .mul(Mat4::scale(Vec3::new(3.2, 1.0, 2.4))),
@@ -631,178 +660,103 @@ impl MainScene {
                 0.28,
             ));
 
-            // Slim recessed brushed-titanium perimeter spine behind the optical crystal body
+            // Titanium spine moulded inside the crystal, just behind its bevel: it is only seen
+            // through the glass, never around it
             draws.push(DrawCall::pbr(
                 MeshId::ShieldFrame,
                 core_m
-                    .mul(Mat4::translate(Vec3::new(0.0, 0.0, -0.05 - exp * 0.45)))
-                    .mul(Mat4::scale(Vec3::new(0.975, 0.975, 0.86))),
-                cool_silver,
-                0.94,
-                0.18,
+                    .mul(Mat4::translate(Vec3::new(0.0, 0.0, -exp * 0.45)))
+                    .mul(Mat4::scale(Vec3::new(0.94, 0.94, 1.0))),
+                spine_titanium,
+                0.90,
+                0.32,
             ));
 
-            // Deeply sculpted recessed dark-slate-blue anodized chevron carved INTO the bright crystal!
+            // Chevron cut into the front face: bevelled facets falling to a V-shaped groove
             draws.push(
                 DrawCall::pbr(
                     MeshId::ShieldChevron,
-                    core_m.mul(Mat4::translate(Vec3::new(0.0, -0.02, 0.06 + exp * 0.58))),
-                    hex_linear(0x2A4560),
-                    0.76,
-                    0.22,
+                    core_m.mul(Mat4::translate(Vec3::new(0.0, 0.02, 0.222 + exp * 0.58))),
+                    hex_linear(if self.snap.alert_mode {
+                        0xD79A96
+                    } else {
+                        0x9FCBE6
+                    }),
+                    0.58,
+                    0.20,
                 )
-                .with_emissive_tint(if self.snap.alert_mode { coral } else { glacier }, 0.14),
+                .with_emissive_tint(if self.snap.alert_mode { coral } else { glacier }, 0.10),
             );
 
-            // True 2-pass thick refractive optical crystal shield body (back bevels visible through front!)
+            // Thick moulded crystal block. Its relief comes from its bevels and from the light of
+            // the studio only: nothing is outlined.
             draws.push(
                 DrawCall::thick_glass(
                     MeshId::ShieldGlass,
                     core_m,
                     if self.snap.alert_mode {
-                        hex_linear(0x46151B)
+                        hex_linear(0x52202A)
                     } else {
-                        hex_linear(0x1C4266)
+                        hex_linear(0x21507A)
                     },
-                    0.34,
+                    0.30,
                     if self.snap.alert_mode { coral } else { glacier },
-                    1.05,
+                    0.52,
                 )
                 .with_sort_bias(-0.2),
             );
 
-            // Subtle inner recessed crystal catch-light bevel (clean glass glint, zero neon outline!)
-            draws.push(
-                DrawCall::additive_emissive(
-                    MeshId::ShieldRim,
-                    core_m
-                        .mul(Mat4::translate(Vec3::new(0.0, 0.0, 0.14 + exp * 0.25)))
-                        .mul(Mat4::scale(Vec3::new(0.86, 0.86, 0.88))),
-                    if self.snap.alert_mode { coral } else { glacier },
-                    0.46,
-                    0.56,
-                )
-                .with_sort_bias(-0.4),
-            );
-            draws.push(
-                DrawCall::additive_emissive(
-                    MeshId::ShieldRim,
-                    core_m
-                        .mul(Mat4::translate(Vec3::new(0.0, 0.0, 0.09)))
-                        .mul(Mat4::scale(Vec3::new(0.99, 0.99, 0.90))),
-                    if self.snap.alert_mode { coral } else { glacier },
-                    0.34,
-                    0.48,
-                )
-                .with_sort_bias(-0.35),
-            );
-
-            // Tight cohesive refractive glass orbital band + delicate ethereal additive light streams
-            // (tighter radii avoid overlapping SSH · dev on Accueil and match Concept 1!)
-            let ring_count = self.snap.security_level.clamp(1, 3);
-            let main_band_m = Mat4::translate(Vec3::new(
-                core_pos.x,
-                core_pos.y - 0.28 * core_scale,
-                core_pos.z,
-            ))
-            .mul(Mat4::rotate_x(1.38))
-            .mul(Mat4::rotate_z(0.03))
-            .mul(Mat4::rotate_y(time_secs * 0.12))
-            .mul(Mat4::scale(Vec3::new(
-                1.28 * core_scale,
-                1.28 * core_scale,
-                1.28 * core_scale,
-            )));
-            draws.push(
-                DrawCall::thick_glass(
-                    MeshId::TorusWide,
-                    main_band_m,
-                    hex_linear(0x183D5B),
-                    0.22,
-                    glacier,
-                    0.85,
-                )
-                .with_sort_bias(0.15),
-            );
-            for dz in [-0.022_f32, 0.022_f32] {
-                draws.push(
-                    DrawCall::additive_emissive(
-                        MeshId::TorusThin,
-                        main_band_m
-                            .mul(Mat4::translate(Vec3::new(0.0, 0.0, dz)))
-                            .mul(Mat4::scale(Vec3::new(1.022, 1.022, 1.0))),
-                        glacier,
-                        0.64,
-                        0.55,
-                    )
-                    .with_sort_bias(0.10),
-                );
-            }
-
-            let orbit_specs: [(f32, f32, f32, f32, bool); 2] = [
-                (1.44 * core_scale, 1.24, -0.10, -0.14, ring_count >= 2),
-                (
-                    1.60 * core_scale,
-                    1.42,
-                    0.08,
-                    0.12,
-                    ring_count >= 3 || self.snap.system_shield_state == "active",
-                ),
+            // Thin ribbons of light circling the crystal, one per protection level
+            let hub = Vec3::new(core_pos.x, core_pos.y - 0.26 * core_scale, core_pos.z);
+            let level = self.snap.security_level.clamp(1, 3);
+            let sealed = self.snap.system_shield_state == "active";
+            // Radius, width, tilt around x, tilt around z, lit
+            let ribbons: [(f32, f32, f32, f32, bool); 3] = [
+                (1.28, 0.120, 1.38, 0.03, true),
+                (1.45, 0.080, 1.25, -0.14, level >= 2),
+                (1.62, 0.060, 1.43, 0.12, level >= 3 || sealed),
             ];
-            for (i, &(rad, tilt_x, speed_y, tilt_z, active)) in orbit_specs.iter().enumerate() {
-                let rm = Mat4::translate(Vec3::new(
-                    core_pos.x,
-                    core_pos.y - 0.24 * core_scale,
-                    core_pos.z,
-                ))
-                .mul(Mat4::rotate_x(tilt_x))
-                .mul(Mat4::rotate_z(tilt_z))
-                .mul(Mat4::rotate_y(time_secs * speed_y))
-                .mul(Mat4::scale(Vec3::new(rad, rad, rad)));
+            for (i, (radius, width, tilt_x, tilt_z, lit)) in ribbons.into_iter().enumerate() {
+                let fi = i as f32;
+                let sway = (time_secs * 0.22 + fi * 1.9).sin() * 0.018;
+                let r = radius * core_scale;
+                let ring = Mat4::translate(hub)
+                    .mul(Mat4::rotate_x(tilt_x + sway))
+                    .mul(Mat4::rotate_z(tilt_z - sway))
+                    .mul(Mat4::scale(Vec3::new(r, r, 1.0)));
+                let (tint, veil, core) = if lit {
+                    (alert_col, 0.36, 0.62)
+                } else {
+                    (hex_linear(0x3B5670), 0.18, 0.16)
+                };
                 draws.push(
-                    DrawCall::additive_emissive(
-                        MeshId::TorusThin,
-                        rm,
-                        if active {
-                            alert_col
-                        } else {
-                            hex_linear(0x3B5670)
-                        },
-                        if active { 0.68 } else { 0.24 },
-                        if active { 0.62 } else { 0.22 },
-                    )
-                    .with_sort_bias(0.25 + i as f32 * 0.1),
+                    DrawCall::optical_ribbon(ring, width, tint, 0.62, veil)
+                        .with_sort_bias(0.20 + fi * 0.1),
                 );
-                if active {
-                    draws.push(
-                        DrawCall::glass(
-                            MeshId::TorusWide,
-                            rm.mul(Mat4::scale(Vec3::new(0.985, 0.985, 0.85))),
-                            hex_linear(0x14334D),
-                            0.09,
-                            glacier,
-                            0.48,
-                        )
-                        .with_sort_bias(0.32 + i as f32 * 0.1),
-                    );
-                }
+                draws.push(
+                    DrawCall::optical_ribbon(ring, width * 0.24, glacier, 0.95, core)
+                        .with_sort_bias(0.15 + fi * 0.1),
+                );
             }
 
-            // 24 twinkling micro-particles streaming along the orbital ribbons
-            for k in 0..24_usize {
+            // Out-of-focus dust drifting along the ribbons
+            for k in 0..20_usize {
                 let kf = k as f32;
-                let a = time_secs * (0.22 + (k % 5) as f32 * 0.04) + kf * 0.62;
+                let a = time_secs * (0.16 + (k % 5) as f32 * 0.03) + kf * 0.62;
                 let orbit_r = (1.20 + (k % 4) as f32 * 0.14) * core_scale;
-                let tilt_y = ((a * 1.0 + kf * 0.9).sin() * 0.22 - 0.24) * core_scale;
-                let z_depth = a.sin() * orbit_r * 0.40;
-                let mp = core_pos + Vec3::new(a.cos() * orbit_r, tilt_y, z_depth);
-                let sz = (0.016 + (k % 4) as f32 * 0.0075) * core_scale;
-                draws.push(DrawCall::additive_emissive(
-                    MeshId::Sphere,
-                    Mat4::translate(mp).mul(Mat4::scale(Vec3::new(sz, sz, sz))),
-                    if k % 3 == 0 { glacier } else { alert_col },
-                    1.55,
-                    0.85,
+                let y = ((a + kf * 0.9).sin() * 0.24 - 0.24) * core_scale;
+                let at = core_pos + Vec3::new(a.cos() * orbit_r, y, a.sin() * orbit_r * 0.40);
+                let size = (0.050 + (k % 4) as f32 * 0.024) * core_scale;
+                let twinkle = 0.75 + 0.25 * (time_secs * 0.9 + kf * 1.7).sin();
+                draws.push(DrawCall::soft_volumetric_aura(
+                    Mat4::translate(at).mul(Mat4::scale(Vec3::new(size, size, size))),
+                    if k.is_multiple_of(3) {
+                        glacier
+                    } else {
+                        alert_col
+                    },
+                    1.30,
+                    0.46 * twinkle,
                 ));
             }
         }
@@ -823,11 +777,12 @@ impl MainScene {
                     DrawCall::etched_glass(
                         MeshId::LeftSweepRibbon,
                         Mat4::IDENTITY,
-                        hex_linear(0x102840),
-                        0.15,
+                        hex_linear(0x173A58),
+                        0.12,
                         glacier,
-                        0.92,
+                        0.30,
                     )
+                    .as_ribbon()
                     .with_sort_bias(1.4),
                 );
                 draws.push(
@@ -835,13 +790,13 @@ impl MainScene {
                         MeshId::LeftSweepRailTop,
                         Mat4::IDENTITY,
                         glacier,
-                        0.95,
-                        0.72,
+                        0.55,
+                        0.42,
                     )
                     .with_sort_bias(1.2),
                 );
                 draws.push(
-                    DrawCall::filament(MeshId::LeftSweepRailBot, Mat4::IDENTITY, cyan, 0.78, 0.58)
+                    DrawCall::filament(MeshId::LeftSweepRailBot, Mat4::IDENTITY, cyan, 0.40, 0.32)
                         .with_sort_bias(1.2),
                 );
             }
@@ -880,7 +835,7 @@ impl MainScene {
                         },
                         0.14 + fi * 0.10,
                         if is_front { glacier } else { cyan },
-                        0.72 + fi * 0.24 + if is_front { slide * 0.40 } else { 0.0 },
+                        0.34 + fi * 0.12 + if is_front { slide * 0.30 } else { 0.0 },
                     )
                     .with_sort_bias((2 - i) as f32 * 0.38),
                 );
@@ -928,66 +883,47 @@ impl MainScene {
                 0.24,
             ));
 
-            // Real refractive brilliant-cut crystal diamond sparkling clearly through the ajar seams!
-            let diamond_sc = (0.78 + open * 0.44) * orb_sc;
-            let main_sm =
-                Mat4::translate(vault_pos + Vec3::new(0.0, (time_secs * 1.4).sin() * 0.035, 0.0))
-                    .mul(Mat4::rotate_y(time_secs * 0.65))
-                    .mul(Mat4::scale(Vec3::new(
-                        diamond_sc,
-                        diamond_sc * 1.14,
-                        diamond_sc,
-                    )));
-            // Bright inner icy-cyan diamond heart emitting real local cyan point light onto the petals!
-            draws.push(
-                DrawCall::additive_emissive(
-                    MeshId::SecretShard,
-                    main_sm.mul(Mat4::scale(Vec3::new(0.54, 0.54, 0.54))),
-                    glacier,
-                    1.65 + open * 0.45,
-                    0.95,
-                )
-                .with_point_light(cyan, 1.6 + open * 4.8, 3.6)
-                .with_sort_bias(0.25),
-            );
-            // Outer high-IOR faceted refractive diamond shell with dispersion fire
+            // Brilliant-cut stone, seen from the home page through the gaps between the petals
+            let gem_sc = (0.86 + open * 0.38) * orb_sc;
+            let hover_y = (time_secs * 1.4).sin() * 0.035;
+            let gem_m = Mat4::translate(vault_pos + Vec3::new(0.0, hover_y, 0.0))
+                .mul(Mat4::rotate_y(time_secs * 0.42))
+                .mul(Mat4::rotate_z(0.10))
+                .mul(Mat4::scale(Vec3::new(gem_sc, gem_sc * 1.12, gem_sc)));
             draws.push(
                 DrawCall::diamond_crystal(
                     MeshId::SecretShard,
-                    main_sm,
-                    hex_linear(0x88E8FF),
+                    gem_m,
+                    hex_linear(0xA6EEFF),
                     cyan,
-                    0.88 + open * 0.35,
+                    0.62 + open * 0.20,
                 )
+                .with_point_light(cyan, 1.7 + open * 4.4, 3.6)
                 .with_sort_bias(0.15),
             );
-            // Silky Fresnel-soft volumetric cyan mist glowing around the diamond (ZERO hard ball edge!)
-            draws.push(
-                DrawCall::soft_volumetric_aura(
-                    Mat4::translate(vault_pos).mul(Mat4::scale(Vec3::new(
-                        (0.76 + open * 0.22) * orb_sc,
-                        (0.76 + open * 0.22) * orb_sc,
-                        (0.76 + open * 0.22) * orb_sc,
-                    ))),
-                    cyan,
-                    0.55 + open * 0.35,
-                    0.58,
-                )
-                .with_sort_bias(0.30),
-            );
-            // Delicate inner glowing calibration ring framing the crystal chamber
-            draws.push(DrawCall::additive_emissive(
-                MeshId::TorusThin,
-                Mat4::translate(vault_pos)
-                    .mul(Mat4::rotate_x(FRAC_PI_2))
-                    .mul(Mat4::scale(Vec3::new(
-                        (0.58 + open * 0.16) * orb_sc,
-                        (0.58 + open * 0.16) * orb_sc,
-                        (0.58 + open * 0.16) * orb_sc,
-                    ))),
+            // Its glow: a small bright heart inside a wide faint mist, both without any silhouette
+            for (size, strength, veil, bias) in [
+                (0.30 + open * 0.08, 1.50, 0.50, 0.25_f32),
+                (0.92 + open * 0.22, 0.50, 0.46, 0.30),
+            ] {
+                let d = size * orb_sc;
+                let mist = Mat4::translate(vault_pos).mul(Mat4::scale(Vec3::new(d, d, d)));
+                draws.push(
+                    DrawCall::soft_volumetric_aura(mist, cyan, strength, veil)
+                        .with_sort_bias(bias),
+                );
+            }
+            // Ribbon of light around the waist of the stone
+            let waist = (0.60 + open * 0.16) * orb_sc;
+            let waist_m = Mat4::translate(vault_pos)
+                .mul(Mat4::rotate_x(FRAC_PI_2))
+                .mul(Mat4::scale(Vec3::new(waist, waist, 1.0)));
+            draws.push(DrawCall::optical_ribbon(
+                waist_m,
+                0.050 * orb_sc,
                 glacier,
-                1.05 + open * 0.40,
-                0.78,
+                0.95,
+                0.56,
             ));
 
             // Orbiting secondary crystal facets floating inside the chamber
@@ -1018,7 +954,7 @@ impl MainScene {
                 ));
             }
 
-            // 6 precision-stepped silver-titanium petals + recessed dark-anodized mechanical inner liners!
+            // Six petals, each with its ribbed inner side
             let petal_spin = if self.domain == Domain::Vault {
                 0.0
             } else {
@@ -1033,21 +969,21 @@ impl MainScene {
                     .mul(Mat4::rotate_y(lon))
                     .mul(Mat4::rotate_x(tilt))
                     .mul(Mat4::scale(Vec3::new(orb_sc, orb_sc, orb_sc)));
-                // Satin bead-blasted titanium-ceramic outer petal (silky Concept 1 metallic sheen!)
+                // Satin titanium-ceramic shell: broad soft reflections, no black and white stripes
                 draws.push(DrawCall::pbr(
                     MeshId::VaultPetal,
                     pm,
-                    brushed_titanium,
-                    0.74,
-                    0.31,
+                    satin_ceramic,
+                    0.56,
+                    0.44,
                 ));
-                // Dark anodized recessed internal mechanical rib liner (catches the cyan point light!)
+                // Dark anodized ribs on the inside, lit by the stone
                 draws.push(DrawCall::pbr(
                     MeshId::VaultPetalLiner,
                     pm,
                     dark_titan,
-                    0.78,
-                    0.38,
+                    0.72,
+                    0.40,
                 ));
             }
 
@@ -1069,9 +1005,9 @@ impl MainScene {
                     draws.push(DrawCall::pbr(
                         MeshId::VaultPolarCap,
                         cm,
-                        brushed_titanium,
-                        0.74,
-                        0.31,
+                        satin_ceramic,
+                        0.56,
+                        0.44,
                     ));
                 }
             }
@@ -1089,16 +1025,11 @@ impl MainScene {
                     0.92,
                     0.22,
                 ));
-                let led_m = Mat4::translate(hr_pos + Vec3::new(side * 0.025, 0.0, 0.0)).mul(
-                    Mat4::scale(Vec3::new(0.11 * orb_sc, 0.11 * orb_sc, 0.11 * orb_sc)),
-                );
-                draws.push(DrawCall::additive_emissive(
-                    MeshId::Sphere,
-                    led_m,
-                    cyan,
-                    1.45,
-                    0.95,
-                ));
+                // Status light glowing at the bottom of the bore
+                let d = 0.24 * orb_sc;
+                let led_m = Mat4::translate(hr_pos + Vec3::new(side * 0.02, 0.0, 0.0))
+                    .mul(Mat4::scale(Vec3::new(d, d, d)));
+                draws.push(DrawCall::soft_volumetric_aura(led_m, cyan, 1.35, 0.80));
             }
         }
 
@@ -1174,25 +1105,35 @@ impl MainScene {
                         MeshId::SshCapsule,
                         nm,
                         if env == "prod" {
-                            hex_linear(0x988890)
+                            hex_linear(0xA8969C)
                         } else {
                             porcelain_silver
                         },
-                        0.86,
-                        0.20,
+                        0.88,
+                        0.27,
                     )
-                    .with_emissive_tint(n_col, 0.04)
+                    .with_emissive_tint(n_col, 0.02)
                     .with_hover(2.0),
                 );
-                // Soft luminous translucent top status diffuser deck
+                // Status lens set in the recessed deck, lit from below in the colour of the host
+                let deck = nm.mul(Mat4::translate(Vec3::new(0.0, 0.082, 0.0)));
                 draws.push(DrawCall::glass(
                     MeshId::SshLid,
-                    nm.mul(Mat4::translate(Vec3::new(0.0, 0.115, 0.0))),
+                    deck,
                     n_col,
-                    0.54,
-                    if env == "prod" { coral } else { glacier },
-                    1.25,
+                    0.46,
+                    n_col,
+                    1.05,
                 ));
+                draws.push(
+                    DrawCall::soft_volumetric_aura(
+                        deck.mul(Mat4::scale(Vec3::new(0.40, 0.10, 0.40))),
+                        n_col,
+                        1.10,
+                        0.55,
+                    )
+                    .with_sort_bias(-0.05),
+                );
                 // Blown crystal-clear refractive optical glass bubble (ZERO harsh marker outline!)
                 draws.push(
                     DrawCall::blown_glass_bubble(
@@ -1211,15 +1152,10 @@ impl MainScene {
 
                 // Selection halo when clicked in Garde SSH
                 if is_selected {
-                    draws.push(DrawCall::additive_emissive(
-                        MeshId::TorusThin,
-                        Mat4::translate(np + Vec3::new(0.0, -0.14, 0.0))
-                            .mul(Mat4::rotate_x(FRAC_PI_2))
-                            .mul(Mat4::scale(Vec3::new(0.56, 0.56, 0.56))),
-                        glacier,
-                        1.35,
-                        0.88,
-                    ));
+                    let halo_m = Mat4::translate(np + Vec3::new(0.0, -0.14, 0.0))
+                        .mul(Mat4::rotate_x(FRAC_PI_2))
+                        .mul(Mat4::scale(Vec3::new(0.58, 0.58, 1.0)));
+                    draws.push(DrawCall::optical_ribbon(halo_m, 0.070, glacier, 1.10, 0.72));
                 }
 
                 // Sleek upright luminous 60s gauge arc framing `dev` cleanly (open gap centered at 6 o'clock!)
@@ -1267,67 +1203,44 @@ impl MainScene {
                         DrawCall::thick_glass(
                             MeshId::ProdShieldGlass,
                             sm,
-                            hex_linear(0x52151B),
-                            0.24,
+                            hex_linear(0x6A1D24),
+                            0.26,
                             coral,
-                            1.08,
+                            0.74,
                         )
                         .with_sort_bias(-0.35),
                     );
-                    // Slender luminous coral specular rim
-                    draws.push(
-                        DrawCall::additive_emissive(MeshId::ProdShieldRim, sm, coral, 0.85, 0.76)
-                            .with_sort_bias(-0.45),
-                    );
                 }
 
-                // Multi-strand additive optical energy streams + drifting photon particles!
+                // One organic stream of light per link: it rises from the lens of the hub and dives into
+                // the lens of the host, a fine core inside a wide halo that has no edge
                 if np != hub_pos {
-                    let mid_lift = Vec3::new(0.0, 0.42, 0.20);
-                    let strands: [(Vec3, f32, f32, [f32; 3]); 3] = [
-                        (Vec3::ZERO, 0.0075, 1.25, glacier),
-                        (Vec3::new(0.0, 0.08, 0.06), 0.0045, 0.72, n_col),
-                        (Vec3::new(0.04, -0.06, -0.05), 0.0042, 0.65, n_col),
-                    ];
-                    for (off, rad, strg, s_col) in strands {
-                        let tube = bezier_tube(
-                            hub_pos,
-                            hub_pos + mid_lift + off,
-                            np + mid_lift + off * 1.15,
-                            np,
-                            rad,
-                            26,
-                            6,
-                        );
+                    let from = hub_pos + Vec3::new(0.0, 0.10, 0.0);
+                    let to = np + Vec3::new(0.0, 0.10, 0.0);
+                    let sway = (time_secs * 0.6 + idx as f32 * 1.7).sin() * 0.035;
+                    let rise = Vec3::new(sway, 0.46, 0.14);
+                    let (c1, c2) = (from + rise, to + rise * 0.85);
+                    for (radius, colour, strength, alpha) in [
+                        (0.085_f32, n_col, 0.62_f32, 0.42_f32),
+                        (0.030, n_col, 1.05, 0.62),
+                        (0.011, glacier, 1.70, 0.80),
+                    ] {
                         extras.push((
-                            tube,
-                            DrawCall::filament(
-                                MeshId::TorusThin,
-                                Mat4::IDENTITY,
-                                s_col,
-                                strg,
-                                0.80,
-                            ),
+                            bezier_tube(from, c1, c2, to, radius, 40, 12),
+                            DrawCall::light_stream(Mat4::IDENTITY, colour, strength, alpha),
                         ));
                     }
-                    // 3 bright travelling micro-photon particles gliding along the energy stream
-                    for p_i in 0..3_usize {
-                        let pt = ((time_secs * 0.28 + idx as f32 * 0.37 + p_i as f32 * 0.31) % 1.0)
-                            .clamp(0.06, 0.94);
-                        let p_bead = crate::engine::math::cubic_bezier(
-                            hub_pos,
-                            hub_pos + mid_lift,
-                            np + mid_lift,
-                            np,
-                            pt,
-                        );
-                        let bsz = if p_i == 0 { 0.046 } else { 0.028 };
-                        draws.push(DrawCall::additive_emissive(
-                            MeshId::Sphere,
-                            Mat4::translate(p_bead).mul(Mat4::scale(Vec3::new(bsz, bsz, bsz))),
-                            if p_i == 0 { glacier } else { n_col },
-                            1.85,
-                            0.95,
+                    // Photons gliding along the stream
+                    for k in 0..2_usize {
+                        let run = time_secs * 0.22 + idx as f32 * 0.37 + k as f32 * 0.5;
+                        let t = (run % 1.0).clamp(0.08, 0.92);
+                        let at = crate::engine::math::cubic_bezier(from, c1, c2, to, t);
+                        let d = 0.12 * (t * PI).sin();
+                        draws.push(DrawCall::soft_volumetric_aura(
+                            Mat4::translate(at).mul(Mat4::scale(Vec3::new(d, d, d))),
+                            glacier,
+                            1.60,
+                            0.75,
                         ));
                     }
                 }
@@ -1346,14 +1259,10 @@ impl MainScene {
                 glacier,
                 1.15,
             ));
-            draws.push(DrawCall::additive_emissive(
-                MeshId::TorusThin,
-                gm.mul(Mat4::rotate_x(1.22))
-                    .mul(Mat4::scale(Vec3::new(1.42, 1.42, 1.42))),
-                cyan,
-                1.05,
-                0.76,
-            ));
+            let orbit = gm
+                .mul(Mat4::rotate_x(1.22))
+                .mul(Mat4::scale(Vec3::new(1.42, 1.42, 1.0)));
+            draws.push(DrawCall::optical_ribbon(orbit, 0.110, cyan, 0.70, 0.50));
         }
 
         // ── 6. LOWER FOREGROUND: Curved Optical Decision Ribbon (Accueil ONLY!) ──
@@ -1365,18 +1274,19 @@ impl MainScene {
                 DrawCall::glass(
                     MeshId::DecisionRibbon,
                     rib_m,
-                    hex_linear(0x0E2136),
-                    0.18,
+                    hex_linear(0x15304A),
+                    0.16,
                     glacier,
-                    0.90,
+                    0.30,
                 )
+                .as_ribbon()
                 .with_sort_bias(0.5),
             );
-            // Crisp upper & lower glass edge rails + central glowing timeline fiber
+            // Polished edges of the glass and the fine fibre of the timeline
             for (y_off, col_r, strength, alpha) in [
-                (0.17, glacier, 1.05, 0.72),
-                (-0.17, cyan, 0.85, 0.56),
-                (0.0, glacier, 0.78, 0.42),
+                (0.17, glacier, 0.60, 0.44),
+                (-0.17, cyan, 0.42, 0.34),
+                (0.0, glacier, 0.80, 0.46),
             ] {
                 draws.push(DrawCall::filament(
                     MeshId::DecisionRibbonRail,
@@ -1393,13 +1303,14 @@ impl MainScene {
                 let local_p =
                     Vec3::new(sa * rib_radius, 0.0, (1.0 - ca) * rib_radius * 0.65 + 0.03);
                 let wp = rib_m.transform_point(local_p);
-                draws.push(DrawCall::additive_emissive(
-                    MeshId::Sphere,
-                    Mat4::translate(wp).mul(Mat4::scale(Vec3::new(0.065, 0.065, 0.065))),
-                    glacier,
-                    1.65,
-                    0.96,
-                ));
+                for (d, strength) in [(0.20_f32, 0.80_f32), (0.08, 1.90)] {
+                    draws.push(DrawCall::soft_volumetric_aura(
+                        Mat4::translate(wp).mul(Mat4::scale(Vec3::new(d, d, d))),
+                        glacier,
+                        strength,
+                        0.80,
+                    ));
+                }
                 if let Some((sp, _)) = project_to_screen(vp, wp, width, height) {
                     self.ribbon_anchors.push(sp);
                 }
@@ -1442,9 +1353,10 @@ impl MainScene {
             21.0,
             rgba_hex(palette::TEXT_PRIMARY, 0.98),
         );
+        let brand_line = 20.0 + ui.ascent(FontStyle::Bold, 21.0);
         ui.text_raw(
             86.0,
-            25.0,
+            brand_line - ui.ascent(FontStyle::Regular, 12.2),
             &format!(
                 "Niveau {} · {}",
                 self.snap.security_level, self.snap.level_label
@@ -1686,8 +1598,8 @@ impl MainScene {
                 ToastKind::Error => (palette::CORAL_BG, palette::CORAL, 0xFFD6D2),
                 ToastKind::Info => (0x14283D, palette::CYAN, palette::TEXT_PRIMARY),
             };
-            let tw = (msg.len() as f32 * 6.8 + 70.0)
-                .clamp(260.0, 500.0)
+            let tw = (ui.text_width(msg, FontStyle::Bold, 11.8) + 66.0)
+                .clamp(220.0, 540.0)
                 .min(width - 260.0);
             let tr = Rect::new((width - tw) * 0.5, 18.0, tw, 34.0);
             ui.shadow(tr, 17.0, 16.0, rgba_hex(rim, 0.25));
@@ -1701,10 +1613,8 @@ impl MainScene {
                 0.98,
                 0.35,
             );
-            ui.text_elided(
-                tr.x + 16.0,
-                tr.y + 9.0,
-                tr.w - 48.0,
+            ui.text_left(
+                Rect::new(tr.x + 18.0, tr.y, tr.w - 54.0, tr.h),
                 msg,
                 FontStyle::Bold,
                 11.8,
@@ -1712,7 +1622,7 @@ impl MainScene {
             );
             if ui.button_glass(
                 "toast_x",
-                Rect::new(tr.x + tr.w - 28.0, tr.y + 5.0, 22.0, 22.0),
+                Rect::new(tr.x + tr.w - 28.0, tr.y + 6.0, 22.0, 22.0),
                 "×",
                 false,
                 false,
@@ -1814,6 +1724,21 @@ impl MainScene {
         for (dom, wp, title, sub) in &anchors {
             if let Some((sp, _)) = project_to_screen(vp, *wp, width, height) {
                 let hov = self.hover_domain == Some(*dom);
+                let half_w = ui
+                    .text_width(sub, FontStyle::Regular, 12.2)
+                    .max(ui.text_width(title, FontStyle::Bold, 14.2))
+                    * 0.5;
+                let (top, tall) = if title.is_empty() {
+                    (-6.0, 14.0)
+                } else {
+                    (-8.0, 30.0)
+                };
+                ui.shadow(
+                    Rect::new(sp.x - half_w, sp.y + top, half_w * 2.0, tall),
+                    tall * 0.5,
+                    20.0,
+                    rgba_hex(0x050B15, 0.40),
+                );
                 if !title.is_empty() {
                     ui.text_centered(
                         Rect::new(sp.x - 110.0, sp.y - 12.0, 220.0, 22.0),
@@ -1952,9 +1877,9 @@ impl MainScene {
         ui.text_raw(
             x,
             y,
-            "Accès direct bloqué · Lecture unique via `malo guard request`",
+            "Accès direct bloqué · Lecture unique via « malo guard request »",
             FontStyle::Regular,
-            11.2,
+            11.8,
             rgba_hex(palette::TEXT_SECONDARY, 0.90),
         );
         y += 24.0;
@@ -1992,7 +1917,7 @@ impl MainScene {
         if ui.button_glass(
             "btn_test_w",
             Rect::new(sx + siw - 50.0, s1.y + 8.0, 50.0, 32.0),
-            "Écr.",
+            "Écrire",
             false,
             self.rule_test_write,
         ) {
@@ -2200,7 +2125,7 @@ impl MainScene {
                 _ => 0x0E2235,
             };
             let is_sel = self.selected_ssh_alias.as_deref() == Some(alias.as_str());
-            let pw = (alias.len() as f32 * 7.6 + 26.0).clamp(84.0, 140.0);
+            let pw = (ui.text_width(alias, FontStyle::Bold, 11.2) + 28.0).clamp(76.0, 150.0);
             let nid = node_ids.get(i).copied().unwrap_or("snode_0");
             if ui.frosted_pill_button(
                 nid,
@@ -2263,7 +2188,7 @@ impl MainScene {
         let siw = s1.w - 20.0;
         ui.text_input(
             "sim_alias",
-            Rect::new(sx, s1.y + 7.0, 96.0, 30.0),
+            Rect::new(sx, s1.y + 8.0, 96.0, 30.0),
             &self.sim_alias,
             "alias",
             false,
@@ -2271,7 +2196,7 @@ impl MainScene {
         );
         ui.text_input(
             "sim_cmd",
-            Rect::new(sx + 102.0, s1.y + 7.0, siw - 190.0, 30.0),
+            Rect::new(sx + 102.0, s1.y + 8.0, siw - 190.0, 30.0),
             &self.sim_cmd,
             "Commande SSH (ex. uptime)",
             false,
@@ -2279,7 +2204,7 @@ impl MainScene {
         );
         if ui.button_glass(
             "btn_sim",
-            Rect::new(sx + siw - 82.0, s1.y + 7.0, 82.0, 30.0),
+            Rect::new(sx + siw - 82.0, s1.y + 8.0, 82.0, 30.0),
             "Simuler",
             false,
             false,
@@ -2310,7 +2235,7 @@ impl MainScene {
 
         // Stratum 2: Add / Edit Host Deck
         let is_editing = self.editing_host_idx.is_some();
-        let s2 = Rect::new(x, y, iw, 152.0);
+        let s2 = Rect::new(x, y, iw, 166.0);
         ui.section_deck(
             s2,
             if is_editing {
@@ -2321,7 +2246,7 @@ impl MainScene {
         );
         let fx = s2.x + 10.0;
         let fiw = s2.w - 20.0;
-        let mut fy = s2.y + 8.0;
+        let mut fy = s2.y + 10.0;
 
         let form_hdr = if let Some(idx) = self.editing_host_idx {
             let orig = self
@@ -2378,7 +2303,7 @@ impl MainScene {
             "host_user",
             Rect::new(fx, fy, u_w, 28.0),
             &self.new_host_user,
-            "user",
+            "utilisateur",
             false,
             None,
         );
@@ -2405,14 +2330,14 @@ impl MainScene {
             "host_id",
             Rect::new(fx, fy, half_w, 28.0),
             &self.new_host_id,
-            "Clé -i (opt.)",
+            "Clé privée (facultatif)",
             false,
             None,
         );
         let pwd_ph = if is_editing && self.editing_host_has_pwd {
-            "Vide = conserver mdp"
+            "Vide : mot de passe conservé"
         } else {
-            "Mdp coffre (opt.)"
+            "Mot de passe (facultatif)"
         };
         ui.text_input(
             "host_pwd",
@@ -2549,29 +2474,33 @@ impl MainScene {
                     if is_ed { 1.4 } else { 1.0 },
                     0.28,
                 );
-                ui.text_raw(
-                    rr.x + 12.0,
-                    rr.y + 8.0,
-                    &format!("{}  [{}]", h.alias, h.environment),
-                    FontStyle::Bold,
-                    12.2,
-                    rgba_hex(palette::TEXT_PRIMARY, 1.0),
-                );
+                let name_w = ui
+                    .text_width(&h.alias, FontStyle::Bold, 12.4)
+                    .min(rr.w - 210.0);
                 ui.text_elided(
                     rr.x + 12.0,
-                    rr.y + 25.0,
+                    rr.y + 8.0,
+                    name_w + 1.0,
+                    &h.alias,
+                    FontStyle::Bold,
+                    12.4,
+                    rgba_hex(palette::TEXT_PRIMARY, 1.0),
+                );
+                ui.tag(rr.x + name_w + 22.0, rr.y + 14.5, &h.environment, badge_c);
+                ui.text_elided(
+                    rr.x + 12.0,
+                    rr.y + 26.0,
                     rr.w - 138.0,
                     &format!("{} · {}", h.target, h.auth_label),
                     FontStyle::Mono,
                     10.4,
                     rgba_hex(palette::TEXT_SECONDARY, 0.92),
                 );
-                if (row_hov && ui.input.mouse_clicked)
-                    || ui.button_row(
-                        Rect::new(rr.x + rr.w - 118.0, rr.y + 11.0, 52.0, 24.0),
-                        "Éditer",
-                    )
-                {
+                let edit = ui.button_row(
+                    Rect::new(rr.x + rr.w - 118.0, rr.y + 11.0, 52.0, 24.0),
+                    "Éditer",
+                );
+                if edit || (row_hov && ui.input.mouse_clicked) {
                     self.begin_edit_host(h);
                 }
                 if ui.button_row(
@@ -2619,13 +2548,15 @@ impl MainScene {
         }
         y += 30.0;
 
-        let info_r = Rect::new(x, y, iw, 44.0);
+        let notice = "60 s min · Notification & audit obligatoires · Jamais en production.";
+        let notice_h = ui.wrapped_height(iw - 28.0, notice, FontStyle::Regular, 11.8);
+        let info_r = Rect::new(x, y, iw, notice_h + 17.0);
         ui.section_deck(info_r, palette::CYAN);
         ui.text_wrapped(
-            info_r.x + 12.0,
+            info_r.x + 14.0,
             info_r.y + 10.0,
-            info_r.w - 24.0,
-            "60 s min · Notification & audit obligatoires · Jamais en production.",
+            info_r.w - 28.0,
+            notice,
             FontStyle::Regular,
             11.8,
             rgba_hex(palette::CYAN, 0.95),
@@ -2685,7 +2616,11 @@ impl MainScene {
                     rr.x + 14.0,
                     rr.y + 30.0,
                     rr.w - 104.0,
-                    &format!("ID {} · {}", g.short_id, g.time),
+                    &format!(
+                        "ID {} · dernier usage {} UTC",
+                        g.short_id,
+                        short_time(&g.time)
+                    ),
                     FontStyle::Mono,
                     10.5,
                     rgba_hex(palette::TEXT_MUTED, 1.0),
@@ -2765,17 +2700,17 @@ impl MainScene {
             y,
             "Injection aveugle ChaCha20-Poly1305 · Valeurs jamais réaffichées",
             FontStyle::Regular,
-            11.0,
+            11.8,
             rgba_hex(palette::CYAN, 0.92),
         );
         y += 22.0;
 
         // Stratum 1: Seal new secret deck
-        let s1 = Rect::new(x, y, iw, 144.0);
+        let s1 = Rect::new(x, y, iw, 150.0);
         ui.section_deck(s1, palette::CYAN);
         let sx = s1.x + 10.0;
         let siw = s1.w - 20.0;
-        let mut sy = s1.y + 8.0;
+        let mut sy = s1.y + 10.0;
 
         ui.text_input(
             "sec_name",
@@ -2888,27 +2823,41 @@ impl MainScene {
                     1.0,
                     0.26,
                 );
+                // Name first, then the variable it feeds, lighter and on the same baseline
+                let name_w = ui
+                    .text_width(&s.name, FontStyle::Bold, 12.4)
+                    .min(rr.w * 0.44);
+                let line = rr.y + 8.0 + ui.ascent(FontStyle::Bold, 12.4);
                 ui.text_elided(
                     rr.x + 12.0,
                     rr.y + 8.0,
-                    rr.w - 86.0,
-                    &format!("{}  ·  ${}", s.name, s.env_var),
+                    name_w + 1.0,
+                    &s.name,
                     FontStyle::Bold,
-                    12.0,
+                    12.4,
                     rgba_hex(palette::TEXT_PRIMARY, 1.0),
                 );
                 ui.text_elided(
+                    rr.x + name_w + 24.0,
+                    line - ui.ascent(FontStyle::Mono, 11.4),
+                    rr.w - name_w - 124.0,
+                    &format!("${}", s.env_var),
+                    FontStyle::Mono,
+                    11.4,
+                    rgba_hex(palette::GLACIER, 0.82),
+                );
+                ui.text_elided(
                     rr.x + 12.0,
-                    rr.y + 26.0,
-                    rr.w - 86.0,
+                    rr.y + 27.0,
+                    rr.w - 106.0,
                     &format!("{} · {} · {}", s.kind, s.fingerprint, s.description),
                     FontStyle::Mono,
                     10.2,
                     rgba_hex(palette::TEXT_MUTED, 1.0),
                 );
                 if ui.button_row(
-                    Rect::new(rr.x + rr.w - 66.0, rr.y + 12.0, 56.0, 24.0),
-                    "Suppr.",
+                    Rect::new(rr.x + rr.w - 84.0, rr.y + 12.0, 74.0, 24.0),
+                    "Supprimer",
                 ) {
                     self.confirm = Some((
                         "Supprimer ce secret ?".to_owned(),
@@ -2952,7 +2901,7 @@ impl MainScene {
             y,
             "Règles déterministes multi-IA (.malo/rules.md, AGENTS.md, GEMINI.md, manifeste SHA-256)",
             FontStyle::Regular,
-            11.0,
+            11.8,
             rgba_hex(palette::TEXT_SECONDARY, 0.90),
         );
         y += 24.0;
@@ -3217,54 +3166,39 @@ impl MainScene {
         );
         y += 38.0;
 
-        // Crisp subtle column header bar for clean security-console hierarchy
-        let hdr_r = Rect::new(x, y, iw, 22.0);
-        ui.text_raw(
-            hdr_r.x + 12.0,
-            hdr_r.y + 4.0,
-            "#",
-            FontStyle::Bold,
-            10.2,
-            rgba_hex(palette::TEXT_MUTED, 0.85),
-        );
-        ui.text_raw(
-            hdr_r.x + 64.0,
-            hdr_r.y + 4.0,
-            "DÉCISION",
-            FontStyle::Bold,
-            10.0,
-            rgba_hex(palette::TEXT_MUTED, 0.85),
-        );
-        ui.text_raw(
-            hdr_r.x + 158.0,
-            hdr_r.y + 4.0,
-            "MODULE",
-            FontStyle::Bold,
-            10.0,
-            rgba_hex(palette::TEXT_MUTED, 0.85),
-        );
-        ui.text_raw(
-            hdr_r.x + 228.0,
-            hdr_r.y + 4.0,
-            "CIBLE / COMMANDE",
-            FontStyle::Bold,
-            10.0,
-            rgba_hex(palette::TEXT_MUTED, 0.85),
-        );
-        ui.text_raw(
-            hdr_r.x + hdr_r.w - 76.0,
-            hdr_r.y + 4.0,
-            "HEURE",
-            FontStyle::Bold,
-            10.0,
-            rgba_hex(palette::TEXT_MUTED, 0.85),
-        );
-        y += 24.0;
-
+        // Column heads stand exactly over the rows, with or without a scrollbar
+        let head_y = y;
+        y += 26.0;
         let list_r = Rect::new(x, y, iw, (p.y + p.h - y - 14.0).max(60.0));
         let content_h = self.snap.audit_rows.len() as f32 * 44.0;
         self.max_scroll = (content_h - list_r.h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
+        let row_w = if self.max_scroll > 2.0 {
+            list_r.w - 10.0
+        } else {
+            list_r.w
+        };
+        for (dx, label) in [
+            (12.0, "N°"),
+            (60.0, "DÉCISION"),
+            (158.0, "MODULE"),
+            (228.0, "CIBLE / COMMANDE"),
+            (row_w - 76.0, "HEURE UTC"),
+        ] {
+            ui.overline(
+                Rect::new(x + dx, head_y, 140.0, 20.0),
+                label,
+                rgba_hex(palette::TEXT_MUTED, 0.90),
+            );
+        }
+        ui.glass_panel(
+            Rect::new(x + 4.0, head_y + 20.0, row_w - 8.0, 1.0),
+            0.5,
+            rgba_hex(palette::GLASS_RIM, 0.20),
+            rgba_hex(0, 0.0),
+            0.0,
+            0.0,
+        );
 
         ui.push_clip(list_r);
         if self.snap.audit_rows.is_empty() {
@@ -3276,11 +3210,6 @@ impl MainScene {
                 rgba_hex(palette::TEXT_MUTED, 0.9),
             );
         }
-        let row_w = if self.max_scroll > 2.0 {
-            list_r.w - 10.0
-        } else {
-            list_r.w
-        };
         let mut ry = list_r.y - self.scroll_y;
         for row in &self.snap.audit_rows {
             let rr = Rect::new(list_r.x, ry, row_w, 38.0);
@@ -3300,9 +3229,8 @@ impl MainScene {
                     0.95,
                     0.22,
                 );
-                ui.text_raw(
-                    rr.x + 12.0,
-                    rr.y + 12.0,
+                ui.text_left(
+                    Rect::new(rr.x + 12.0, rr.y, 46.0, rr.h),
                     &format!("#{}", row.seq),
                     FontStyle::Mono,
                     11.0,
@@ -3315,27 +3243,23 @@ impl MainScene {
                     bg_badge,
                     col,
                 );
-                ui.text_raw(
-                    rr.x + 158.0,
-                    rr.y + 12.0,
+                ui.text_left(
+                    Rect::new(rr.x + 158.0, rr.y, 64.0, rr.h),
                     row.category,
                     FontStyle::Regular,
-                    11.0,
+                    11.8,
                     rgba_hex(palette::TEXT_SECONDARY, 1.0),
                 );
-                ui.text_elided(
-                    rr.x + 228.0,
-                    rr.y + 12.0,
-                    (rr.w - 314.0).max(80.0),
+                ui.text_left(
+                    Rect::new(rr.x + 228.0, rr.y, (rr.w - 314.0).max(80.0), rr.h),
                     &row.target,
                     FontStyle::Mono,
-                    11.0,
+                    11.8,
                     rgba_hex(palette::TEXT_PRIMARY, 1.0),
                 );
-                ui.text_raw(
-                    rr.x + rr.w - 76.0,
-                    rr.y + 12.0,
-                    &row.time,
+                ui.text_left(
+                    Rect::new(rr.x + rr.w - 76.0, rr.y, 72.0, rr.h),
+                    &short_time(&row.time),
                     FontStyle::Mono,
                     10.4,
                     rgba_hex(palette::TEXT_MUTED, 0.92),
@@ -3382,11 +3306,12 @@ impl MainScene {
         let preview_lines = ui.text.wrap(
             &self.level_preview_text,
             FontStyle::Regular,
-            11.0 * ui.scale,
+            11.8 * ui.scale,
             (inner_w - 24.0) * ui.scale,
         );
-        let preview_h = (preview_lines.len() as f32 * 14.8).max(40.0);
-        let s1 = Rect::new(scroll_r.x, y, inner_w, 86.0 + preview_h);
+        let preview_lh = ui.whole(16.0);
+        let preview_h = (preview_lines.len() as f32 * preview_lh).max(40.0);
+        let s1 = Rect::new(scroll_r.x, y, inner_w, 94.0 + preview_h);
         ui.section_deck(s1, palette::CYAN);
         let sx = s1.x + 10.0;
         let siw = s1.w - 20.0;
@@ -3400,21 +3325,21 @@ impl MainScene {
             self.preview_level = (sel + 1) as u8;
             self.level_preview_text = self.backend.preview_level(self.preview_level);
         }
-        let mut py = s1.y + 46.0;
+        let mut py = s1.y + 50.0;
         for line in &preview_lines {
             ui.text_raw(
                 sx + 2.0,
                 py,
                 line,
                 FontStyle::Regular,
-                11.0,
+                11.8,
                 rgba_hex(palette::TEXT_SECONDARY, 0.95),
             );
-            py += 14.8;
+            py += preview_lh;
         }
         if ui.button_primary(
             "btn_apply_lvl",
-            Rect::new(sx, s1.y + s1.h - 36.0, 162.0, 28.0),
+            Rect::new(sx, s1.y + s1.h - 38.0, 162.0, 28.0),
             &format!("Activer Niveau {}", self.preview_level),
             false,
             false,
@@ -3431,15 +3356,14 @@ impl MainScene {
         y += s1.h + 10.0;
 
         // Stratum 2: Timeout & Opt-ins
-        let s2 = Rect::new(scroll_r.x, y, inner_w, 240.0);
+        let s2 = Rect::new(scroll_r.x, y, inner_w, 236.0);
         ui.section_deck(s2, palette::GLASS_RIM);
         let ox = s2.x + 10.0;
         let oiw = s2.w - 20.0;
         let mut oy = s2.y + 10.0;
 
-        ui.text_raw(
-            ox,
-            oy + 6.0,
+        ui.text_left(
+            Rect::new(ox + 2.0, oy, 82.0, 28.0),
             "Timeout (s)",
             FontStyle::Bold,
             11.8,
@@ -3540,5 +3464,19 @@ impl MainScene {
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
         ui.pop_clip();
         ui.scrollbar(scroll_r, self.scroll_y, content_h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_time;
+
+    #[test]
+    fn journal_dates_fit_their_column() {
+        assert_eq!(short_time("2026-12-28T09:07:00Z"), "28/12 09:07");
+        assert_eq!(short_time("2026-12-28 09:07:00"), "28/12 09:07");
+        assert_eq!(short_time("09:07:00"), "09:07:00");
+        assert_eq!(short_time("2026-é"), "2026-é");
+        assert_eq!(short_time(""), "");
     }
 }
