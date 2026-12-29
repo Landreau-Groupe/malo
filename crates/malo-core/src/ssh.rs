@@ -240,7 +240,8 @@ const BLOCKED_VERSIONED_PREFIXES: &[&str] = &[
 /// Returns an error if `target` fails SSH target validation (e.g. leading `-`).
 pub fn build_ssh_argv(target: &str) -> Result<Vec<String>> {
     validate_ssh_target(target)?;
-    Ok(vec![
+    let (user, clean_host, port) = crate::ssh_ops::split_ssh_target(target);
+    let mut argv = vec![
         "-o".to_owned(),
         "ForwardAgent=no".to_owned(),
         "-o".to_owned(),
@@ -253,9 +254,18 @@ pub fn build_ssh_argv(target: &str) -> Result<Vec<String>> {
         "ClearAllForwardings=yes".to_owned(),
         "-o".to_owned(),
         "BatchMode=no".to_owned(),
-        "--".to_owned(),
-        target.to_owned(),
-    ])
+    ];
+    if let Some(p) = port {
+        argv.push("-p".to_owned());
+        argv.push(p.to_owned());
+    }
+    let formatted_target = match user {
+        Some(u) => format!("{u}@{clean_host}"),
+        None => clean_host.to_owned(),
+    };
+    argv.push("--".to_owned());
+    argv.push(formatted_target);
+    Ok(argv)
 }
 
 /// Evaluates and prepares an SSH execution batch deterministically BEFORE any pop-up.
