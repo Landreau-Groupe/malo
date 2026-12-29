@@ -870,7 +870,10 @@ fn cpio_has_remote_or_rsh(args: &[String]) -> bool {
 }
 
 fn tar_has_exec_option(args: &[String]) -> bool {
-    let has_force_local = args.iter().any(|a| a == "--force-local");
+    let has_force_local = args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--force-local");
     let bsd_first_exec = args
         .first()
         .is_some_and(|a| !a.starts_with('-') && (a.contains('I') || a.contains('F')));
