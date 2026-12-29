@@ -619,6 +619,26 @@ pub fn plan_init(
     })
 }
 
+fn ensure_real_repo_root(repo_root: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(repo_root).map_err(|_| MaloError::InvalidPath {
+        path: repo_root.display().to_string(),
+        reason: "le dossier cible n'existe pas, n'est pas un répertoire ou est un lien symbolique"
+            .to_owned(),
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(MaloError::SymlinkRejected(repo_root.to_path_buf()));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(MaloError::InvalidPath {
+            path: repo_root.display().to_string(),
+            reason:
+                "le dossier cible n'existe pas, n'est pas un répertoire ou est un lien symbolique"
+                    .to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Applies an `InitPlan` using a caller-provided atomic no-follow writer (`malo_os::fs_safe` in prod).
 ///
 /// # Errors
@@ -627,7 +647,9 @@ pub fn apply_init_with<F>(plan: &InitPlan, mut writer: F) -> Result<()>
 where
     F: FnMut(&Path, &str, bool) -> Result<()>,
 {
+    ensure_real_repo_root(&plan.repo_root)?;
     for item in &plan.writes {
+        ensure_real_repo_root(&plan.repo_root)?;
         ensure_no_symlinks_under(&plan.repo_root, &item.rel_path)?;
         let full = plan.repo_root.join(&item.rel_path);
         let executable = item.rel_path == HOOK_REL_PATH;
