@@ -536,6 +536,46 @@ fn ensure_parent_dirs_not_blocked(repo_root: &Path, targets: &[TargetKind]) -> R
     Ok(())
 }
 
+fn plan_hook_write(repo_root: &Path) -> Result<PlannedWrite> {
+    ensure_no_symlinks_under(repo_root, HOOK_REL_PATH)?;
+    let hooks_dir = repo_root.join(".git").join("hooks");
+    let hooks_dir_exists = match std::fs::symlink_metadata(&hooks_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(MaloError::SymlinkRejected(hooks_dir));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(MaloError::InvalidPath {
+                    path: ".git/hooks".to_owned(),
+                    reason: "répertoire attendu pour l'installation du hook pre-commit".to_owned(),
+                });
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(MaloError::io("stat de .git/hooks", err)),
+    };
+    let hook_path = repo_root.join(HOOK_REL_PATH);
+    let action = if hooks_dir_exists {
+        planned_write_action_regular_nofollow(repo_root, HOOK_REL_PATH)?
+    } else {
+        "create"
+    };
+    let existing = if action == "update" {
+        read_regular_text_bounded(&hook_path, HOOK_REL_PATH)?
+    } else {
+        String::new()
+    };
+    let hook_content = render_pre_commit_hook(&existing)?;
+    // Do NOT seal `.git/hooks/pre-commit` inside `.malo/manifest.sha256` because `.git/hooks/`
+    // is never tracked by Git and would break `malo check` on every fresh clone / CI runner.
+    Ok(PlannedWrite {
+        rel_path: HOOK_REL_PATH.to_owned(),
+        content: hook_content,
+        action: action.to_owned(),
+    })
+}
+
 /// Builds a complete, side-effect-free initialization plan (used by `--dry-run`, CLI and GUI).
 ///
 /// # Errors
@@ -600,23 +640,7 @@ pub fn plan_init(
     }
 
     if install_hook && is_real_dir_nofollow(&repo_root.join(".git")) {
-        ensure_no_symlinks_under(repo_root, HOOK_REL_PATH)?;
-        let hook_path = repo_root.join(HOOK_REL_PATH);
-        let exists = std::fs::symlink_metadata(&hook_path).is_ok();
-        let existing = if exists {
-            read_regular_text_bounded(&hook_path, HOOK_REL_PATH)?
-        } else {
-            String::new()
-        };
-        let hook_content = render_pre_commit_hook(&existing)?;
-        let action = if exists { "update" } else { "create" };
-        // Do NOT seal `.git/hooks/pre-commit` inside `.malo/manifest.sha256` because `.git/hooks/`
-        // is never tracked by Git and would break `malo check` on every fresh clone / CI runner.
-        writes.push(PlannedWrite {
-            rel_path: HOOK_REL_PATH.to_owned(),
-            content: hook_content,
-            action: action.to_owned(),
-        });
+        writes.push(plan_hook_write(repo_root)?);
     }
 
     ensure_no_symlinks_under(repo_root, MANIFEST_REL_PATH)?;
