@@ -1142,7 +1142,30 @@ fn is_user_session_socket(path: &Path, uid: u32) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket() && m.uid() == uid)
 }
 
-fn kill_child_process_group(child: &mut std::process::Child) {
+fn child_is_single_thread_zombie(pid: u32) -> Option<bool> {
+    let mut buf = Vec::new();
+    std::fs::File::open(format!("/proc/{pid}/status"))
+        .ok()?
+        .take(8_192)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let status = String::from_utf8_lossy(&buf);
+    let mut state_is_dead = None;
+    let mut thread_count = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("State:") {
+            let code = rest.trim_start().chars().next();
+            state_is_dead = code.map(|c| matches!(c, 'Z' | 'X'));
+        } else if let Some(rest) = line.strip_prefix("Threads:") {
+            thread_count = rest.trim().parse::<u64>().ok();
+        }
+    }
+    Some(state_is_dead? && thread_count? == 1)
+}
+
+fn kill_child_process_group(
+    child: &mut std::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
     if let Ok(pgid) = i32::try_from(child.id())
         && pgid > 1
     {
@@ -1153,7 +1176,7 @@ fn kill_child_process_group(child: &mut std::process::Child) {
         }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    child.wait()
 }
 
 fn prepare_popup_child(drop_ids: Option<(u32, u32)>) -> std::io::Result<()> {
@@ -1165,6 +1188,87 @@ fn prepare_popup_child(drop_ids: Option<(u32, u32)>) -> std::io::Result<()> {
         drop_privileges_ordered(uid, gid)?;
     }
     Ok(())
+}
+
+fn wait_popup_child(
+    child: &mut std::process::Child,
+    child_pid: u32,
+    deadline: std::time::Instant,
+) -> Result<std::process::ExitStatus> {
+    loop {
+        match child_is_single_thread_zombie(child_pid) {
+            Some(true) => {
+                return kill_child_process_group(child)
+                    .map_err(|err| MaloError::io("wait malo popup", err));
+            }
+            Some(false) => {}
+            None => match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = kill_child_process_group(child);
+                    return Err(MaloError::io("wait malo popup", err));
+                }
+            },
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = kill_child_process_group(child);
+            return Err(MaloError::Policy(
+                "timeout pop-up dépassé (fail-closed)".to_owned(),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn collect_popup_stdio(
+    writer_rx: Option<std::sync::mpsc::Receiver<std::io::Result<()>>>,
+    reader_rx: Option<std::sync::mpsc::Receiver<zeroize::Zeroizing<Vec<u8>>>>,
+    wait_res: Result<std::process::ExitStatus>,
+    deadline: std::time::Instant,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    if let Some(wrx) = writer_rx {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match wrx.recv_timeout(remaining) {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(MaloError::Policy(
+                    "échec d'écriture de la demande vers malo popup (fail-closed)".to_owned(),
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(wait_res.err().unwrap_or_else(|| {
+                    MaloError::Policy("timeout pop-up dépassé (fail-closed)".to_owned())
+                }));
+            }
+        }
+    }
+
+    let reply = match reader_rx {
+        Some(rrx) => {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match rrx.recv_timeout(remaining) {
+                Ok(reply) => reply,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(MaloError::Policy("thread lecture popup paniqué".to_owned()));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(wait_res.err().unwrap_or_else(|| {
+                        MaloError::Policy("timeout pop-up dépassé (fail-closed)".to_owned())
+                    }));
+                }
+            }
+        }
+        None => zeroize::Zeroizing::new(Vec::new()),
+    };
+
+    let status = wait_res?;
+    if !status.success() {
+        return Err(MaloError::Policy(format!(
+            "malo popup s'est terminé en erreur ({status}) — refus fail-closed"
+        )));
+    }
+    Ok(reply)
 }
 
 /// Spawns `malo popup --stdio-approval` or `malo popup --stdio-secret-prompt` over anonymous pipes,
@@ -1235,16 +1339,23 @@ where
     on_pid_change(child_pid, true);
 
     let frame_owned = Zeroizing::new(request_frame.to_vec());
-    let writer_handle = child.stdin.take().map(|mut stdin| {
-        std::thread::spawn(move || stdin.write_all(&frame_owned).and_then(|()| stdin.flush()))
+    let writer_rx = child.stdin.take().map(|mut stdin| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let res = stdin.write_all(&frame_owned).and_then(|()| stdin.flush());
+            let _ = tx.send(res);
+        });
+        rx
     });
 
-    let reader_handle = child.stdout.take().map(|stdout| {
+    let reader_rx = child.stdout.take().map(|stdout| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut reply = Zeroizing::new(Vec::with_capacity(512));
             let _ = stdout.take(max_reply_bytes).read_to_end(&mut reply);
-            reply
-        })
+            let _ = tx.send(reply);
+        });
+        rx
     });
 
     // Allow full toast phase + full popup phase (`2 * timeout + 15 s`) so clicking a notification
@@ -1252,57 +1363,16 @@ where
     let Some(deadline) = std::time::Instant::now().checked_add(std::time::Duration::from_secs(
         timeout_secs.saturating_mul(2).saturating_add(15),
     )) else {
-        kill_child_process_group(&mut child);
+        let _ = kill_child_process_group(&mut child);
         on_pid_change(child_pid, false);
         return Err(MaloError::Policy(
             "calcul de deadline pop-up invalide (fail-closed)".to_owned(),
         ));
     };
 
-    let wait_res = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    kill_child_process_group(&mut child);
-                    break Err(MaloError::Policy(
-                        "timeout pop-up dépassé (fail-closed)".to_owned(),
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(err) => {
-                kill_child_process_group(&mut child);
-                break Err(MaloError::io("wait malo popup", err));
-            }
-        }
-    };
-
+    let wait_res = wait_popup_child(&mut child, child_pid, deadline);
     on_pid_change(child_pid, false);
-
-    if let Some(wh) = writer_handle
-        && !matches!(wh.join(), Ok(Ok(())))
-    {
-        let _ = reader_handle.map(std::thread::JoinHandle::join);
-        return Err(MaloError::Policy(
-            "échec d'écriture de la demande vers malo popup (fail-closed)".to_owned(),
-        ));
-    }
-
-    let reply = match reader_handle {
-        Some(rh) => rh
-            .join()
-            .map_err(|_| MaloError::Policy("thread lecture popup paniqué".to_owned()))?,
-        None => Zeroizing::new(Vec::new()),
-    };
-
-    let status = wait_res?;
-    if !status.success() {
-        return Err(MaloError::Policy(format!(
-            "malo popup s'est terminé en erreur ({status}) — refus fail-closed"
-        )));
-    }
-    Ok(reply)
+    collect_popup_stdio(writer_rx, reader_rx, wait_res, deadline)
 }
 
 #[cfg(test)]
