@@ -626,6 +626,140 @@ impl Drop for UmaskGuard {
     }
 }
 
+#[cfg(all(unix, not(target_os = "linux")))]
+fn set_cloexec_and_nonblocking(fd: &std::os::fd::OwnedFd) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let raw = fd.as_raw_fd();
+    // SAFETY: `fd` is a valid uniquely owned descriptor.
+    let cloexec_rc = unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) };
+    if cloexec_rc < 0 {
+        return Err(MaloError::io(
+            "fcntl FD_CLOEXEC socket de sonde",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: `fd` is a valid uniquely owned descriptor.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(MaloError::io(
+            "fcntl F_GETFL socket de sonde",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: `fd` is a valid uniquely owned descriptor and `flags` came from `F_GETFL`.
+    let nonblock_rc = unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if nonblock_rc < 0 {
+        return Err(MaloError::io(
+            "fcntl O_NONBLOCK socket de sonde",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+/// Probes an existing Unix domain socket with a non-blocking `connect()`.
+///
+/// Returns `Ok(true)` only when `ECONNREFUSED` proves no live listener is bound (safe to unlink),
+/// `Ok(false)` if the entry vanished (`ENOENT`), and `Err` if a listener is active (including when
+/// its accept backlog is full and non-blocking `connect()` returns `EAGAIN`/`EWOULDBLOCK`) or if the
+/// state cannot be determined safely.
+#[cfg(unix)]
+fn probe_unix_socket_stale(socket_path: &Path) -> Result<bool> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(socket_path.as_os_str().as_bytes())
+        .map_err(|_| MaloError::Ipc("chemin de socket contenant un octet NUL".to_owned()))?;
+    // SAFETY: `libc::sockaddr_un` is a plain C struct where all-zero bytes are valid.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX)
+        .map_err(|_| MaloError::Ipc("famille AF_UNIX invalide".to_owned()))?;
+    let path_bytes = c_path.as_bytes_with_nul();
+    if path_bytes.len() > addr.sun_path.len() {
+        return Err(MaloError::Ipc(format!(
+            "chemin de socket trop long : {}",
+            disp(socket_path)
+        )));
+    }
+    // SAFETY: `path_bytes.len() <= addr.sun_path.len()` was just verified, and `path_bytes`
+    // does not overlap with stack-local `addr.sun_path`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            path_bytes.as_ptr().cast::<libc::c_char>(),
+            addr.sun_path.as_mut_ptr(),
+            path_bytes.len(),
+        );
+    }
+    let addr_len_usize = std::mem::offset_of!(libc::sockaddr_un, sun_path)
+        .checked_add(path_bytes.len())
+        .ok_or_else(|| MaloError::Ipc("longueur de sockaddr_un invalide".to_owned()))?;
+    let addr_len = libc::socklen_t::try_from(addr_len_usize)
+        .map_err(|_| MaloError::Ipc("longueur de sockaddr_un invalide".to_owned()))?;
+
+    #[cfg(target_os = "linux")]
+    // SAFETY: creates a local non-blocking close-on-exec AF_UNIX stream socket;
+    // the descriptor is immediately checked and wrapped in `OwnedFd`.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: creates a local AF_UNIX stream socket; the descriptor is immediately
+    // checked and wrapped in `OwnedFd` before setting `FD_CLOEXEC` and `O_NONBLOCK`.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return Err(MaloError::io(
+            "création socket de sonde",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: `raw_fd` is a newly created, uniquely owned open socket descriptor (`>= 0`).
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    #[cfg(not(target_os = "linux"))]
+    set_cloexec_and_nonblocking(&fd)?;
+
+    // SAFETY: `fd` is a valid open non-blocking AF_UNIX stream socket and `addr` is
+    // initialized for at least `addr_len` bytes.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc == 0 {
+        return Err(MaloError::Ipc(format!(
+            "un démon Malo est déjà actif sur le socket {}",
+            disp(socket_path)
+        )));
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ECONNREFUSED) => Ok(true),
+        Some(libc::ENOENT) => Ok(false),
+        Some(code)
+            if code == libc::EAGAIN
+                || code == libc::EWOULDBLOCK
+                || code == libc::EINPROGRESS
+                || code == libc::EALREADY
+                || code == libc::EISCONN =>
+        {
+            Err(MaloError::Ipc(format!(
+                "un démon Malo est déjà actif sur le socket {}",
+                disp(socket_path)
+            )))
+        }
+        _ => Err(MaloError::io(
+            format!("sonde socket {}", disp(socket_path)),
+            err,
+        )),
+    }
+}
+
 /// Binds a Unix domain stream socket inside a verified `0700` directory with `0600` mode,
 /// refusing to unlink regular files or symlinks.
 ///
@@ -647,15 +781,11 @@ pub fn bind_unix_socket_0600(socket_path: &Path) -> Result<std::os::unix::net::U
                 disp(socket_path)
             )));
         }
-        // Refuse to unlink a socket that still has a live daemon listening on it!
-        if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
-            return Err(MaloError::Ipc(format!(
-                "un démon Malo est déjà actif sur le socket {}",
-                disp(socket_path)
-            )));
+        // Non-blocking connect avoids hanging indefinitely when a live listener has a full backlog.
+        if probe_unix_socket_stale(socket_path)? {
+            std::fs::remove_file(socket_path)
+                .map_err(|err| MaloError::io("nettoyage socket obsolète", err))?;
         }
-        std::fs::remove_file(socket_path)
-            .map_err(|err| MaloError::io("nettoyage socket obsolète", err))?;
     }
 
     let mutex_guard = UMASK_GUARD
