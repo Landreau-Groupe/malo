@@ -831,7 +831,9 @@ fn normalize_binary_basename(raw: &str) -> Result<String> {
     }
     let cleaned = strip_unsafe_display_chars(trimmed);
     let after_slash = cleaned.rsplit(['/', '\\', ':']).next().unwrap_or(&cleaned);
-    let lower = after_slash.trim_end_matches('.').to_ascii_lowercase();
+    let lower = after_slash
+        .trim_end_matches(['.', ' '])
+        .to_ascii_lowercase();
     if BLOCKED_SCRIPT_EXTENSIONS
         .iter()
         .any(|ext| lower.ends_with(ext))
