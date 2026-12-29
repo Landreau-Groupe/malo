@@ -438,6 +438,11 @@ impl<'a> UiFrame<'a> {
         active: [f32; 4],
         track: [f32; 4],
     ) {
+        let safe_ratio = if ratio.is_nan() {
+            0.0
+        } else {
+            ratio.clamp(0.0, 1.0)
+        };
         let d = radius * 2.0;
         self.push_inst(HudInstance {
             rect: [
@@ -449,7 +454,7 @@ impl<'a> UiFrame<'a> {
             uv_rect: [0.0; 4],
             fill: active,
             border: track,
-            params: [0.0, self.px(stroke), 4.0, ratio.clamp(0.0, 1.0)],
+            params: [0.0, self.px(stroke), 4.0, safe_ratio],
         });
     }
 
