@@ -107,7 +107,7 @@ if (-not $SkipShortcut) {
 
 & $targetBin --version
 if (-not [string]::IsNullOrWhiteSpace($InitRepo)) {
-    & $targetBin init $InitRepo --install-hook
+    & $targetBin init --install-hook '--' $InitRepo
 }
 if (-not $SkipDoctor) {
     & $targetBin doctor
