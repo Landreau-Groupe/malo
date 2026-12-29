@@ -1104,21 +1104,43 @@ pub fn append_audit_entry_with_limit(
         &start_prev_hash,
     )?;
 
-    if meta.len() >= max_bytes && max_bytes > 0 {
+    let existing_len = if meta.len() >= max_bytes && max_bytes > 0 {
         file = rotate_audit_segment(file, parent, audit_path, state_path, next_seq, &prev_hash)?;
-    } else if !file_exists_strict(state_path)? {
-        write_segment_state(state_path, start_seq, &start_prev_hash)?;
-    }
+        0
+    } else {
+        if !file_exists_strict(state_path)? {
+            write_segment_state(state_path, start_seq, &start_prev_hash)?;
+        }
+        meta.len()
+    };
 
     let entry = build_entry(next_seq, &prev_hash, input)?;
-    let line = serialize_entry_jsonl(&entry)?;
-    file.write_all(line.as_bytes())
-        .map_err(|err| MaloError::io("écriture audit JSONL", err))?;
-    file.sync_all()
-        .map_err(|err| MaloError::io("fsync audit", err))?;
+    write_audit_entry_line(&mut file, existing_len, &entry)?;
 
     write_atomic_nofollow(anchor_path, &format!("{}\n", entry.entry_hash), false)?;
     Ok(entry)
+}
+
+fn write_audit_entry_line(
+    file: &mut std::fs::File,
+    existing_len: u64,
+    entry: &AuditEntry,
+) -> Result<()> {
+    let mut line = serialize_entry_jsonl(entry)?;
+    if existing_len > 0 {
+        file.seek(SeekFrom::Start(existing_len.saturating_sub(1)))
+            .map_err(|err| MaloError::io("seek dernier octet audit", err))?;
+        let mut last_byte = [0_u8; 1];
+        file.read_exact(&mut last_byte)
+            .map_err(|err| MaloError::io("lecture dernier octet audit", err))?;
+        if last_byte != *b"\n" {
+            line.insert(0, '\n');
+        }
+    }
+    file.write_all(line.as_bytes())
+        .map_err(|err| MaloError::io("écriture audit JSONL", err))?;
+    file.sync_all()
+        .map_err(|err| MaloError::io("fsync audit", err))
 }
 
 fn resolve_next_audit_state(
