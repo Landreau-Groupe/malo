@@ -162,7 +162,7 @@ pub(crate) fn store_ssh_password_secret(
 /// Decrypts an existing vault entry into a `Zeroizing<String>` solely for blind injection.
 pub(crate) fn load_decrypted_secret(ctx: &AppContext, name: &str) -> Result<Zeroizing<String>> {
     validate_secret_name(name)?;
-    let key = load_or_create_vault_key(&ctx.paths.vault_key_file)?;
+    let key = malo_os::vault_fs::load_existing_vault_key(&ctx.paths.vault_key_file)?;
     let vault = load_vault_strict(&ctx.paths.vault_file)?;
     let entry = vault.find(name).ok_or_else(|| {
         MaloError::Vault(format!(

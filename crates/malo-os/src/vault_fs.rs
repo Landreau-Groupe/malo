@@ -163,14 +163,25 @@ pub fn load_or_create_vault_key(key_path: &Path) -> Result<Zeroizing<[u8; 32]>> 
     create_vault_key_exclusive(key_path)
 }
 
+/// Loads the existing 256-bit CSPRNG vault key from `key_path` (`O_NOFOLLOW` + `fstat` strict
+/// `0600`, `nlink == 1`) without ever creating a new key file. Fails closed if missing, a symlink,
+/// wide-perm, wrong owner/`nlink`, or corrupted.
+///
+/// # Errors
+/// Returns an error if missing, symlink, bad permissions/`nlink`/owner, I/O error, or invalid
+/// 64-hex format.
+pub fn load_existing_vault_key(key_path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    let bytes = read_strict_0600_bytes(key_path, 128)?
+        .ok_or_else(|| MaloError::Vault("fichier vault.key absent".to_owned()))?;
+    decode_vault_key_bytes(&bytes)
+}
+
 /// Validates an existing `vault.key` without ever creating it or returning its bytes (`malo doctor`).
 ///
 /// # Errors
 /// Returns an error if missing, symlink, bad permissions/`nlink`/owner, or invalid 64-hex format.
 pub fn validate_existing_vault_key_strict(key_path: &Path) -> Result<()> {
-    let bytes = read_strict_0600_bytes(key_path, 128)?
-        .ok_or_else(|| MaloError::Vault("fichier vault.key absent".to_owned()))?;
-    let _key = decode_vault_key_bytes(&bytes)?;
+    let _key = load_existing_vault_key(key_path)?;
     Ok(())
 }
 
