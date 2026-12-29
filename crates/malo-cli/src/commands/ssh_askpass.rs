@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 #[cfg(unix)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use malo_core::error::{MaloError, Result};
 use malo_core::hex::{ct_eq_hex, is_valid_nonce_hex};
@@ -444,8 +444,15 @@ fn fetch_password_from_local_ipc(endpoint: &str, token: &str) -> Result<Zeroizin
     malo_os::fs_safe::validate_secure_dir(parent)?;
     let mut stream = std::os::unix::net::UnixStream::connect(sock_path)
         .map_err(|err| MaloError::io("connexion socket askpass", err))?;
-    let _ = stream.set_read_timeout(Some(ASKPASS_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(ASKPASS_IO_TIMEOUT));
+    let deadline = Instant::now()
+        .checked_add(ASKPASS_IO_TIMEOUT)
+        .ok_or_else(|| MaloError::Ipc("calcul deadline askpass invalide".to_owned()))?;
+    stream
+        .set_read_timeout(Some(ASKPASS_IO_TIMEOUT))
+        .map_err(|err| MaloError::io("set_read_timeout askpass", err))?;
+    stream
+        .set_write_timeout(Some(ASKPASS_IO_TIMEOUT))
+        .map_err(|err| MaloError::io("set_write_timeout askpass", err))?;
     let creds = malo_os::ipc_peer_creds(&stream)?;
     if creds.uid != malo_os::current_euid() {
         return Err(MaloError::Policy("serveur askpass non fiable".to_owned()));
@@ -455,11 +462,45 @@ fn fetch_password_from_local_ipc(endpoint: &str, token: &str) -> Result<Zeroizin
         .and_then(|()| stream.flush())
         .map_err(|err| MaloError::io("écriture jeton askpass", err))?;
     let mut buf = Zeroizing::new(Vec::with_capacity(64));
-    let max_read = u64::try_from(MAX_SECRET_VALUE_BYTES.saturating_add(1)).unwrap_or(16_385);
-    stream
-        .take(max_read)
-        .read_to_end(&mut buf)
-        .map_err(|err| MaloError::io("lecture réponse askpass", err))?;
+    let mut chunk = Zeroizing::new([0_u8; 4096]);
+    let max_read = MAX_SECRET_VALUE_BYTES.saturating_add(1);
+    loop {
+        let remaining_bytes = max_read.saturating_sub(buf.len());
+        if remaining_bytes == 0 {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(MaloError::Ipc(
+                "deadline de lecture askpass dépassée".to_owned(),
+            ));
+        }
+        let remaining_time = deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        if let Err(err) = stream.set_read_timeout(Some(remaining_time))
+            && !(cfg!(target_os = "macos") && err.kind() == std::io::ErrorKind::InvalidInput)
+        {
+            return Err(MaloError::io("set_read_timeout askpass", err));
+        }
+        let to_read = remaining_bytes.min(chunk.len());
+        let Some(slice) = chunk.get_mut(..to_read) else {
+            break;
+        };
+        match stream.read(slice) {
+            Ok(0) => break,
+            Ok(n) => {
+                let Some(data) = slice.get(..n) else {
+                    return Err(MaloError::Ipc(
+                        "taille de lecture askpass invalide".to_owned(),
+                    ));
+                };
+                buf.extend_from_slice(data);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(MaloError::io("lecture réponse askpass", err)),
+        }
+    }
     if buf.is_empty() || buf.len() > MAX_SECRET_VALUE_BYTES {
         return Err(MaloError::Vault(
             "réponse askpass vide ou hors bornes".to_owned(),
