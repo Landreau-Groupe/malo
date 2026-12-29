@@ -889,6 +889,9 @@ pub(crate) fn normalized_ssh_hostname(target: &str) -> String {
         .trim_end_matches(']')
         .trim_end_matches('.');
     if let Ok(ip6) = stripped.parse::<std::net::Ipv6Addr>() {
+        if let Some(ip4) = ip6.to_ipv4_mapped() {
+            return ip4.to_string();
+        }
         return ip6.to_string();
     }
     stripped.to_ascii_lowercase()
