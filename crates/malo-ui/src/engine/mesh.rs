@@ -682,7 +682,8 @@ pub fn arc_rail(radius: f32, tube_r: f32, arc_angle: f32, segs_u: usize) -> Mesh
         let ang = (u - 0.5) * arc_angle;
         let (sa, ca) = ang.sin_cos();
         let center = Vec3::new(sa * radius, 0.0, (1.0 - ca) * radius * 0.65);
-        let radial = Vec3::new(sa, 0.0, ca).normalize();
+        // Curve tangent in XZ is `(ca, 0, 0.65 * sa)`; crossing with UP yields the true cross-section normal.
+        let radial = Vec3::new(-0.65 * sa, 0.0, ca).normalize();
         for iv in 0..=sv {
             let v = iv as f32 / sv as f32;
             let phi = v * TAU;
