@@ -884,16 +884,19 @@ pub fn export_openssh_config(hosts: &[SshHost]) -> String {
             }
         }
         if let Some(ref id_file) = h.identity_file {
-            let clean_id = strip_unsafe_display_chars(id_file.trim());
-            out.push_str("    IdentityFile ");
-            if clean_id.chars().any(char::is_whitespace) {
-                out.push('"');
-                out.push_str(&clean_id);
-                out.push('"');
-            } else {
-                out.push_str(&clean_id);
+            let stripped = strip_unsafe_display_chars(id_file);
+            let clean_id = stripped.trim();
+            if !clean_id.is_empty() {
+                out.push_str("    IdentityFile ");
+                if clean_id.chars().any(char::is_whitespace) {
+                    out.push('"');
+                    out.push_str(clean_id);
+                    out.push('"');
+                } else {
+                    out.push_str(clean_id);
+                }
+                out.push('\n');
             }
-            out.push('\n');
         }
     }
     out
