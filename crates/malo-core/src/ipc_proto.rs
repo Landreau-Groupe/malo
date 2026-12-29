@@ -742,6 +742,20 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
             ));
         }
     }
+    for field in [
+        req.caller_cmd_untrusted.as_str(),
+        req.reason_unverified.as_str(),
+    ] {
+        if field
+            .chars()
+            .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
+        {
+            return Err(MaloError::Ipc(
+                "caractère de contrôle/ANSI/Unicode invisible interdit dans caller_cmd_untrusted/reason_unverified"
+                    .to_owned(),
+            ));
+        }
+    }
     validate_approval_commands(req)
 }
 
