@@ -121,8 +121,8 @@ fn is_blocked_sudo_binary(base: &str) -> bool {
 }
 
 fn is_catastrophic_root_arg(arg: &str) -> bool {
-    let norm = arg.trim_end_matches('/');
-    arg == "/" || arg == "/*" || arg == "~" || arg == "~/" || norm == "/home" || norm == "/root"
+    let norm = crate::paths::lexical_normalize_str(arg, crate::paths::OsPathFlavor::Linux);
+    matches!(norm.as_str(), "/" | "/*" | "~" | "/home" | "/root")
 }
 
 fn touches_forbidden_sudo_target(arg: &str) -> bool {
