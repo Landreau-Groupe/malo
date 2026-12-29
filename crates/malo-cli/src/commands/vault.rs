@@ -1539,8 +1539,7 @@ fn wait_blind_child_with_pipes(child: &mut std::process::Child) -> Result<RawChi
             Ok(None) => {
                 if Instant::now() >= deadline {
                     malo_os::terminate_process_group(child);
-                    let _ = out_reader.join();
-                    let _ = err_reader.join();
+                    wait_or_detach_pipe_readers(&out_rx, &err_rx, out_reader, err_reader);
                     return Err(MaloError::Vault(format!(
                         "délai d'exécution dépassé ({BLIND_CHILD_TIMEOUT_SECS} s) : groupe de processus terminé (fail-closed)"
                     )));
@@ -1549,33 +1548,26 @@ fn wait_blind_child_with_pipes(child: &mut std::process::Child) -> Result<RawChi
             }
             Err(err) => {
                 malo_os::terminate_process_group(child);
-                let _ = out_reader.join();
-                let _ = err_reader.join();
+                wait_or_detach_pipe_readers(&out_rx, &err_rx, out_reader, err_reader);
                 return Err(MaloError::io("attente processus enfant vault", err));
             }
         }
     };
 
     // Wait briefly for pipes to reach EOF; if a detached grandchild keeps stdout/stderr open,
-    // terminate the entire process group so `join()` can never hang indefinitely.
+    // terminate the entire process group and bound reader wait so a `setsid` grandchild that
+    // survives `kill(-pgid, SIGKILL)` can never hang `join()` indefinitely.
     let pipe_grace = Duration::from_millis(500);
     let raw_stdout = match out_rx.recv_timeout(pipe_grace) {
         Ok(Ok(buf)) => buf,
         Ok(Err(err)) => {
             malo_os::kill_process_group_id(child_pgid);
-            let _ = out_reader.join();
-            if !matches!(
-                err_rx.recv_timeout(pipe_grace),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                let _ = err_reader.join();
-            }
+            wait_or_detach_pipe_readers(&out_rx, &err_rx, out_reader, err_reader);
             return Err(err);
         }
         Err(_) => {
             malo_os::kill_process_group_id(child_pgid);
-            let _ = out_reader.join();
-            let _ = err_reader.join();
+            wait_or_detach_pipe_readers(&out_rx, &err_rx, out_reader, err_reader);
             return Err(MaloError::Vault(
                 "un processus descendant a maintenu stdout ouvert après fin de commande : groupe terminé (fail-closed)"
                     .to_owned(),
@@ -1586,14 +1578,12 @@ fn wait_blind_child_with_pipes(child: &mut std::process::Child) -> Result<RawChi
         Ok(Ok(buf)) => buf,
         Ok(Err(err)) => {
             malo_os::kill_process_group_id(child_pgid);
-            let _ = out_reader.join();
-            let _ = err_reader.join();
+            wait_or_detach_pipe_readers(&out_rx, &err_rx, out_reader, err_reader);
             return Err(err);
         }
         Err(_) => {
             malo_os::kill_process_group_id(child_pgid);
-            let _ = out_reader.join();
-            let _ = err_reader.join();
+            wait_or_detach_pipe_readers(&out_rx, &err_rx, out_reader, err_reader);
             return Err(MaloError::Vault(
                 "un processus descendant a maintenu stderr ouvert après fin de commande : groupe terminé (fail-closed)"
                     .to_owned(),
@@ -1607,6 +1597,25 @@ fn wait_blind_child_with_pipes(child: &mut std::process::Child) -> Result<RawChi
         stdout: raw_stdout,
         stderr: raw_stderr,
     })
+}
+
+fn wait_or_detach_pipe_readers(
+    out_rx: &std::sync::mpsc::Receiver<Result<Zeroizing<Vec<u8>>>>,
+    err_rx: &std::sync::mpsc::Receiver<Result<Zeroizing<Vec<u8>>>>,
+    out_reader: std::thread::JoinHandle<()>,
+    err_reader: std::thread::JoinHandle<()>,
+) {
+    use std::time::{Duration, Instant};
+
+    let drain_deadline = Instant::now().checked_add(Duration::from_millis(100));
+    for (rx, reader) in [(out_rx, out_reader), (err_rx, err_reader)] {
+        let remaining = drain_deadline.map_or(Duration::ZERO, |d| {
+            d.saturating_duration_since(Instant::now())
+        });
+        if rx.recv_timeout(remaining).is_ok() {
+            let _ = reader.join();
+        }
+    }
 }
 
 #[allow(clippy::print_stderr, reason = "alerte fuite masquée sur stderr")]
