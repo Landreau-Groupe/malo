@@ -1738,7 +1738,9 @@ fn build_scrub_variants(value: &str) -> Vec<Zeroizing<String>> {
             push_unique_variant(&mut variants, b32_lo);
         }
         if value.contains('\n') {
-            let crlf = Zeroizing::new(value.replace("\r\n", "\n").replace('\n', "\r\n"));
+            let lf = Zeroizing::new(value.replace("\r\n", "\n"));
+            let crlf = Zeroizing::new(lf.replace('\n', "\r\n"));
+            push_unique_variant(&mut variants, lf);
             push_unique_variant(&mut variants, crlf);
             for line in value.lines() {
                 let t = line.trim();
