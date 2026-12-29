@@ -218,7 +218,11 @@ impl TextEngine {
     }
 
     pub fn glyph(&mut self, style: FontStyle, ch: char, px_size: f32) -> GlyphInfo {
-        let clamped_px = px_size.clamp(MIN_PX, MAX_PX);
+        let clamped_px = if px_size.is_nan() {
+            MIN_PX
+        } else {
+            px_size.clamp(MIN_PX, MAX_PX)
+        };
         let px_tenths = (clamped_px * 10.0).round() as u16;
         let key = GlyphKey {
             style,
