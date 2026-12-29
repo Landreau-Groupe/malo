@@ -577,6 +577,9 @@ pub fn is_subpath_components(candidate: &Path, root: &Path, flavor: OsPathFlavor
 /// Fast component-wise subpath check on already-normalized strings.
 #[must_use]
 pub fn is_subpath_normalized(cand_norm: &str, root_norm: &str) -> bool {
+    if root_norm.is_empty() {
+        return false;
+    }
     if root_norm == "/" {
         return cand_norm.starts_with('/');
     }
