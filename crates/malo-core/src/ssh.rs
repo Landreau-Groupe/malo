@@ -908,7 +908,12 @@ pub(crate) fn find_git_exec_override(args: &[String]) -> Option<&'static str> {
     }
     // Global git options appearing before the subcommand can override config/dir/exec paths.
     let mut seen_subcommand = false;
+    let mut skip_global_value = false;
     for a in args {
+        if skip_global_value {
+            skip_global_value = false;
+            continue;
+        }
         if a == "--" {
             break;
         }
@@ -922,6 +927,13 @@ pub(crate) fn find_git_exec_override(args: &[String]) -> Option<&'static str> {
                 || a.starts_with("--template=")
             {
                 return Some("--git-dir/--work-tree/--template");
+            }
+            if matches!(
+                a.as_str(),
+                "--namespace" | "--super-prefix" | "--attr-source"
+            ) {
+                skip_global_value = true;
+                continue;
             }
             if !a.starts_with('-') {
                 seen_subcommand = true;
