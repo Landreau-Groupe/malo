@@ -14,8 +14,7 @@ fn validate_bin_path(raw: &str, windows_style: bool) -> Result<()> {
     if windows_style {
         malo_core::paths::validate_path_str(raw, malo_core::paths::OsPathFlavor::Windows)?;
         if !malo_core::paths::is_absolute_for_flavor(raw, malo_core::paths::OsPathFlavor::Windows)
-            || raw.starts_with(r"\\")
-            || raw.starts_with("//")
+            || raw.starts_with(['\\', '/'])
             || raw.contains([
                 '"', '%', '!', '&', '|', '$', '`', ';', '\'', '\u{2018}', '\u{2019}', '\u{201A}',
                 '\u{201B}',
