@@ -1135,7 +1135,8 @@ fn container_mount_arg_is_dangerous(args: &[String]) -> bool {
             if rest.is_empty() {
                 expect_vol = true;
             } else {
-                let src = rest.split(':').next().unwrap_or("");
+                let val = rest.strip_prefix('=').unwrap_or(rest);
+                let src = val.split(':').next().unwrap_or("");
                 if is_sensitive_host_mount_source(src) {
                     return true;
                 }
