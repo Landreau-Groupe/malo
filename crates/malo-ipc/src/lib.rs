@@ -234,8 +234,9 @@ fn read_frame_with_deadline(
         .checked_add(total_timeout)
         .ok_or_else(|| MaloError::Ipc("calcul deadline IPC invalide".to_owned()))?;
 
+    let mut first_read = true;
     let mut len_buf = [0_u8; 4];
-    read_exact_deadline(stream, &mut len_buf, deadline)?;
+    read_exact_deadline(stream, &mut len_buf, deadline, &mut first_read)?;
     let payload_len = usize::try_from(u32::from_be_bytes(len_buf))
         .map_err(|_| MaloError::Ipc("longueur de trame invalide".to_owned()))?;
     if payload_len == 0 || payload_len > MAX_IPC_FRAME_BYTES {
@@ -244,7 +245,7 @@ fn read_frame_with_deadline(
         )));
     }
     let mut payload = Zeroizing::new(vec![0_u8; payload_len]);
-    read_exact_deadline(stream, &mut payload, deadline)?;
+    read_exact_deadline(stream, &mut payload, deadline, &mut first_read)?;
     decode_payload(&payload)
 }
 
@@ -253,8 +254,8 @@ fn read_exact_deadline(
     stream: &mut std::os::unix::net::UnixStream,
     mut buf: &mut [u8],
     deadline: std::time::Instant,
+    first_read: &mut bool,
 ) -> Result<()> {
-    let mut first_read = true;
     while !buf.is_empty() {
         let now = std::time::Instant::now();
         if now >= deadline {
@@ -266,16 +267,16 @@ fn read_exact_deadline(
             .saturating_duration_since(now)
             .max(Duration::from_millis(1));
         // The initial `SO_RCVTIMEO` is armed immediately after `connect()` / `accept()` (before
-        // peer teardown). Re-arm only on subsequent reads of a multi-chunk frame; on macOS XNU,
-        // `setsockopt(SO_RCVTIMEO)` returns `EINVAL` if the peer already closed after writing a
-        // complete response into the receive buffer.
-        if !first_read
+        // peer teardown). Re-arm on every subsequent read of the frame (header and payload); on
+        // macOS XNU, `setsockopt(SO_RCVTIMEO)` returns `EINVAL` if the peer already closed after
+        // writing a complete response into the receive buffer.
+        if !*first_read
             && let Err(err) = stream.set_read_timeout(Some(remaining))
             && !(cfg!(target_os = "macos") && err.kind() == std::io::ErrorKind::InvalidInput)
         {
             return Err(MaloError::io("set_read_timeout IPC", err));
         }
-        first_read = false;
+        *first_read = false;
         match stream.read(buf) {
             Ok(0) => {
                 return Err(MaloError::Ipc(
