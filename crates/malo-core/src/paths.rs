@@ -144,7 +144,11 @@ fn validate_windows_path(raw: &str) -> Result<()> {
 }
 
 fn is_windows_reserved_device(segment: &str) -> bool {
-    let stem = segment.split('.').next().unwrap_or(segment);
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(' ');
     WINDOWS_RESERVED_DEVICES
         .iter()
         .any(|dev| stem.eq_ignore_ascii_case(dev))
