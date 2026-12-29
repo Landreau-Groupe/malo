@@ -466,6 +466,8 @@ pub fn curved_folder_plate(
     let hw = width * 0.5;
     let hh = height * 0.5;
     let ht = thickness * 0.5;
+    let safe_w = width.max(1.0e-4);
+    let safe_h = (hh * 2.2).max(1.0e-4);
     let norms2d = outline_normals_2d(&outline);
 
     let bend_z = |x: f32| -> (f32, f32) {
@@ -493,7 +495,7 @@ pub fn curved_folder_plate(
             let (bz, dz_dx) = bend_z(px);
             let nn = Vec3::new(n2.x - dz_dx * (dz / ht) * 0.3, n2.y, dz / ht * 0.7).normalize();
             // The whole edge falls in the sand-blasted band of the glass shader
-            let uv = Vec2::new((px / width + 0.5).clamp(0.0, 1.0), 0.945 + 0.055 * v_c);
+            let uv = Vec2::new((px / safe_w + 0.5).clamp(0.0, 1.0), 0.945 + 0.055 * v_c);
             ring.push(m.push_vert(Vec3::new(px, py, bz + dz), nn, uv));
         }
         side_rings.push(ring);
@@ -531,8 +533,8 @@ pub fn curved_folder_plate(
                 let py = (oy - n2.y * 0.018) * t;
                 let (bz, dz_dx) = bend_z(px);
                 let nn = Vec3::new(-dz_dx * side, 0.0, side).normalize();
-                let u = (px / width + 0.5).clamp(0.0, 1.0);
-                let v = (py / (hh * 2.2) + 0.5).clamp(0.0, 1.0);
+                let u = (px / safe_w + 0.5).clamp(0.0, 1.0);
+                let v = (py / safe_h + 0.5).clamp(0.0, 1.0);
                 ring.push(m.push_vert(Vec3::new(px, py, bz + side * ht), nn, Vec2::new(u, v)));
             }
             rings.push(ring);
