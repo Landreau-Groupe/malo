@@ -211,9 +211,9 @@ fn run_set(
         eprintln!();
     }
 
-    let key = load_or_create_vault_key(&ctx.paths.vault_key_file)?;
-    let nonce = malo_os::generate_random_bytes::<12>()?;
     let meta = mutate_vault_locked(&ctx.paths.vault_file, |vault| {
+        let key = load_or_create_vault_key(&ctx.paths.vault_key_file)?;
+        let nonce = malo_os::generate_random_bytes::<12>()?;
         // Preserve existing metadata when updating a secret unless explicitly overridden on CLI.
         let existing = vault
             .find(name)
