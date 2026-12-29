@@ -86,7 +86,7 @@ if (Test-Path -LiteralPath $iconDest) {
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 $entries = @()
 if (-not [string]::IsNullOrWhiteSpace($userPath)) {
-    $entries = $userPath.Split(";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $entries = @($userPath.Split(";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 }
 if (-not ($entries -contains $binDir)) {
     $newUserPath = (($entries + $binDir) -join ";")
