@@ -27,14 +27,17 @@ fn validate_bin_path(raw: &str, windows_style: bool) -> Result<()> {
                     .to_owned(),
             });
         }
-    } else if !raw.starts_with('/')
-        || raw.contains([' ', '\t', '"', '\'', '\\', '%', '$', '`', ';'])
-        || raw.starts_with(['+', '!', '-', '@'])
-    {
-        return Err(MaloError::InvalidPath {
-            path: "<chemin Unix invalide>".to_owned(),
-            reason: "chemin absolu Unix sans espace ni métacaractère systemd requis".to_owned(),
-        });
+    } else {
+        malo_core::paths::validate_path_str(raw, malo_core::paths::OsPathFlavor::Linux)?;
+        if !raw.starts_with('/')
+            || raw.contains([' ', '\t', '"', '\'', '\\', '%', '$', '`', ';'])
+            || raw.starts_with(['+', '!', '-', '@'])
+        {
+            return Err(MaloError::InvalidPath {
+                path: "<chemin Unix invalide>".to_owned(),
+                reason: "chemin absolu Unix sans espace ni métacaractère systemd requis".to_owned(),
+            });
+        }
     }
     Ok(())
 }
