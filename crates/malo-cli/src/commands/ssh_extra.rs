@@ -500,9 +500,12 @@ fn scp_remote_dir_scope(argv: &[String], host_alias: &str, direction: &str) -> S
     if let Some(arg) = remote_arg
         && let Some(remote_path) = split_scp_remote_path(arg)
     {
-        let parent = remote_path
-            .rsplit_once('/')
-            .map_or("/", |(dir, _)| if dir.is_empty() { "/" } else { dir });
+        let parent = match remote_path.rsplit_once('/') {
+            Some((dir, _)) if dir.is_empty() => "/",
+            Some((dir, _)) => dir,
+            None if remote_path == ".." => "..",
+            None => ".",
+        };
         return format!("{host_alias}:{parent}");
     }
     host_alias.to_owned()
