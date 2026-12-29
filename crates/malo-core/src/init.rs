@@ -286,10 +286,12 @@ pub fn ensure_no_symlinks_under(repo_root: &Path, rel_path: &str) -> Result<()> 
 }
 
 /// Merges a managed block delimited by explicit `(begin, end)` markers without overwriting custom
-/// sections. Fails closed if markers are duplicated, inverted, or unclosed.
+/// sections. Fails closed if markers are empty, identical/nested, duplicated, inverted,
+/// overlapping, or unclosed.
 ///
 /// # Errors
-/// Returns `MaloError::MarkerCorrupted` if managed markers are duplicated, missing their pair, or inverted.
+/// Returns `MaloError::MarkerCorrupted` if managed markers are empty, identical/nested,
+/// duplicated, missing their pair, inverted, or overlapping.
 pub fn upsert_managed_block_with(
     existing: &str,
     block_body: &str,
@@ -297,6 +299,20 @@ pub fn upsert_managed_block_with(
     end: &str,
     path_label: &str,
 ) -> Result<String> {
+    if begin.is_empty() || end.is_empty() {
+        return Err(MaloError::MarkerCorrupted {
+            path: path_label.to_owned(),
+            reason: "balise begin ou end vide ; aucune écriture effectuée".to_owned(),
+        });
+    }
+    if begin == end || begin.contains(end) || end.contains(begin) {
+        return Err(MaloError::MarkerCorrupted {
+            path: path_label.to_owned(),
+            reason: "balises begin et end identiques ou imbriquées ; aucune écriture effectuée"
+                .to_owned(),
+        });
+    }
+
     let norm = normalize_lf(existing);
     let begin_count = norm.matches(begin).count();
     let end_count = norm.matches(end).count();
@@ -324,6 +340,12 @@ pub fn upsert_managed_block_with(
                 path: path_label.to_owned(),
                 reason: "balises inversées (end avant begin) ; aucune écriture effectuée"
                     .to_owned(),
+            });
+        }
+        if end_idx < begin_idx.saturating_add(begin.len()) {
+            return Err(MaloError::MarkerCorrupted {
+                path: path_label.to_owned(),
+                reason: "balises qui se chevauchent ; aucune écriture effectuée".to_owned(),
             });
         }
         let after_end = end_idx.saturating_add(end.len());
