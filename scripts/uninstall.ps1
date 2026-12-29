@@ -96,13 +96,40 @@ try {
 
     if ($Purge) {
         $configDir = Join-Path $env:APPDATA "Malo"
-        if (Test-Path -LiteralPath $configDir) {
-            Remove-Item -LiteralPath $configDir -Recurse -Force
-            Write-Host "[malo] Configuration utilisateur purgée : $configDir"
+        $purgeTargets = @(
+            @{ Path = $configDir; Label = "Configuration utilisateur purgée" },
+            @{ Path = $installRootFull; Label = "État et coffre utilisateur purgés" }
+        )
+        foreach ($target in $purgeTargets) {
+            $targetPath = $target.Path
+            if (Test-Path -LiteralPath $targetPath) {
+                $rootItem = Get-Item -LiteralPath $targetPath -Force
+                if (($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Refus de supprimer récursivement un point d'analyse (jonction ou lien symbolique) : $targetPath"
+                }
+                if ($rootItem.PSIsContainer) {
+                    $pending = New-Object 'System.Collections.Generic.Stack[string]'
+                    $pending.Push($rootItem.FullName)
+                    while ($pending.Count -gt 0) {
+                        $current = $pending.Pop()
+                        foreach ($child in (Get-ChildItem -LiteralPath $current -Force)) {
+                            if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                                throw "Refus de supprimer récursivement un point d'analyse (jonction ou lien symbolique) : $($child.FullName)"
+                            }
+                            if ($child.PSIsContainer) {
+                                $pending.Push($child.FullName)
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if (Test-Path -LiteralPath $installRootFull) {
-            Remove-Item -LiteralPath $installRootFull -Recurse -Force
-            Write-Host "[malo] État et coffre utilisateur purgés : $installRootFull"
+        foreach ($target in $purgeTargets) {
+            $targetPath = $target.Path
+            if (Test-Path -LiteralPath $targetPath) {
+                Remove-Item -LiteralPath $targetPath -Recurse -Force
+                Write-Host "[malo] $($target.Label) : $targetPath"
+            }
         }
         Write-Host "[malo] Configuration, coffre et journaux utilisateur purgés."
     } else {
