@@ -109,7 +109,7 @@ fn redact_matchers() -> Option<&'static RedactMatchers> {
                 )?,
                 auth_header: build_regex(r#"(?i)\b(Bearer|Basic)\s+[^\s,;"']+"#)?,
                 kv: build_regex(
-                    r#"(?i)\b(password|passwd|pass|pwd|secret|token|api_?key|access_?token|client_?secret|private_?key)["']?\s*[:=]\s*(?:"((?:\\[^\r\n]|[^"\\\r\n])*)"|'((?:\\[^\r\n]|[^'\\\r\n])*)'|([^"',;&\s\)\]]+))"#,
+                    r#"(?i)\b(password|passwd|pass|pwd|secret|token|api_?key|access_?token|client_?secret|private_?key)(?:\\?["'])?\s*[:=]\s*(?:"((?:\\[^\r\n]|[^"\\\r\n])*)"|'((?:\\[^\r\n]|[^'\\\r\n])*)'|\\"((?:\\\\(?:\\\\|\\"|[^"\\\r\n])|\\[^"\\\r\n]|[^"\\\r\n])*)\\"|([^"',;&\s\)\]]+))"#,
                 )?,
                 jwt: build_regex(
                     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
@@ -144,6 +144,7 @@ pub fn redact_secrets_inline(input: &str) -> String {
             .get(2)
             .or_else(|| caps.get(3))
             .or_else(|| caps.get(4))
+            .or_else(|| caps.get(5))
             .map_or("", |v| v.as_str());
         format!("{key}=[REDACTED {}]", mask_secret_fingerprint(val))
     });
@@ -262,5 +263,29 @@ mod tests {
         assert_eq!(csv_safe_cell("\u{00A0}+sum(A1)"), "\"'\u{00A0}+sum(A1)\"");
         assert_eq!(csv_safe_cell("|calc"), "\"'|calc\"");
         assert_eq!(csv_safe_cell("hello \"world\""), "\"hello \"\"world\"\"\"");
+    }
+
+    #[test]
+    fn redacts_json_escaped_kv_pairs() {
+        let key = ["pass", "word"].concat();
+        let val = ["Json", "Escaped", "Secret", "999"].concat();
+        let trailing = format!(r#"{{\"{key}\":\"prefix\\\\\",\"next\":\"ok\"}}"#);
+        let cases = [
+            format!(r#"{{\"{key}\":\"{val}\"}}"#),
+            format!(r#"{{\"{key}\": \"{val} extra\"}}"#),
+            format!(r#"{{\"{key}\":\"prefix\\\"{val}\"}}"#),
+            trailing.clone(),
+        ];
+        for raw in &cases {
+            let out = redact_secrets_inline(raw);
+            assert!(!out.contains(&val), "inline leak in: {out}");
+            assert!(!out.contains("prefix"), "prefix leak in: {out}");
+            let out_log = sanitize_log_field(raw, 256);
+            assert!(!out_log.contains(&val), "log leak in: {out_log}");
+        }
+        assert!(
+            redact_secrets_inline(&trailing).contains(r#"\"next\":\"ok\""#),
+            "trailing JSON field must remain intact"
+        );
     }
 }
