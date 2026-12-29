@@ -174,8 +174,9 @@ fn compile_runtime_exclusions(
         for dir_rule in dir_rules {
             if is_subpath_normalized(&dir_rule.root_norm, &rt_norm) {
                 return Err(MaloError::Config(format!(
-                    "exclusion runtime '{rt_norm}' masquerait le dossier protégé '{}'",
-                    dir_rule.label
+                    "exclusion runtime '{}' masquerait le dossier protégé '{}'",
+                    strip_unsafe_display_chars(&rt_norm),
+                    strip_unsafe_display_chars(&dir_rule.label)
                 )));
             }
         }
