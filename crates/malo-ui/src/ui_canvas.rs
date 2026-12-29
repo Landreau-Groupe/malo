@@ -289,14 +289,14 @@ impl<'a> UiFrame<'a> {
         frost_opacity: f32,
         refract: f32,
     ) {
+        let safe_frost = if frost_opacity.is_nan() {
+            0.05
+        } else {
+            frost_opacity.clamp(0.05, 1.0)
+        };
         self.push_inst(HudInstance {
             rect: self.place(r),
-            uv_rect: [
-                frost_opacity.clamp(0.05, 1.0),
-                refract,
-                self.px(self.bend),
-                0.0,
-            ],
+            uv_rect: [safe_frost, refract, self.px(self.bend), 0.0],
             fill: tint,
             border,
             params: [self.px(radius), self.px(border_w), 0.0, sheen],
@@ -313,6 +313,11 @@ impl<'a> UiFrame<'a> {
         tint: [f32; 4],
         frost_opacity: f32,
     ) {
+        let safe_frost = if frost_opacity.is_nan() {
+            0.05
+        } else {
+            frost_opacity.clamp(0.05, 1.0)
+        };
         let d = radius * 2.0;
         self.push_inst(HudInstance {
             rect: [
@@ -321,7 +326,7 @@ impl<'a> UiFrame<'a> {
                 self.px(d),
                 self.px(d),
             ],
-            uv_rect: [frost_opacity.clamp(0.05, 1.0), 0.45, 0.0, -1.0],
+            uv_rect: [safe_frost, 0.45, 0.0, -1.0],
             fill: tint,
             border: [0.0; 4],
             params: [self.px(radius), 0.0, 0.0, 0.14],
