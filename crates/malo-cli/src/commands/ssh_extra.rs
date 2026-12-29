@@ -811,6 +811,7 @@ fn select_ping_hosts<'a>(ctx: &'a AppContext, args: &SshPingArgs) -> Result<Vec<
     if let Some(ref sel) = args.host {
         resolve_host_selectors(&ctx.config.ssh, sel)
     } else if let Some(ref tag) = args.tag {
+        validate_ssh_tag(tag)?;
         resolve_host_selectors(&ctx.config.ssh, &format!("#{tag}"))
     } else {
         let non_prod: Vec<&SshHost> = ctx
