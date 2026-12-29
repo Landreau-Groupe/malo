@@ -411,13 +411,8 @@ pub fn save_rgba_png(
     height: u32,
     rgba: &[u8],
 ) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    let file =
-        std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let buf = std::io::BufWriter::new(file);
-    let mut encoder = png::Encoder::new(buf, width, height);
+    let mut encoded = Vec::new();
+    let mut encoder = png::Encoder::new(&mut encoded, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder
@@ -425,7 +420,14 @@ pub fn save_rgba_png(
         .map_err(|e| format!("png header: {e}"))?;
     writer
         .write_image_data(rgba)
-        .map_err(|e| format!("png write: {e}"))
+        .map_err(|e| format!("png write: {e}"))?;
+    writer.finish().map_err(|e| format!("png write: {e}"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let mut file =
+        std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    std::io::Write::write_all(&mut file, &encoded).map_err(|e| format!("png write: {e}"))
 }
 
 #[cfg(test)]
