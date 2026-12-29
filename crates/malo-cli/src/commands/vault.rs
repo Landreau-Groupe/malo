@@ -820,6 +820,20 @@ fn check_symlink_proc_sys_args(
         }
         if !arg.starts_with('-') {
             check_single_proc_sys_candidate(arg, flavor)?;
+        } else if let Some(after_dash) = arg.strip_prefix('-')
+            && !after_dash.starts_with('-')
+        {
+            let mut chars = after_dash.chars();
+            let _ = chars.next();
+            let attached = chars.as_str();
+            if let Some(after_at) = attached.strip_prefix('@') {
+                check_single_proc_sys_candidate(after_at, flavor)?;
+            } else {
+                check_single_proc_sys_candidate(attached, flavor)?;
+                if let Some((_, after_at)) = after_dash.split_once('@') {
+                    check_single_proc_sys_candidate(after_at, flavor)?;
+                }
+            }
         }
         if let Some(after_at) = arg.strip_prefix('@') {
             check_single_proc_sys_candidate(after_at, flavor)?;
