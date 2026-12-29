@@ -81,6 +81,16 @@ BIN_DIR="${PREFIX}/bin"
 TARGET_BIN="${BIN_DIR}/malo"
 OS_NAME="$(uname -s)"
 
+# Empêche l'injection de clés dans malo.desktop via un retour à la ligne dans --prefix.
+if [ "$INSTALL_DESKTOP" -eq 1 ] && [ "$OS_NAME" = "Linux" ]; then
+    case "$TARGET_BIN" in
+        *$'\n'*|*$'\r'*)
+            echo "Erreur : --prefix ne doit pas contenir de retour à la ligne." >&2
+            exit 2
+            ;;
+    esac
+fi
+
 # 1. Localisation ou compilation release du binaire unique `malo`
 if [ -n "$FROM_BINARY" ]; then
     SRC_BIN="$FROM_BINARY"
