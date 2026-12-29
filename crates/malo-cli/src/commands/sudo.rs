@@ -3,10 +3,11 @@
 //! a dedicated encrypted secret from `malo vault` (`[sudo] password_secret`).
 
 use malo_core::audit::{AuditCategory, AuditDecision, AuditRisk};
-use malo_core::config::critical_approval_timeout;
+use malo_core::config::{HARD_MAX_SSH_TOTAL_CHARS, critical_approval_timeout};
 use malo_core::error::{MaloError, Result};
 use malo_core::ipc_proto::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalResponse, IPC_PROTOCOL_VERSION,
+    validate_approval_request,
 };
 use malo_core::sanitize::{sanitize_log_field, strip_unsafe_display_chars};
 use malo_core::ssh::{MAX_CALLER_REASON_BYTES, RiskLevel};
@@ -30,7 +31,16 @@ pub fn run_sudo(ctx: &AppContext, args: &SudoArgs) -> Result<i32> {
     reason = "sortie CLI déterministe de `malo sudo exec`"
 )]
 fn run_sudo_exec(ctx: &AppContext, args: &SudoExecArgs) -> Result<i32> {
-    let preview = match validate_sudo_argv(&ctx.config.sudo, &args.command) {
+    let preview = match validate_sudo_argv(&ctx.config.sudo, &args.command).and_then(|p| {
+        if p.len() > HARD_MAX_SSH_TOTAL_CHARS {
+            Err(MaloError::Policy(format!(
+                "commande sudo trop longue après échappement ({} > plafond {HARD_MAX_SSH_TOTAL_CHARS})",
+                p.len()
+            )))
+        } else {
+            Ok(p)
+        }
+    }) {
         Ok(p) => p,
         Err(err) => {
             let msg = safe_err(&err);
@@ -216,19 +226,6 @@ fn request_sudo_critical_approval(
     let short_nonce = nonce.get(..8).unwrap_or(&nonce);
     let id = format!("sudo-{short_nonce}-{}", malo_core::time::now_epoch_secs());
     let self_info = malo_os::read_process_info(std::process::id());
-    let notif_body =
-        crate::context::notification_body_from_reason(reason, format!("sudo : {preview}"));
-    if let Some(deny_reason) =
-        gate_with_system_notification(ctx, "ACTION CRITIQUE — SUDO", &notif_body, timeout_secs)
-    {
-        return Ok(ApprovalResponse {
-            version: IPC_PROTOCOL_VERSION,
-            id,
-            nonce,
-            decision: ApprovalDecision::Deny,
-            human_reason: deny_reason,
-        });
-    }
     let req = ApprovalRequest {
         version: IPC_PROTOCOL_VERSION,
         id,
@@ -247,6 +244,20 @@ fn request_sudo_critical_approval(
         allow_until_reboot: true,
         commands: vec![preview.to_owned()],
     };
+    validate_approval_request(&req)?;
+    let notif_body =
+        crate::context::notification_body_from_reason(reason, format!("sudo : {preview}"));
+    if let Some(deny_reason) =
+        gate_with_system_notification(ctx, "ACTION CRITIQUE — SUDO", &notif_body, timeout_secs)
+    {
+        return Ok(ApprovalResponse {
+            version: IPC_PROTOCOL_VERSION,
+            id: req.id,
+            nonce: req.nonce,
+            decision: ApprovalDecision::Deny,
+            human_reason: deny_reason,
+        });
+    }
 
     #[cfg(target_os = "linux")]
     {
