@@ -147,12 +147,21 @@ if [ "$INSTALL_DESKTOP" -eq 1 ]; then
         elif [ -n "$ICON_PNG" ] && [ -f "$ICON_PNG" ]; then
             install -m 0644 "$ICON_PNG" "${ICON_DIR}/malo.png"
         fi
+        # Quote et échappe Exec= selon la spécification freedesktop Desktop Entry
+        # (échappement Exec entre guillemets doubles, doublage des %, puis couche string).
+        EXEC_BIN="$TARGET_BIN"
+        EXEC_BIN="${EXEC_BIN//\\/\\\\}"
+        EXEC_BIN="${EXEC_BIN//\"/\\\"}"
+        EXEC_BIN="${EXEC_BIN//\`/\\\`}"
+        EXEC_BIN="${EXEC_BIN//\$/\\\$}"
+        EXEC_BIN="${EXEC_BIN//%/%%}"
+        EXEC_BIN="${EXEC_BIN//\\/\\\\}"
         cat > "${APP_DIR}/malo.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Malo
 Comment=Suite locale de sécurité déterministe pour agents IA
-Exec=${TARGET_BIN} gui
+Exec="${EXEC_BIN}" gui
 Icon=malo
 Terminal=false
 Categories=System;Security;Utility;
