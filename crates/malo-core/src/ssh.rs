@@ -1349,6 +1349,20 @@ fn is_sensitive_directory_path(raw: &str) -> bool {
         || trimmed.contains(".kube")
 }
 
+fn extract_cd_target(args: &[String]) -> Option<&str> {
+    let mut after_double_dash = false;
+    for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if after_double_dash || arg == "-" || !arg.starts_with('-') {
+            return Some(arg.as_str());
+        }
+    }
+    None
+}
+
 fn update_batch_cd_sensitivity(raw: &str) -> Option<bool> {
     let Ok(segments) = split_unquoted_pipes(raw) else {
         return Some(true);
@@ -1365,12 +1379,16 @@ fn update_batch_cd_sensitivity(raw: &str) -> Option<bool> {
     if first_cmd != "cd" {
         return None;
     }
-    let target = unquoted
-        .iter()
-        .skip(1)
-        .find(|a| !a.starts_with('-'))
-        .map_or("", String::as_str);
-    Some(is_sensitive_directory_path(target))
+    let Some(target) = extract_cd_target(unquoted.get(1..).unwrap_or(&[])) else {
+        return Some(false);
+    };
+    if target == "-" || is_sensitive_directory_path(target) {
+        return Some(true);
+    }
+    if target.starts_with('/') {
+        return Some(false);
+    }
+    None
 }
 
 /// Classifies risk across **every** unquoted pipe segment after stripping quotes.
