@@ -109,7 +109,7 @@ fn redact_matchers() -> Option<&'static RedactMatchers> {
                 )?,
                 auth_header: build_regex(r#"(?i)\b(Bearer|Basic)\s+[^\s,;"']+"#)?,
                 kv: build_regex(
-                    r#"(?i)\b(password|passwd|pass|pwd|secret|token|api_?key|access_?token|client_?secret|private_?key)(?:\\?["'])?\s*[:=]\s*(?:"((?:\\(?:[^\r\n]|$)|[^"\\\r\n])*)(?:"|$)|'((?:\\(?:[^\r\n]|$)|[^'\\\r\n])*)(?:'|$)|\\"((?:\\\\(?:\\\\|\\"|[^"\\\r\n])|\\[^"\\\r\n]|[^"\\\r\n])*)\\"|([^"',;&\s\)\]]+))"#,
+                    r#"(?i)\b(password|passwd|pass|pwd|secret|token|api_?key|access_?token|client_?secret|private_?key)(?:\\?["'])?\s*[:=]\s*(?:"((?:\\(?:[\s\S]|$)|[^"\\])*)(?:"|$)|'((?:\\(?:[\s\S]|$)|[^'\\])*)(?:'|$)|\\"((?:\\\\(?:\\\\|\\"|[^"\\])|\\[^"\\]|[^"\\])*)\\"|([^"',;&\s\)\]]+))"#,
                 )?,
                 jwt: build_regex(
                     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
@@ -310,6 +310,33 @@ mod tests {
         assert!(
             redact_secrets_inline(&closed).ends_with(" next=ok"),
             "closed quoted value must not consume trailing field"
+        );
+    }
+
+    #[test]
+    fn redacts_multiline_quoted_kv_values() {
+        let key = ["pass", "word"].concat();
+        let part2 = ["Multi", "Line", "Secret", "222"].concat();
+        let cases = [
+            format!("{key}=\"part1\n{part2}\""),
+            format!("{key}=\"part1\r{part2}\""),
+            format!("{key}=\"part1\r\n{part2}\""),
+            format!("{key}=\"part1\\\n{part2}\""),
+            format!("{key}='part1\n{part2}'"),
+            format!("{key}='part1\r{part2}'"),
+            format!("{key}=\"part1\n{part2}"),
+            format!("{{\\\"{key}\\\":\\\"part1\n{part2}\\\"}}"),
+            format!("{{\\\"{key}\\\":\\\"part1\r{part2}\\\"}}"),
+        ];
+        for raw in &cases {
+            let out = redact_secrets_inline(raw);
+            assert!(!out.contains(&part2), "inline leak in: {out}");
+            assert!(!out.contains("part1"), "prefix leak in: {out}");
+        }
+        let closed = format!("{key}=\"part1\n{part2}\"\nnext=ok");
+        assert!(
+            redact_secrets_inline(&closed).ends_with("\nnext=ok"),
+            "closed multiline quoted value must not consume following line"
         );
     }
 }
