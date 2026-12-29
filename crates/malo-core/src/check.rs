@@ -524,10 +524,13 @@ fn check_governance_targets_from_index(
             });
             continue;
         }
-        if let Some(ref bytes) = entry.bytes
-            && let Ok(text) = std::str::from_utf8(bytes)
-        {
-            check_governance_override(text, rel, valid_sealed.contains(rel), findings);
+        if let Some(ref bytes) = entry.bytes {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                check_governance_override(text, rel, valid_sealed.contains(rel), findings);
+            } else {
+                let lossy = String::from_utf8_lossy(bytes);
+                check_governance_override(&lossy, rel, false, findings);
+            }
         }
     }
 }
