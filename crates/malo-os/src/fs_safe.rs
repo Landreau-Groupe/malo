@@ -881,8 +881,15 @@ pub fn append_audit_entry_with_limit(
         .parent()
         .ok_or_else(|| MaloError::Audit("chemin audit sans dossier parent".to_owned()))?;
     ensure_private_dir(parent)?;
+    let state_parent = state_path.parent();
+    if let Some(sp) = state_parent
+        && sp != parent
+    {
+        ensure_private_dir(sp)?;
+    }
     if let Some(anchor_parent) = anchor_path.parent()
         && anchor_parent != parent
+        && state_parent != Some(anchor_parent)
     {
         ensure_private_dir(anchor_parent)?;
     }
