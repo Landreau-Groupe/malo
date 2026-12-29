@@ -535,10 +535,18 @@ fn write_atomic_nofollow_inner(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("malo-file");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.{}.{seq}.{nanos}.tmp",
-        std::process::id()
-    ));
+    let suffix = format!(".{}.{seq}.{nanos}.tmp", std::process::id());
+    let tmp_name = if file_name
+        .len()
+        .saturating_add(suffix.len())
+        .saturating_add(1)
+        <= 255
+    {
+        format!(".{file_name}{suffix}")
+    } else {
+        format!(".malo-tmp{suffix}")
+    };
+    let tmp_path = parent.join(tmp_name);
 
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
