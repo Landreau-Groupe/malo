@@ -781,13 +781,27 @@ fn check_shebang_interpreter(path: &Path) -> Result<()> {
     )))
 }
 
-fn check_single_proc_sys_candidate(
+fn strip_file_uri_path(candidate: &str) -> Option<&str> {
+    let prefix = candidate.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = candidate.get(7..)?;
+    let path = match (rest.get(..9), rest.get(9..)) {
+        (Some(host), Some(after_host))
+            if host.eq_ignore_ascii_case("localhost") && after_host.starts_with('/') =>
+        {
+            after_host
+        }
+        _ => rest,
+    };
+    (!path.is_empty()).then_some(path)
+}
+
+fn check_single_proc_sys_path(
     candidate: &str,
     flavor: malo_core::paths::OsPathFlavor,
 ) -> Result<()> {
-    if candidate.is_empty() || candidate.len() > 4_096 {
-        return Ok(());
-    }
     let p = Path::new(candidate);
     if std::fs::symlink_metadata(p).is_err() && !p.exists() {
         return Ok(());
@@ -808,6 +822,19 @@ fn check_single_proc_sys_candidate(
         }
     }
     Ok(())
+}
+
+fn check_single_proc_sys_candidate(
+    candidate: &str,
+    flavor: malo_core::paths::OsPathFlavor,
+) -> Result<()> {
+    if candidate.is_empty() || candidate.len() > 4_096 {
+        return Ok(());
+    }
+    if let Some(uri_path) = strip_file_uri_path(candidate) {
+        check_single_proc_sys_path(uri_path, flavor)?;
+    }
+    check_single_proc_sys_path(candidate, flavor)
 }
 
 fn check_eq_value_proc_sys_candidate(
