@@ -138,6 +138,143 @@ fn run_host_action(ctx: &mut AppContext, action: &SshHostAction) -> Result<i32> 
     }
 }
 
+struct VaultEntryRollback {
+    secret_name: String,
+    written_nonce_hex: String,
+    prev_entry: Option<malo_core::vault::EncryptedSecretEntry>,
+    vault_existed: bool,
+}
+
+impl VaultEntryRollback {
+    fn rollback(self, ctx: &AppContext) -> Result<()> {
+        let _lock = malo_os::vault_fs::lock_vault(&ctx.paths.vault_file)?;
+        let mut vault = malo_os::vault_fs::load_vault_strict(&ctx.paths.vault_file)?;
+        let Some(pos) = vault
+            .entries
+            .iter()
+            .position(|e| e.name == self.secret_name && e.nonce_hex == self.written_nonce_hex)
+        else {
+            return Ok(());
+        };
+        match self.prev_entry {
+            Some(prev) => {
+                if let Some(slot) = vault.entries.get_mut(pos) {
+                    *slot = prev;
+                }
+            }
+            None => {
+                let _ = vault.entries.remove(pos);
+            }
+        }
+        if !self.vault_existed && vault.entries.is_empty() {
+            match std::fs::remove_file(&ctx.paths.vault_file) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(MaloError::io("suppression rollback vault.enc.json", err)),
+            }
+        } else {
+            malo_os::vault_fs::save_vault_atomic(&ctx.paths.vault_file, &vault)
+        }
+    }
+}
+
+fn store_ssh_password_secret_with_rollback(
+    ctx: &AppContext,
+    secret_name: &str,
+    alias: &str,
+    secret_value: &Zeroizing<String>,
+) -> Result<VaultEntryRollback> {
+    malo_core::vault::validate_secret_name(secret_name)?;
+    malo_core::vault::validate_secret_value(secret_value)?;
+    let key = malo_os::vault_fs::load_or_create_vault_key(&ctx.paths.vault_key_file)?;
+    let nonce = malo_os::generate_random_bytes::<12>()?;
+    let written_nonce_hex = malo_core::hex::encode_lower(nonce.as_slice());
+    let desc = format!("Mot de passe SSH ({})", strip_unsafe_display_chars(alias));
+    let (meta, rollback) = {
+        let _lock = malo_os::vault_fs::lock_vault(&ctx.paths.vault_file)?;
+        let vault_existed = match std::fs::symlink_metadata(&ctx.paths.vault_file) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(MaloError::io("stat vault.enc.json", err)),
+        };
+        let mut vault = malo_os::vault_fs::load_vault_strict(&ctx.paths.vault_file)?;
+        let prev_entry = vault.find(secret_name).cloned();
+        let meta = vault.upsert_secret(
+            &key,
+            &nonce,
+            secret_name,
+            malo_core::vault::SecretKind::Password,
+            None,
+            &desc,
+            secret_value,
+        )?;
+        malo_os::vault_fs::save_vault_atomic(&ctx.paths.vault_file, &vault)?;
+        (
+            meta,
+            VaultEntryRollback {
+                secret_name: secret_name.to_owned(),
+                written_nonce_hex,
+                prev_entry,
+                vault_existed,
+            },
+        )
+    };
+    if let Err(err) = ctx.append_audit(
+        AuditCategory::Vault,
+        "vault_set_ssh",
+        AuditDecision::Info,
+        &meta.name,
+        "ssh",
+        AuditRisk::Medium,
+        &format!(
+            "mot de passe SSH chiffré ({})",
+            strip_unsafe_display_chars(&meta.fingerprint)
+        ),
+    ) {
+        return match rollback.rollback(ctx) {
+            Ok(()) => Err(err),
+            Err(rb_err) => Err(MaloError::Vault(format!(
+                "{} (échec rollback coffre : {})",
+                safe_err(&err),
+                safe_err(&rb_err)
+            ))),
+        };
+    }
+    Ok(rollback)
+}
+
+fn save_added_host_with_password(
+    ctx: &AppContext,
+    alias: &str,
+    password_secret: Option<&str>,
+    stdin_password: Option<&Zeroizing<String>>,
+    detail: &str,
+    enforce: bool,
+) -> Result<Option<String>> {
+    let vault_rollback = if let (Some(sec_name), Some(pwd)) = (password_secret, stdin_password) {
+        Some(store_ssh_password_secret_with_rollback(
+            ctx, sec_name, alias, pwd,
+        )?)
+    } else {
+        None
+    };
+    match ctx.save_config(AuditCategory::Ssh, "ssh_host_add", detail, enforce) {
+        Ok(warn) => Ok(warn),
+        Err(err) => {
+            if let Some(rb) = vault_rollback
+                && let Err(rb_err) = rb.rollback(ctx)
+            {
+                return Err(MaloError::Vault(format!(
+                    "{} (échec rollback coffre : {})",
+                    safe_err(&err),
+                    safe_err(&rb_err)
+                )));
+            }
+            Err(err)
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::print_stdout,
@@ -221,20 +358,20 @@ fn run_host_add(
         let _ = ctx.config.ssh.hosts.pop();
         return Err(err);
     }
-    if let (Some(sec_name), Some(pwd)) = (password_secret.as_deref(), stdin_password.as_ref())
-        && let Err(err) =
-            crate::commands::vault::store_ssh_password_secret(ctx, sec_name, alias, pwd)
-    {
-        let _ = ctx.config.ssh.hosts.pop();
-        return Err(err);
-    }
     let detail = format!(
         "ajout hôte SSH '{alias}' ({}{})",
         environment.as_str(),
         if has_pwd { ", mdp coffre" } else { "" }
     );
     let enforce = ctx.config.security_level != malo_core::levels::SecurityLevel::Portable;
-    match ctx.save_config(AuditCategory::Ssh, "ssh_host_add", &detail, enforce) {
+    match save_added_host_with_password(
+        ctx,
+        alias,
+        password_secret.as_deref(),
+        stdin_password.as_ref(),
+        &detail,
+        enforce,
+    ) {
         Ok(warn) => {
             println!(
                 "Hôte SSH '{alias}' ({}) ajouté -> {}{}",
