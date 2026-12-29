@@ -1318,20 +1318,14 @@ fn materialize_approved_injections(
     prompted: Vec<PromptedOutcome>,
     reason: &str,
 ) -> Result<Vec<ResolvedInjection>> {
-    let needs_key =
-        plans.iter().any(|p| p.stored_fingerprint.is_some()) || prompted.iter().any(|p| p.save);
-    let key = if needs_key {
-        Some(load_or_create_vault_key(&ctx.paths.vault_key_file)?)
-    } else {
-        None
-    };
-
+    let has_stored = plans.iter().any(|p| p.stored_fingerprint.is_some());
     let mut injections = Vec::with_capacity(plans.len());
-    if let Some(ref k) = key {
+    let mut key = if has_stored {
+        let k = malo_os::vault_fs::load_existing_vault_key(&ctx.paths.vault_key_file)?;
         let fresh_vault = load_vault_strict(&ctx.paths.vault_file)?;
         for plan in plans {
             if plan.stored_fingerprint.is_some() {
-                let plain = fresh_vault.get_decrypted(k, &plan.name)?;
+                let plain = fresh_vault.get_decrypted(&k, &plan.name)?;
                 injections.push(ResolvedInjection {
                     name: plan.name.clone(),
                     env_var: plan.env_var.clone(),
@@ -1340,15 +1334,26 @@ fn materialize_approved_injections(
                 });
             }
         }
-    }
+        Some(k)
+    } else {
+        None
+    };
 
     for item in prompted {
         if item.save {
-            let k = key
-                .as_ref()
-                .ok_or_else(|| MaloError::Vault("clé de coffre absente".to_owned()))?;
             let nonce = malo_os::generate_random_bytes::<12>()?;
             let meta = mutate_vault_locked(&ctx.paths.vault_file, |v| {
+                if key.is_none() {
+                    let loaded = if v.entries.is_empty() {
+                        load_or_create_vault_key(&ctx.paths.vault_key_file)?
+                    } else {
+                        malo_os::vault_fs::load_existing_vault_key(&ctx.paths.vault_key_file)?
+                    };
+                    key = Some(loaded);
+                }
+                let k = key
+                    .as_ref()
+                    .ok_or_else(|| MaloError::Vault("clé de coffre absente".to_owned()))?;
                 let m = v.upsert_secret(
                     k,
                     &nonce,
