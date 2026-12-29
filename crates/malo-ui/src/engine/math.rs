@@ -311,7 +311,18 @@ impl Mat4 {
     #[must_use]
     pub fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Self {
         let f = (target - eye).normalize();
-        let s = f.cross(up).normalize();
+        let raw_s = f.cross(up);
+        let raw_s_len = raw_s.length();
+        let s = if raw_s_len.is_finite() && raw_s_len > 1.0e-6 {
+            raw_s * (1.0 / raw_s_len)
+        } else {
+            let alt_up = if f.z.abs() < 0.9 {
+                Vec3::new(0.0, 0.0, -1.0)
+            } else {
+                Vec3::new(1.0, 0.0, 0.0)
+            };
+            f.cross(alt_up).normalize()
+        };
         let u = s.cross(f);
         Self {
             cols: [
