@@ -78,16 +78,65 @@ try {
     }
 
     if (-not $KeepPath) {
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        if (-not [string]::IsNullOrWhiteSpace($userPath)) {
-            $binNorm = $binDir.TrimEnd('\')
-            $entries = $userPath.Split(";") | Where-Object {
-                -not [string]::IsNullOrWhiteSpace($_) -and $_.TrimEnd('\') -ine $binNorm
+        $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+        $pathUpdated = $false
+        if ($null -ne $envKey) {
+            try {
+                $rawUserPath = $envKey.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if ($null -ne $rawUserPath) {
+                    $valueKind = $envKey.GetValueKind("Path")
+                    if (($valueKind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) -and ($valueKind -ne [Microsoft.Win32.RegistryValueKind]::String)) {
+                        throw "Type inattendu pour HKCU:\Environment\Path : $valueKind"
+                    }
+                    $userPath = [string]$rawUserPath
+                    if (-not [string]::IsNullOrWhiteSpace($userPath)) {
+                        $binNorm = $binDir.TrimEnd('\')
+                        $entries = @($userPath.Split(";") | Where-Object {
+                            -not [string]::IsNullOrWhiteSpace($_) -and
+                            ([Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ine $binNorm)
+                        })
+                        $newUserPath = ($entries -join ";")
+                        if ($newUserPath -ne $userPath) {
+                            $envKey.SetValue("Path", $newUserPath, $valueKind)
+                            $pathUpdated = $true
+                            Write-Host "[malo] Entrée PATH utilisateur retirée : $binDir (rouvrez votre terminal pour l'appliquer)."
+                        }
+                    }
+                }
+            } finally {
+                $envKey.Dispose()
             }
-            $newUserPath = ($entries -join ";")
-            if ($newUserPath -ne $userPath) {
-                [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
-                Write-Host "[malo] Entrée PATH utilisateur retirée : $binDir (rouvrez votre terminal pour l'appliquer)."
+        }
+        if ($pathUpdated) {
+            try {
+                if (-not ("Malo.Uninstall.NativeMethods" -as [type])) {
+                    Add-Type -Namespace "Malo.Uninstall" -Name "NativeMethods" -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeout(
+    System.IntPtr hWnd,
+    uint Msg,
+    System.UIntPtr wParam,
+    string lParam,
+    uint fuFlags,
+    uint uTimeout,
+    out System.UIntPtr lpdwResult);
+"@
+                }
+                $broadcastResult = [UIntPtr]::Zero
+                $sent = [Malo.Uninstall.NativeMethods]::SendMessageTimeout(
+                    [IntPtr]0xffff,
+                    [uint32]0x001A,
+                    [UIntPtr]::Zero,
+                    "Environment",
+                    [uint32]0x0002,
+                    [uint32]5000,
+                    [ref]$broadcastResult
+                )
+                if ($sent -eq [IntPtr]::Zero) {
+                    Write-Warning "[malo] Notification WM_SETTINGCHANGE incomplète ou expirée."
+                }
+            } catch {
+                Write-Warning "[malo] Notification WM_SETTINGCHANGE non envoyée : $($_.Exception.Message)"
             }
         }
     }

@@ -82,18 +82,77 @@ if (Test-Path -LiteralPath $iconDest) {
     New-ItemProperty -Path $regPath -Name "IconUri" -Value $iconDest -PropertyType String -Force | Out-Null
 }
 
-# Ajout idempotent de %LOCALAPPDATA%\Malo\bin au PATH utilisateur
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-$entries = @()
-if (-not [string]::IsNullOrWhiteSpace($userPath)) {
-    $entries = @($userPath.Split(";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+# Ajout idempotent de %LOCALAPPDATA%\Malo\bin au PATH utilisateur (préserve REG_EXPAND_SZ et les %VAR%)
+$binNorm = $binDir.TrimEnd('\')
+$envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+if ($null -eq $envKey) {
+    throw "Impossible d'ouvrir la clé de registre HKCU:\Environment."
 }
-if (-not ($entries -contains $binDir)) {
-    $newUserPath = (($entries + $binDir) -join ";")
-    [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
-    Write-Host "[malo] Ajouté au PATH utilisateur : $binDir (rouvrez votre terminal pour l'appliquer)."
-} else {
-    Write-Host "[malo] PATH utilisateur OK ($binDir déjà présent)."
+$pathUpdated = $false
+try {
+    $rawUserPath = $envKey.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $valueKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+    $userPath = ""
+    if ($null -ne $rawUserPath) {
+        $valueKind = $envKey.GetValueKind("Path")
+        if (($valueKind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) -and ($valueKind -ne [Microsoft.Win32.RegistryValueKind]::String)) {
+            throw "Type inattendu pour HKCU:\Environment\Path : $valueKind"
+        }
+        $userPath = [string]$rawUserPath
+    }
+    $entries = @()
+    if (-not [string]::IsNullOrWhiteSpace($userPath)) {
+        $entries = @($userPath.Split(";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    $alreadyPresent = $false
+    foreach ($entry in $entries) {
+        if ([Environment]::ExpandEnvironmentVariables($entry).TrimEnd('\') -ieq $binNorm) {
+            $alreadyPresent = $true
+            break
+        }
+    }
+    if (-not $alreadyPresent) {
+        $newUserPath = (($entries + $binDir) -join ";")
+        $envKey.SetValue("Path", $newUserPath, $valueKind)
+        $pathUpdated = $true
+        Write-Host "[malo] Ajouté au PATH utilisateur : $binDir (rouvrez votre terminal pour l'appliquer)."
+    } else {
+        Write-Host "[malo] PATH utilisateur OK ($binDir déjà présent)."
+    }
+} finally {
+    $envKey.Dispose()
+}
+if ($pathUpdated) {
+    try {
+        if (-not ("Malo.Install.NativeMethods" -as [type])) {
+            Add-Type -Namespace "Malo.Install" -Name "NativeMethods" -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeout(
+    System.IntPtr hWnd,
+    uint Msg,
+    System.UIntPtr wParam,
+    string lParam,
+    uint fuFlags,
+    uint uTimeout,
+    out System.UIntPtr lpdwResult);
+"@
+        }
+        $broadcastResult = [UIntPtr]::Zero
+        $sent = [Malo.Install.NativeMethods]::SendMessageTimeout(
+            [IntPtr]0xffff,
+            [uint32]0x001A,
+            [UIntPtr]::Zero,
+            "Environment",
+            [uint32]0x0002,
+            [uint32]5000,
+            [ref]$broadcastResult
+        )
+        if ($sent -eq [IntPtr]::Zero) {
+            Write-Warning "[malo] Notification WM_SETTINGCHANGE incomplète ou expirée."
+        }
+    } catch {
+        Write-Warning "[malo] Notification WM_SETTINGCHANGE non envoyée : $($_.Exception.Message)"
+    }
 }
 
 # Raccourci Menu Démarrer (optionnel)
