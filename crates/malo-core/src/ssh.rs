@@ -1147,7 +1147,8 @@ fn container_has_dangerous_exec(args: &[String]) -> bool {
                     | "--device"
                     | "--security-opt"
                     | "--volumes-from"
-            ) || lower.starts_with("--entrypoint=")
+            ) || lower.starts_with("--privileged=")
+                || lower.starts_with("--entrypoint=")
                 || lower.starts_with("--cap-add")
                 || lower.starts_with("--device=")
                 || lower.starts_with("--security-opt=")
