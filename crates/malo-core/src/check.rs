@@ -1140,10 +1140,11 @@ fn collect_index_adapters_with_markers(gov: &StagedIndexGovernance) -> Vec<&'sta
         if let Some(entry) = gov.entries.get(rel)
             && !entry.is_symlink
             && let Some(ref bytes) = entry.bytes
-            && let Ok(text) = std::str::from_utf8(bytes)
-            && (text.contains(MARKER_BEGIN) || text.contains(MARKER_END))
         {
-            adapters.push(rel);
+            let text = String::from_utf8_lossy(bytes);
+            if text.contains(MARKER_BEGIN) || text.contains(MARKER_END) {
+                adapters.push(rel);
+            }
         }
     }
     adapters
