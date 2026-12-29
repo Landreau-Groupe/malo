@@ -401,6 +401,7 @@ impl TextEngine {
 
     /// Elides a single line with `…` if wider than `max_width`.
     pub fn elide(&mut self, text: &str, style: FontStyle, px_size: f32, max_width: f32) -> String {
+        let px_size = if px_size.is_nan() { MIN_PX } else { px_size };
         if self.measure(text, style, px_size) <= max_width {
             return text.to_owned();
         }
