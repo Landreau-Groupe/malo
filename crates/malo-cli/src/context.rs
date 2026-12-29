@@ -449,6 +449,11 @@ impl AppContext {
     ) -> Result<Option<String>> {
         self.config.validate(self.flavor)?;
         let toml_text = self.config.to_toml_string()?;
+        if !u64::try_from(toml_text.len()).is_ok_and(|len| len <= MAX_CONFIG_FILE_BYTES) {
+            return Err(MaloError::Config(format!(
+                "malo.toml dépasse la taille maximale ({MAX_CONFIG_FILE_BYTES} octets)"
+            )));
+        }
         let prev_toml = match std::fs::symlink_metadata(&self.paths.config_file) {
             Ok(meta) if meta.file_type().is_file() => Some(read_regular_bounded(
                 &self.paths.config_file,
