@@ -6,7 +6,8 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Serialize;
 
 use crate::config::{
-    AccessKind, MAX_ALLOW_TTL_SECONDS, MaloConfig, is_overly_broad_normalized_prefix,
+    AccessKind, MAX_ALLOW_TTL_SECONDS, MaloConfig, is_forbidden_protected_dir,
+    is_overly_broad_normalized_prefix,
 };
 use crate::error::{MaloError, Result};
 use crate::paths::{
@@ -14,6 +15,7 @@ use crate::paths::{
     is_case_insensitive_mount_linux, is_subpath_normalized, normalize_for_glob,
     path_to_strict_utf8, resolve_relative_to,
 };
+use crate::sanitize::strip_unsafe_display_chars;
 
 const MAX_TTL_CACHE_ENTRIES: usize = 4_096;
 
@@ -208,6 +210,13 @@ impl GuardPolicy {
             let canonical = canonicalize_best_effort(&resolved, flavor)?;
             let canon_str = path_to_strict_utf8(&canonical, flavor)?;
             let root_norm = normalize_for_glob(&canon_str, flavor)?;
+            if is_forbidden_protected_dir(&root_norm, flavor) {
+                return Err(MaloError::Config(format!(
+                    "protected_dirs ({}) cible une racine ou un dossier système trop large après résolution ('{}')",
+                    strip_unsafe_display_chars(&rule.path),
+                    strip_unsafe_display_chars(&root_norm)
+                )));
+            }
             let label = if rule.label.is_empty() {
                 rule.path.clone()
             } else {

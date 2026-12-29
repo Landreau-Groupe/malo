@@ -449,7 +449,7 @@ pub fn is_overly_broad_normalized_prefix(norm: &str, flavor: OsPathFlavor) -> bo
     is_drive_root
 }
 
-fn is_forbidden_protected_dir(path: &str, flavor: OsPathFlavor) -> bool {
+pub(crate) fn is_forbidden_protected_dir(path: &str, flavor: OsPathFlavor) -> bool {
     let Ok(norm) = normalize_for_glob(path, flavor) else {
         return true;
     };
