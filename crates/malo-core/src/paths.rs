@@ -133,11 +133,7 @@ fn validate_windows_path(raw: &str) -> Result<()> {
                 reason: "segment Windows terminé par point ou espace refusé".to_owned(),
             });
         }
-        let stem = segment.split('.').next().unwrap_or(segment);
-        if WINDOWS_RESERVED_DEVICES
-            .iter()
-            .any(|dev| stem.eq_ignore_ascii_case(dev))
-        {
+        if is_windows_reserved_device(segment) {
             return Err(MaloError::InvalidPath {
                 path: safe_display(raw),
                 reason: "nom de périphérique Windows réservé refusé".to_owned(),
@@ -145,6 +141,13 @@ fn validate_windows_path(raw: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn is_windows_reserved_device(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    WINDOWS_RESERVED_DEVICES
+        .iter()
+        .any(|dev| stem.eq_ignore_ascii_case(dev))
 }
 
 fn strip_windows_drive(s: &str) -> Option<&str> {
@@ -735,7 +738,9 @@ pub fn trusted_system_bin_candidates(
     file_name: &str,
     system_root: Option<&str>,
 ) -> Vec<PathBuf> {
-    if !is_valid_bare_bin_name(file_name) {
+    if !is_valid_bare_bin_name(file_name)
+        || (flavor == OsPathFlavor::Windows && is_windows_reserved_device(file_name))
+    {
         return Vec::new();
     }
     let dirs = trusted_system_bin_dirs(flavor, system_root);
