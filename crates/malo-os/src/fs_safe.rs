@@ -1029,7 +1029,10 @@ fn resolve_next_audit_state(
                         .to_owned(),
                 ));
             }
-            Ok((last_entry.seq.saturating_add(1), last_entry.entry_hash))
+            let next_seq = last_entry.seq.checked_add(1).ok_or_else(|| {
+                MaloError::Audit("dépassement de séquence d'audit (maximum u64 atteint)".to_owned())
+            })?;
+            Ok((next_seq, last_entry.entry_hash))
         }
     }
 }
