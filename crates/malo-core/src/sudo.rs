@@ -127,10 +127,13 @@ fn is_catastrophic_root_arg(arg: &str) -> bool {
 
 fn touches_forbidden_sudo_target(arg: &str) -> bool {
     let lower = arg.to_ascii_lowercase().replace('\\', "/");
-    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    let norm = crate::paths::lexical_normalize_str(&lower, crate::paths::OsPathFlavor::Linux);
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
     file_name == ".env"
         || file_name.starts_with(".env.")
-        || SENSITIVE_SUDO_PATTERNS.iter().any(|p| lower.contains(p))
+        || SENSITIVE_SUDO_PATTERNS
+            .iter()
+            .any(|p| lower.contains(p) || norm.contains(p))
 }
 
 /// Validates an opt-in `malo sudo exec` command `argv` strictly BEFORE any notification or popup.
