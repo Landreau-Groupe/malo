@@ -243,14 +243,14 @@ fn list_staged_blobs(
 )> {
     let git_root = resolve_git_toplevel(repo_dir)?;
     // Single `git diff --cached --raw -z` scales strictly with staged changes (never repo size!)
-    // and provides exact `(new_mode, new_oid, status, path)` including deletions (`D`) & symlinks (`120000`).
+    // and provides exact `(new_mode, new_oid, status, path)` including type changes (`T`), deletions (`D`) & symlinks (`120000`).
     let raw_diff = run_git_bounded(
         &git_root,
         &[
             "diff",
             "--cached",
             "--raw",
-            "--diff-filter=ACMRD",
+            "--diff-filter=ACMRTD",
             "--no-ext-diff",
             "--no-textconv",
             "-z",
