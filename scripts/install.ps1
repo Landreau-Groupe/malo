@@ -49,8 +49,14 @@ if (-not (Test-Path -LiteralPath $srcBin)) {
 
 New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 $tmpBin = Join-Path $binDir ".malo.install.$PID.tmp"
-Copy-Item -LiteralPath $srcBin -Destination $tmpBin -Force
-Move-Item -LiteralPath $tmpBin -Destination $targetBin -Force
+try {
+    Copy-Item -LiteralPath $srcBin -Destination $tmpBin -Force
+    Move-Item -LiteralPath $tmpBin -Destination $targetBin -Force
+} finally {
+    if (Test-Path -LiteralPath $tmpBin -PathType Leaf -ErrorAction SilentlyContinue) {
+        Remove-Item -LiteralPath $tmpBin -Force -ErrorAction SilentlyContinue
+    }
+}
 Write-Host "[malo] Binaire installé : $targetBin"
 
 # Icône officielle pour les notifications Windows 11 (en-tête uniquement, zéro image dans le corps)
