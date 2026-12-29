@@ -197,20 +197,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             * smoothstep(0.99, 0.76, rr)
             * smoothstep(-0.44, -0.76, pn.y);
         // Razor-sharp top curved glass dome highlight
-        let top_crescent = exp(-pow((rr - 0.945) * 24.0, 2.0)) * smoothstep(-0.48, -0.96, pn.y);
+        let top_crescent_d = (rr - 0.945) * 24.0;
+        let top_crescent = exp(-(top_crescent_d * top_crescent_d)) * smoothstep(-0.48, -0.96, pn.y);
 
         // 2. Warm rose-copper internal wall refraction strictly hugging the curved outer flanks (rr > 0.80!)
-        let flank_band = exp(-pow((rr - 0.915) * 16.0, 2.0))
+        let flank_band_d = (rr - 0.915) * 16.0;
+        let flank_band = exp(-(flank_band_d * flank_band_d))
             * pow(clamp(abs(pn.x), 0.0, 1.0), 2.0)
             * smoothstep(0.76, 0.10, abs(pn.y));
         let flank_inner_glow = smoothstep(0.76, 0.95, rr) * smoothstep(1.01, 0.92, rr)
             * pow(clamp(abs(pn.x), 0.0, 1.0), 2.4) * smoothstep(0.74, 0.08, abs(pn.y));
 
         // 3. Double optical glass wall thickness rim (outer razor edge + subtle secondary inner wall)
-        let outer_wall = exp(-pow((rr - 0.988) * 38.0, 2.0)) * (0.52 + 0.48 * clamp(-pn.y * 0.5 + 0.5, 0.0, 1.0));
-        let inner_wall = exp(-pow((rr - 0.935) * 30.0, 2.0)) * 0.28;
+        let outer_wall_d = (rr - 0.988) * 38.0;
+        let outer_wall = exp(-(outer_wall_d * outer_wall_d)) * (0.52 + 0.48 * clamp(-pn.y * 0.5 + 0.5, 0.0, 1.0));
+        let inner_wall_d = (rr - 0.935) * 30.0;
+        let inner_wall = exp(-(inner_wall_d * inner_wall_d)) * 0.28;
         // Soft curved bottom bounce crescent along the bottom rim of the sphere
-        let bot_bounce = exp(-pow((rr - 0.955) * 26.0, 2.0)) * smoothstep(0.45, 0.94, pn.y) * 0.50;
+        let bot_bounce_d = (rr - 0.955) * 26.0;
+        let bot_bounce = exp(-(bot_bounce_d * bot_bounce_d)) * smoothstep(0.45, 0.94, pn.y) * 0.50;
 
         // 4. Mask out the 4 corner metallic bolt sockets (at ±41°, ±139°, r ≈ 0.86) so real 3D metal
         // stays 100% crisp; they slide outwards with the jaws once the target is acknowledged
@@ -284,7 +289,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let kz = sqrt(max(1.0 - kr * kr, 0.02));
             // Classic brushed-steel horizon reflection: bright sky top -> dark charcoal horizon -> cool silver bottom
             let sky_band = smoothstep(0.10, -0.78, kn.y);
-            let dark_horizon = exp(-pow((kn.y + 0.02) * 5.2, 2.0));
+            let dark_horizon_d = (kn.y + 0.02) * 5.2;
+            let dark_horizon = exp(-(dark_horizon_d * dark_horizon_d));
             let bot_bounce = smoothstep(0.12, 0.85, kn.y) * 0.65;
             var metal = mix(vec3<f32>(0.50, 0.60, 0.72), vec3<f32>(0.96, 0.99, 1.0), sky_band);
             metal = mix(metal, vec3<f32>(0.18, 0.24, 0.33), dark_horizon * 0.72);
