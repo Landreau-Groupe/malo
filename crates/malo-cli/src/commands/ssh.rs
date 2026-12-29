@@ -14,7 +14,7 @@ use malo_core::ipc_proto::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalResponse, IPC_PROTOCOL_VERSION,
     SshHostPromptDecision, SshHostPromptRequest, SshHostPromptResponse,
 };
-use malo_core::sanitize::{sanitize_log_field, strip_unsafe_display_chars};
+use malo_core::sanitize::{sanitize_log_field, strip_unsafe_display_chars, truncate_utf8};
 use malo_core::ssh::{
     MAX_CALLER_REASON_BYTES, SshFilterOutcome, SshPreparedRequest, evaluate_ssh_for_host,
     validate_raw_approved_command, validate_single_command,
@@ -1232,6 +1232,89 @@ fn risk_to_audit(risk: malo_core::ssh::RiskLevel) -> AuditRisk {
     }
 }
 
+const MAX_APPROVAL_TARGET_BYTES: usize = 4_096;
+
+fn truncation_suffix(value: &str) -> String {
+    let digest = sha256_hex(value.as_bytes());
+    let short_digest = digest.get(..12).unwrap_or(&digest);
+    format!("… (tronqué, sha256:{short_digest})")
+}
+
+fn compact_approval_target(target: String) -> String {
+    if target.len() <= MAX_APPROVAL_TARGET_BYTES {
+        return target;
+    }
+    let suffix = truncation_suffix(&target);
+    let mut out = truncate_utf8(
+        &target,
+        MAX_APPROVAL_TARGET_BYTES.saturating_sub(suffix.len()),
+    );
+    out.push_str(&suffix);
+    out
+}
+
+fn build_dev_grant_target(prepared: &SshPreparedRequest) -> String {
+    let mut full = format!("{} · {}", prepared.host_alias, prepared.target);
+    let mut jump_value = None;
+    let mut jump_count = 0_usize;
+    let mut identity_values = Vec::new();
+    for pair in prepared.ssh_argv.windows(2) {
+        if let [flag, value] = pair
+            && matches!(flag.as_str(), "-J" | "-i")
+        {
+            full.push_str(" · ");
+            full.push_str(flag);
+            full.push(' ');
+            full.push_str(value);
+            if flag == "-J" {
+                jump_value = Some(value.as_str());
+                jump_count = jump_count.saturating_add(1);
+            } else {
+                identity_values.push(value.as_str());
+            }
+        }
+    }
+    if full.len() <= MAX_APPROVAL_TARGET_BYTES {
+        return full;
+    }
+
+    // Preserve host_alias, target, and -i identity paths when -J expands past the IPC bound.
+    if jump_count == 1
+        && let Some(jump) = jump_value
+    {
+        let prefix = " · -J ";
+        let suffix = truncation_suffix(jump);
+        let mut overhead = prepared
+            .host_alias
+            .len()
+            .saturating_add(" · ".len())
+            .saturating_add(prepared.target.len())
+            .saturating_add(prefix.len())
+            .saturating_add(suffix.len());
+        for value in &identity_values {
+            overhead = overhead
+                .saturating_add(" · -i ".len())
+                .saturating_add(value.len());
+        }
+        if overhead < MAX_APPROVAL_TARGET_BYTES {
+            let budget = MAX_APPROVAL_TARGET_BYTES.saturating_sub(overhead);
+            let mut out = format!(
+                "{} · {}{prefix}{}{suffix}",
+                prepared.host_alias,
+                prepared.target,
+                truncate_utf8(jump, budget)
+            );
+            for value in &identity_values {
+                out.push_str(" · -i ");
+                out.push_str(value);
+            }
+            return out;
+        }
+    }
+
+    compact_approval_target(full)
+}
+
 fn build_ssh_exec_approval_request(
     prepared: &SshPreparedRequest,
     id: String,
@@ -1242,20 +1325,11 @@ fn build_ssh_exec_approval_request(
 ) -> ApprovalRequest {
     let self_info = malo_os::read_process_info(std::process::id());
     let is_critical = kind.is_critical();
-    let mut target = prepared.host_alias.clone();
-    if kind.offers_dev_grant() {
-        target = format!("{} · {}", prepared.host_alias, prepared.target);
-        for pair in prepared.ssh_argv.windows(2) {
-            if let [flag, value] = pair
-                && matches!(flag.as_str(), "-J" | "-i")
-            {
-                target.push_str(" · ");
-                target.push_str(flag);
-                target.push(' ');
-                target.push_str(value);
-            }
-        }
-    }
+    let target = if kind.offers_dev_grant() {
+        build_dev_grant_target(prepared)
+    } else {
+        compact_approval_target(prepared.host_alias.clone())
+    };
     ApprovalRequest {
         version: IPC_PROTOCOL_VERSION,
         id,
