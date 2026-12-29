@@ -361,12 +361,17 @@ fn validate_vault_entry<'a>(
     Ok(())
 }
 
-fn aad_for_secret(name: &str, kind: SecretKind, env_var_default: &str) -> Vec<u8> {
-    format!(
+fn aad_for_secret(name: &str, kind: SecretKind, env_var_default: &str) -> Result<Vec<u8>> {
+    if name.contains('\0') || env_var_default.contains('\0') {
+        return Err(MaloError::Vault(
+            "octet NUL interdit dans les métadonnées AAD du coffre".to_owned(),
+        ));
+    }
+    Ok(format!(
         "malo-vault-v{VAULT_SCHEMA_VERSION}:{name}\0{}\0{env_var_default}",
         kind.as_str()
     )
-    .into_bytes()
+    .into_bytes())
 }
 
 /// Computes a keyed truncated SHA-256 fingerprint preventing offline brute-force of short passwords
@@ -406,7 +411,7 @@ pub fn encrypt_secret(
 ) -> Result<(String, String)> {
     let cipher = ChaCha20Poly1305::new(key.into());
     let nonce = Nonce::from_slice(nonce_bytes);
-    let aad = aad_for_secret(name, kind, env_var_default);
+    let aad = aad_for_secret(name, kind, env_var_default)?;
     let ciphertext = cipher
         .encrypt(
             nonce,
@@ -432,7 +437,7 @@ pub fn decrypt_secret(key: &[u8; 32], entry: &EncryptedSecretEntry) -> Result<Ze
         .ok_or_else(|| MaloError::Vault("ciphertext AEAD corrompu".to_owned()))?;
     let cipher = ChaCha20Poly1305::new(key.into());
     let nonce = Nonce::from_slice(&nonce_vec);
-    let aad = aad_for_secret(&entry.name, entry.kind, &entry.env_var_default);
+    let aad = aad_for_secret(&entry.name, entry.kind, &entry.env_var_default)?;
     let plain_bytes = Zeroizing::new(
         cipher
             .decrypt(
