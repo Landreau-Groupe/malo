@@ -1645,7 +1645,7 @@ fn readonly_tool_mutates(cmd: &str, args: &[String]) -> bool {
                 || a.starts_with("--set")
         }),
         "date" => args.iter().any(|a| {
-            a.starts_with("--se") || (a.starts_with('-') && !a.starts_with("--") && a.contains('s'))
+            a.starts_with("--s") || (a.starts_with('-') && !a.starts_with("--") && a.contains('s'))
         }),
         "hostname" => args.iter().any(|a| {
             !a.starts_with('-')
