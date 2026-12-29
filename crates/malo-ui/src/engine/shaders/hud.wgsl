@@ -139,6 +139,13 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VsOut {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let kind = in.params.z;
     let encode_srgb = hud.viewport.z > 0.5;
+    let half_s = in.size_px * 0.5;
+    var p = in.local_px - half_s;
+    p.y += select(0.0, arc_rise(p.x, half_s.x, in.glass_opts.z), kind < 3.5);
+    let rad = min(in.params.x, min(half_s.x, half_s.y));
+    // Compute SDF and its screen-space derivative in uniform control flow (before any return/discard).
+    let d = sdf_round_box(p, half_s, rad);
+    let aa = max(fwidth(d), 0.6);
 
     // Kind 1: Crisp glyph from atlas
     if kind > 0.5 && kind < 1.5 {
@@ -151,17 +158,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(col * alpha, alpha);
     }
 
-    let half_s = in.size_px * 0.5;
-    var p = in.local_px - half_s;
-    if kind < 3.5 {
-        p.y += arc_rise(p.x, half_s.x, in.glass_opts.z);
-    }
-    let rad = min(in.params.x, min(half_s.x, half_s.y));
-
     // Kind 2: Soft outer shadow / backlit glow
     if kind > 1.5 && kind < 2.5 {
         let blur = max(in.params.w, 1.0);
-        let d = sdf_round_box(p, half_s, rad);
         let glow = clamp(1.0 - smoothstep(-blur * 0.15, blur, d), 0.0, 1.0);
         let a = in.fill.a * glow * glow;
         if a <= 0.001 {
@@ -269,8 +268,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(col * alpha, alpha);
     }
 
-    let d = sdf_round_box(p, half_s, rad);
-    let aa = max(fwidth(d), 0.6);
     let shape_cov = clamp(0.5 - d / aa, 0.0, 1.0);
     if shape_cov <= 0.002 {
         discard;
