@@ -363,8 +363,10 @@ fn fs_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) v
         let env_r = studio_env(refl, floor_rough, alert_mix);
         let sky_pool = exp(-r_xz * r_xz * 0.072);
         // Whisper-subtle concentric architectural floor inlay seams
-        let ring_a = exp(-pow((r_xz - 4.10) * 18.0, 2.0)) * 0.075;
-        let ring_b = exp(-pow((r_xz - 7.10) * 14.0, 2.0)) * 0.055;
+        let dr_a = (r_xz - 4.10) * 18.0;
+        let dr_b = (r_xz - 7.10) * 14.0;
+        let ring_a = exp(-(dr_a * dr_a)) * 0.075;
+        let ring_b = exp(-(dr_b * dr_b)) * 0.055;
         let seam = ring_a + ring_b;
 
         let key_l = normalize(frame.key_dir_alert.xyz);
