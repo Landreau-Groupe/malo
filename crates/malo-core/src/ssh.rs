@@ -912,6 +912,7 @@ pub(crate) fn find_git_exec_override(args: &[String]) -> Option<&'static str> {
     // Global git options appearing before the subcommand can override config/dir/exec paths.
     let mut seen_subcommand = false;
     let mut skip_global_value = false;
+    let mut is_init_or_clone = false;
     let mut is_clone = false;
     let mut skip_clone_value = false;
     for a in args {
@@ -942,8 +943,12 @@ pub(crate) fn find_git_exec_override(args: &[String]) -> Option<&'static str> {
             }
             if !a.starts_with('-') {
                 seen_subcommand = true;
+                is_init_or_clone = matches!(a.as_str(), "init" | "clone");
                 is_clone = a == "clone";
             }
+        }
+        if is_init_or_clone && (a == "--template" || a.starts_with("--template=")) {
+            return Some("--git-dir/--work-tree/--template");
         }
         if let Some(bad) = git_dangerous_token_anywhere(a) {
             return Some(bad);
