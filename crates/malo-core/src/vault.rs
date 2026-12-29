@@ -969,7 +969,12 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
         }
         // Only inspect interpreter flags BEFORE the first positional script path so benign app
         // flags (`python3 app.py -c staging.yaml`) are not falsely rejected.
+        let mut skip_next = false;
         for arg in rest {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
             if arg == "--" {
                 break;
             }
@@ -984,6 +989,11 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
                 return Err(MaloError::Vault(format!(
                     "drapeau/mode inline '{arg}' sur '{base}' interdit avec injection de secrets"
                 )));
+            }
+            // Consume the separate argument of value-taking Python CLI options so it is not
+            // mistaken for the positional script path (which would stop flag scanning early).
+            if arg == "--check-hash-based-pycs" || python_short_cluster_takes_next_arg(arg) {
+                skip_next = true;
             }
         }
     } else if is_js_runtime_base(base) {
@@ -1036,6 +1046,22 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn python_short_cluster_takes_next_arg(arg: &str) -> bool {
+    let Some(cluster) = arg
+        .strip_prefix('-')
+        .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+    else {
+        return false;
+    };
+    let bytes = cluster.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'W' | b'X') {
+            return idx.checked_add(1) == Some(bytes.len());
+        }
+    }
+    false
 }
 
 const PHP_VALUE_TAKING_LONG_FLAGS: &[&str] = &[
