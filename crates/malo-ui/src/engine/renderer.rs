@@ -2868,6 +2868,43 @@ impl SpatialRenderer {
     pub fn render_offscreen_rgba(&mut self, frame: &SceneFrame<'_>) -> Result<Vec<u8>, String> {
         let w = frame.width.max(1);
         let h = frame.height.max(1);
+        let limits = self.device.limits();
+        let max_dim = limits.max_texture_dimension_2d;
+        if w > max_dim || h > max_dim {
+            return Err(format!(
+                "offscreen dimensions {w}x{h} exceed max_texture_dimension_2d ({max_dim})"
+            ));
+        }
+        let unpadded = w
+            .checked_mul(4)
+            .ok_or_else(|| format!("offscreen width {w} overflows RGBA row size"))?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded
+            .checked_next_multiple_of(align)
+            .ok_or_else(|| format!("offscreen row width {unpadded} overflows alignment {align}"))?;
+        let readback_size = u64::from(padded)
+            .checked_mul(u64::from(h))
+            .ok_or_else(|| format!("offscreen readback size overflows for {w}x{h}"))?;
+        if readback_size > limits.max_buffer_size {
+            return Err(format!(
+                "offscreen readback buffer ({readback_size} bytes) exceeds max_buffer_size ({})",
+                limits.max_buffer_size
+            ));
+        }
+        let pixel_bytes = usize::try_from(
+            u64::from(unpadded)
+                .checked_mul(u64::from(h))
+                .ok_or_else(|| format!("offscreen output size overflows for {w}x{h}"))?,
+        )
+        .map_err(|_| format!("offscreen output size exceeds usize for {w}x{h}"))?;
+        let unpadded_usize = usize::try_from(unpadded)
+            .map_err(|_| format!("offscreen row size {unpadded} exceeds usize"))?;
+        let padded_usize = usize::try_from(padded)
+            .map_err(|_| format!("offscreen padded row size {padded} exceeds usize"))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(pixel_bytes)
+            .map_err(|e| format!("offscreen output allocation failed: {e}"))?;
+
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen_out"),
             size: wgpu::Extent3d {
@@ -2885,12 +2922,9 @@ impl SpatialRenderer {
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         self.render_to_view(&view, frame);
 
-        let unpadded = w * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded = unpadded.div_ceil(align) * align;
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback_buf"),
-            size: u64::from(padded) * u64::from(h),
+            size: readback_size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -2933,14 +2967,19 @@ impl SpatialRenderer {
         let data = slice
             .get_mapped_range()
             .map_err(|e| format!("readback view: {e}"))?;
-        let mut out = Vec::with_capacity((w * h * 4) as usize);
         let is_bgra = matches!(
             self.target_format,
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
         );
         for row in 0..h {
-            let start = (row * padded) as usize;
-            let end = start + unpadded as usize;
+            let row_usize = usize::try_from(row)
+                .map_err(|_| format!("offscreen row index {row} exceeds usize"))?;
+            let start = row_usize
+                .checked_mul(padded_usize)
+                .ok_or_else(|| format!("offscreen row offset overflows at row {row}"))?;
+            let end = start
+                .checked_add(unpadded_usize)
+                .ok_or_else(|| format!("offscreen row end overflows at row {row}"))?;
             if let Some(src) = data.get(start..end) {
                 if is_bgra {
                     let (px_chunks, _) = src.as_chunks::<4>();
