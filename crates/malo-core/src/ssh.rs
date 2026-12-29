@@ -1636,7 +1636,7 @@ fn readonly_tool_mutates(cmd: &str, args: &[String]) -> bool {
         "journalctl" => args.iter().any(|a| {
             a.starts_with("--vac")
                 || a.starts_with("--rot")
-                || a.starts_with("--flu")
+                || a.starts_with("--fl")
                 || a.starts_with("--syn")
                 || a.starts_with("--rel")
                 || a.starts_with("--sm")
