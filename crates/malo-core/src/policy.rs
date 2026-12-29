@@ -146,8 +146,9 @@ fn compile_user_exclusions(
                 || is_subpath_normalized(&dir_rule.root_norm, &excl_norm)
             {
                 return Err(MaloError::Config(format!(
-                    "exclusion '{excl}' chevauche le dossier protégé '{}'",
-                    dir_rule.label
+                    "exclusion '{}' chevauche le dossier protégé '{}'",
+                    strip_unsafe_display_chars(excl),
+                    strip_unsafe_display_chars(&dir_rule.label)
                 )));
             }
         }
