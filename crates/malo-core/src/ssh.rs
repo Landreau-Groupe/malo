@@ -915,6 +915,8 @@ pub(crate) fn find_git_exec_override(args: &[String]) -> Option<&'static str> {
     let mut is_init_or_clone = false;
     let mut is_clone = false;
     let mut skip_clone_value = false;
+    let mut is_rebase = false;
+    let mut skip_rebase_value = false;
     for a in args {
         if skip_global_value {
             skip_global_value = false;
@@ -945,6 +947,7 @@ pub(crate) fn find_git_exec_override(args: &[String]) -> Option<&'static str> {
                 seen_subcommand = true;
                 is_init_or_clone = matches!(a.as_str(), "init" | "clone");
                 is_clone = a == "clone";
+                is_rebase = a == "rebase";
             }
         }
         if is_init_or_clone && (a == "--template" || a.starts_with("--template=")) {
@@ -973,8 +976,37 @@ pub(crate) fn find_git_exec_override(args: &[String]) -> Option<&'static str> {
                 }
             }
         }
+        if is_rebase && rebase_short_arg_has_exec(a, &mut skip_rebase_value) {
+            return Some("rebase -x/--exec");
+        }
     }
     None
+}
+
+fn rebase_short_arg_has_exec(arg: &str, skip_value: &mut bool) -> bool {
+    if *skip_value {
+        *skip_value = false;
+        return false;
+    }
+    let Some(short) = arg.strip_prefix('-').filter(|s| !s.starts_with('-')) else {
+        return false;
+    };
+    let mut chars = short.chars();
+    while let Some(ch) = chars.next() {
+        if ch == 'x' {
+            return true;
+        }
+        if matches!(ch, 'C' | 's' | 'X') {
+            if chars.as_str().is_empty() {
+                *skip_value = true;
+            }
+            break;
+        }
+        if matches!(ch, 'S' | 'r') {
+            break;
+        }
+    }
+    false
 }
 
 fn git_dangerous_token_anywhere(a: &str) -> Option<&'static str> {
