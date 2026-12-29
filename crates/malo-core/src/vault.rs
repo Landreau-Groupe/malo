@@ -994,7 +994,12 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
                 "interpréteur interactif '{base}' sans script explicite interdit"
             )));
         }
+        let mut skip_next = false;
         for arg in rest {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
             if arg == "--" {
                 break;
             }
@@ -1021,9 +1026,48 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
                     "mode inline/option '{arg}' sur '{base}' interdit avec injection de secrets"
                 )));
             }
+            // Consume the separate argument of value-taking PHP CLI options so it is not
+            // mistaken for the positional script path (which would stop flag scanning early).
+            if PHP_VALUE_TAKING_LONG_FLAGS.contains(&arg.as_str())
+                || php_short_cluster_takes_next_arg(arg)
+            {
+                skip_next = true;
+            }
         }
     }
     Ok(())
+}
+
+const PHP_VALUE_TAKING_LONG_FLAGS: &[&str] = &[
+    "--docroot",
+    "--zend-extension",
+    "--file",
+    "--rf",
+    "--rfunction",
+    "--rc",
+    "--rclass",
+    "--re",
+    "--rextension",
+    "--rz",
+    "--rzendextension",
+    "--ri",
+    "--rextinfo",
+];
+
+fn php_short_cluster_takes_next_arg(arg: &str) -> bool {
+    let Some(cluster) = arg
+        .strip_prefix('-')
+        .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+    else {
+        return false;
+    };
+    let bytes = cluster.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(b, b't' | b'z' | b'f') {
+            return idx.checked_add(1) == Some(bytes.len());
+        }
+    }
+    false
 }
 
 const JS_VALUE_TAKING_FLAGS: &[&str] = &[
