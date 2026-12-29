@@ -1010,22 +1010,29 @@ fn check_unsealed_managed_adapters(
     }
 }
 
-fn verify_manifest(
-    real_root: &Path,
-    findings: &mut Vec<Finding>,
-) -> Result<(bool, BTreeSet<String>)> {
-    let mut adapters_with_markers = Vec::new();
+fn collect_adapters_with_markers(real_root: &Path) -> Vec<&'static str> {
+    let mut adapters = Vec::new();
     for target in TargetKind::all() {
         let rel = target.rel_path();
         let full = real_root.join(rel);
         if full.is_file()
             && ensure_no_symlinks_under(real_root, rel).is_ok()
-            && let Ok(text) = std::fs::read_to_string(&full)
-            && (text.contains(MARKER_BEGIN) || text.contains(MARKER_END))
+            && let Ok(bytes) = std::fs::read(&full)
         {
-            adapters_with_markers.push(rel);
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains(MARKER_BEGIN) || text.contains(MARKER_END) {
+                adapters.push(rel);
+            }
         }
     }
+    adapters
+}
+
+fn verify_manifest(
+    real_root: &Path,
+    findings: &mut Vec<Finding>,
+) -> Result<(bool, BTreeSet<String>)> {
+    let adapters_with_markers = collect_adapters_with_markers(real_root);
 
     if ensure_no_symlinks_under(real_root, MANIFEST_REL_PATH).is_err() {
         findings.push(Finding {
