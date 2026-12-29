@@ -565,6 +565,9 @@ fn run_level2_ipc_daemon(ctx: &mut AppContext, max_requests: Option<usize>) -> R
 }
 
 #[cfg(any(unix, windows))]
+const MAX_IPC_ACK_ERROR_BYTES: usize = 4_096;
+
+#[cfg(any(unix, windows))]
 fn handle_level2_reload(
     was_portable: bool,
     reload_override: Option<&std::path::Path>,
@@ -573,6 +576,7 @@ fn handle_level2_reload(
 ) -> malo_core::ipc_proto::IpcMessage {
     use crate::context::safe_err;
     use malo_core::ipc_proto::{IPC_PROTOCOL_VERSION, IpcMessage};
+    use malo_core::sanitize::truncate_utf8;
 
     match AppContext::load(was_portable, reload_override) {
         Ok(reloaded)
@@ -612,7 +616,10 @@ fn handle_level2_reload(
         Err(err) => IpcMessage::Ack {
             version: IPC_PROTOCOL_VERSION,
             ok: false,
-            message: format!("échec rechargement : {}", safe_err(&err)),
+            message: format!(
+                "échec rechargement : {}",
+                truncate_utf8(&safe_err(&err), MAX_IPC_ACK_ERROR_BYTES)
+            ),
         },
     }
 }
@@ -1041,6 +1048,51 @@ fn level2_private_status_and_reload_even_when_system_overlay_is_installed()
             .map_err(|_| std::io::Error::other("démon N2 interrompu"))??,
         EXIT_OK
     );
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn level2_reload_oversized_config_load_error_returns_bounded_ack_frame()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use malo_core::ipc_proto::{
+        IPC_PROTOCOL_VERSION, IpcMessage, MAX_IPC_FRAME_BYTES, encode_frame,
+    };
+    use malo_os::fs_safe::write_atomic_nofollow;
+
+    let tmp = tempfile::tempdir()?;
+    let cfg_path = tmp.path().canonicalize()?.join("local/malo.toml");
+    let mut cfg = malo_core::MaloConfig {
+        security_level: SecurityLevel::Hardened,
+        ..Default::default()
+    };
+    cfg.guard.protected_files.clear();
+    write_atomic_nofollow(&cfg_path, &cfg.to_toml_string()?, false)?;
+    let ctx = AppContext::load(false, Some(&cfg_path))?;
+
+    cfg.guard.protected_files = vec![FileRule {
+        glob: format!("[{}", "a".repeat(70_000)),
+        actions: vec![AccessKind::Read],
+        strict: true,
+        label: String::new(),
+    }];
+    write_atomic_nofollow(&cfg_path, &cfg.to_toml_string()?, false)?;
+
+    let mut new_ctx = None;
+    let reply = handle_level2_reload(false, Some(&cfg_path), &ctx.paths.socket_file, &mut new_ctx);
+    assert!(new_ctx.is_none());
+    assert!(matches!(
+        reply,
+        IpcMessage::Ack {
+            version: IPC_PROTOCOL_VERSION,
+            ok: false,
+            ref message,
+        } if message.starts_with("échec rechargement : ")
+    ));
+    let frame = encode_frame(&reply)?;
+    assert!(frame.len() <= 4_usize.saturating_add(MAX_IPC_FRAME_BYTES));
+    let decoded = malo_ipc::read_frame(&mut frame.as_slice())?;
+    assert_eq!(decoded, reply);
     Ok(())
 }
 
