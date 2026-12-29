@@ -492,9 +492,14 @@ fn check_governance_targets(
         }
         let full = real_root.join(rel);
         if full.is_file()
-            && let Ok(text) = std::fs::read_to_string(&full)
+            && let Ok(bytes) = std::fs::read(&full)
         {
-            check_governance_override(&text, rel, valid_sealed.contains(rel), findings);
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                check_governance_override(text, rel, valid_sealed.contains(rel), findings);
+            } else {
+                let lossy = String::from_utf8_lossy(&bytes);
+                check_governance_override(&lossy, rel, false, findings);
+            }
         }
     }
 }
