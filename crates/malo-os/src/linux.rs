@@ -1303,6 +1303,19 @@ where
         ));
     }
 
+    // Allow full toast phase + full popup phase (`2 * timeout + 15 s`) so clicking a notification
+    // never suffers premature parent timeout while the user reviews the full approval window.
+    // Validate before spawning the child process, invoking `on_pid_change`, or starting I/O threads.
+    let deadline = timeout_secs
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(15))
+        .and_then(|secs| {
+            std::time::Instant::now().checked_add(std::time::Duration::from_secs(secs))
+        })
+        .ok_or_else(|| {
+            MaloError::Policy("calcul de deadline pop-up invalide (fail-closed)".to_owned())
+        })?;
+
     let mut cmd = Command::new(malo_exe);
     cmd.arg("popup")
         .arg(mode.cli_flag())
@@ -1357,18 +1370,6 @@ where
         });
         rx
     });
-
-    // Allow full toast phase + full popup phase (`2 * timeout + 15 s`) so clicking a notification
-    // never suffers premature parent timeout while the user reviews the full approval window.
-    let Some(deadline) = std::time::Instant::now().checked_add(std::time::Duration::from_secs(
-        timeout_secs.saturating_mul(2).saturating_add(15),
-    )) else {
-        let _ = kill_child_process_group(&mut child);
-        on_pid_change(child_pid, false);
-        return Err(MaloError::Policy(
-            "calcul de deadline pop-up invalide (fail-closed)".to_owned(),
-        ));
-    };
 
     let wait_res = wait_popup_child(&mut child, child_pid, deadline);
     on_pid_change(child_pid, false);
