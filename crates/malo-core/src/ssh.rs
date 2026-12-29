@@ -912,6 +912,8 @@ pub(crate) fn find_git_exec_override(args: &[String]) -> Option<&'static str> {
     // Global git options appearing before the subcommand can override config/dir/exec paths.
     let mut seen_subcommand = false;
     let mut skip_global_value = false;
+    let mut is_clone = false;
+    let mut skip_clone_value = false;
     for a in args {
         if skip_global_value {
             skip_global_value = false;
@@ -940,10 +942,31 @@ pub(crate) fn find_git_exec_override(args: &[String]) -> Option<&'static str> {
             }
             if !a.starts_with('-') {
                 seen_subcommand = true;
+                is_clone = a == "clone";
             }
         }
         if let Some(bad) = git_dangerous_token_anywhere(a) {
             return Some(bad);
+        }
+        if is_clone {
+            if skip_clone_value {
+                skip_clone_value = false;
+                continue;
+            }
+            if let Some(short) = a.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+                let mut chars = short.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == 'u' {
+                        return Some("clone -u/--upload-pack");
+                    }
+                    if matches!(ch, 'b' | 'c' | 'j' | 'o') {
+                        if chars.as_str().is_empty() {
+                            skip_clone_value = true;
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
     None
