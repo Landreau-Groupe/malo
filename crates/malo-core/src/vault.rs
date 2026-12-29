@@ -941,20 +941,22 @@ pub fn validate_vault_exec_binary_name(raw_bin: &str) -> Result<String> {
     Ok(base)
 }
 
-/// Unambiguously formats an `argv` slice for display in pop-ups (quotes args containing spaces/quotes).
+/// Unambiguously formats an `argv` slice for display in pop-ups (quotes args containing spaces/quotes)
+/// after stripping ANSI escapes, bidi overrides, and control/line-break characters.
 #[must_use]
 pub fn format_command_preview(argv: &[String]) -> String {
     let mut parts = Vec::with_capacity(argv.len());
     for arg in argv {
-        if arg.is_empty()
-            || arg
+        let cleaned = strip_unsafe_display_chars(arg);
+        if cleaned.is_empty()
+            || cleaned
                 .bytes()
                 .any(|b| b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'\\'))
         {
-            let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+            let escaped = cleaned.replace('\\', "\\\\").replace('"', "\\\"");
             parts.push(format!("\"{escaped}\""));
         } else {
-            parts.push(arg.clone());
+            parts.push(cleaned);
         }
     }
     parts.join(" ")
