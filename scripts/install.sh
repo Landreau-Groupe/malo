@@ -251,7 +251,7 @@ fi
 
 if [ -n "$INIT_REPO" ]; then
     echo "[malo] Initialisation de la gouvernance sur ${INIT_REPO}..."
-    "$TARGET_BIN" init "$INIT_REPO" --install-hook
+    "$TARGET_BIN" init --install-hook -- "$INIT_REPO"
 fi
 
 if [ "$RUN_DOCTOR" -eq 1 ]; then
