@@ -1069,6 +1069,20 @@ fn verify_manifest(
 
     let meta = std::fs::symlink_metadata(&manifest_path)
         .map_err(|err| MaloError::io("stat de .malo/manifest.sha256", err))?;
+    if !meta.file_type().is_file() {
+        findings.push(Finding {
+            rule_id: "MALO-TMP-004".to_owned(),
+            category: CheckCategory::Tampering,
+            severity: Severity::Critical,
+            path: MANIFEST_REL_PATH.to_owned(),
+            line: 1,
+            message:
+                "Le manifeste d'intégrité .malo/manifest.sha256 n'est pas un fichier régulier."
+                    .to_owned(),
+            fingerprint: mask_secret_fingerprint(MANIFEST_REL_PATH),
+        });
+        return Ok((false, BTreeSet::new()));
+    }
     if meta.len() > MAX_SCAN_FILE_BYTES {
         return Err(MaloError::Config(
             "manifeste .malo/manifest.sha256 anormalement volumineux".to_owned(),
