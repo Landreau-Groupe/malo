@@ -11,7 +11,9 @@ use crate::init::{
     HOOK_REL_PATH, MANIFEST_REL_PATH, MARKER_BEGIN, MARKER_END, RULES_REL_PATH, TargetKind,
     ensure_no_symlinks_under, normalize_lf,
 };
-use crate::paths::{OsPathFlavor, canonicalize_best_effort, is_subpath_components};
+use crate::paths::{
+    OsPathFlavor, canonicalize_best_effort, is_subpath_components, path_to_strict_utf8,
+};
 use crate::sanitize::{mask_secret_fingerprint, strip_unsafe_display_chars};
 
 pub const MAX_SCAN_FILE_BYTES: u64 = 1_048_576; // 1 MiB cap per scanned text file
@@ -404,11 +406,11 @@ pub fn run_check_staged_blobs_with_governance(
     check_git_hook_symlinks(&real_root, &mut findings);
 
     for entry in staged {
-        let raw_rel = entry.rel_path.to_string_lossy();
+        let raw_rel = path_to_strict_utf8(&entry.rel_path, flavor)?;
         let rel_s = if flavor == OsPathFlavor::Windows {
             raw_rel.replace('\\', "/")
         } else {
-            raw_rel.into_owned()
+            raw_rel
         };
         validate_staged_rel_path(&real_root, &rel_s, flavor)?;
         let full_path = real_root.join(&rel_s);
