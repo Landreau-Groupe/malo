@@ -123,6 +123,26 @@ fn read_regular_text_bounded(path: &Path, context: &str) -> Result<String> {
     std::fs::read_to_string(path).map_err(|err| MaloError::io(format!("lecture de {context}"), err))
 }
 
+fn planned_write_action_regular_nofollow(repo_root: &Path, rel_path: &str) -> Result<&'static str> {
+    let full = repo_root.join(rel_path);
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(MaloError::SymlinkRejected(full));
+            }
+            if !meta.file_type().is_file() {
+                return Err(MaloError::InvalidPath {
+                    path: rel_path.to_owned(),
+                    reason: "fichier régulier attendu".to_owned(),
+                });
+            }
+            Ok("update")
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok("create"),
+        Err(err) => Err(MaloError::io(format!("stat de {rel_path}"), err)),
+    }
+}
+
 /// Deterministically inspects `repo_root` without AI, network calls, or following symlinks.
 #[must_use]
 pub fn detect_stacks(repo_root: &Path) -> Vec<DetectedStack> {
@@ -543,12 +563,7 @@ pub fn plan_init(
 
     ensure_no_symlinks_under(repo_root, RULES_REL_PATH)?;
     let rules_content = ensure_trailing_lf(canonical.clone());
-    let rules_meta = std::fs::symlink_metadata(repo_root.join(RULES_REL_PATH)).ok();
-    let rules_action = if rules_meta.is_some() {
-        "update"
-    } else {
-        "create"
-    };
+    let rules_action = planned_write_action_regular_nofollow(repo_root, RULES_REL_PATH)?;
     manifest_inputs.push((RULES_REL_PATH.to_owned(), rules_content.clone()));
     writes.push(PlannedWrite {
         rel_path: RULES_REL_PATH.to_owned(),
@@ -607,11 +622,7 @@ pub fn plan_init(
     ensure_no_symlinks_under(repo_root, MANIFEST_REL_PATH)?;
     let manifest_entries = manifest_inputs.len();
     let manifest_content = build_manifest_content(&manifest_inputs)?;
-    let manifest_action = if std::fs::symlink_metadata(repo_root.join(MANIFEST_REL_PATH)).is_ok() {
-        "update"
-    } else {
-        "create"
-    };
+    let manifest_action = planned_write_action_regular_nofollow(repo_root, MANIFEST_REL_PATH)?;
     writes.push(PlannedWrite {
         rel_path: MANIFEST_REL_PATH.to_owned(),
         content: manifest_content,
