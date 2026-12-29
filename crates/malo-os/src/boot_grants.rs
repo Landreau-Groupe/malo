@@ -356,15 +356,30 @@ fn transaction<T>(
     }
 
     let lock_path = dir.join(".lock");
+    match fs::symlink_metadata(&lock_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(invalid());
+            }
+            private(&meta)?;
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
     let lock = opts.open(&lock_path).map_err(io)?;
-    private(&lock.metadata().map_err(io)?)?;
+    let lock_meta = lock.metadata().map_err(io)?;
+    if !lock_meta.file_type().is_file() {
+        return Err(invalid());
+    }
+    private(&lock_meta)?;
     let start = Instant::now();
     loop {
         match lock.try_lock() {
