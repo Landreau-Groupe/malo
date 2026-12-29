@@ -109,7 +109,7 @@ fn redact_matchers() -> Option<&'static RedactMatchers> {
                 )?,
                 auth_header: build_regex(r#"(?i)\b(Bearer|Basic)\s+[^\s,;"']+"#)?,
                 kv: build_regex(
-                    r#"(?i)\b(password|passwd|pass|pwd|secret|token|api_?key|access_?token|client_?secret|private_?key)["']?\s*[:=]\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^"',;&\s\)\]]+))"#,
+                    r#"(?i)\b(password|passwd|pass|pwd|secret|token|api_?key|access_?token|client_?secret|private_?key)["']?\s*[:=]\s*(?:"((?:\\[^\r\n]|[^"\\\r\n])*)"|'((?:\\[^\r\n]|[^'\\\r\n])*)'|([^"',;&\s\)\]]+))"#,
                 )?,
                 jwt: build_regex(
                     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
