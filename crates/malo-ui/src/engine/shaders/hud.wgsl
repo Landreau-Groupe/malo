@@ -193,20 +193,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // (sits cleanly ABOVE the interior title/badge so text stays 100% razor-crisp!)
         let dome_p = vec2<f32>(pn.x * 1.04, (pn.y + 0.80) * 2.15);
         let dome_r = length(dome_p);
-        let zenith_arc = smoothstep(0.62, 0.04, dome_r)
-            * smoothstep(0.99, 0.76, rr)
-            * smoothstep(-0.44, -0.76, pn.y);
+        let zenith_arc = (1.0 - smoothstep(0.04, 0.62, dome_r))
+            * (1.0 - smoothstep(0.76, 0.99, rr))
+            * (1.0 - smoothstep(-0.76, -0.44, pn.y));
         // Razor-sharp top curved glass dome highlight
         let top_crescent_d = (rr - 0.945) * 24.0;
-        let top_crescent = exp(-(top_crescent_d * top_crescent_d)) * smoothstep(-0.48, -0.96, pn.y);
+        let top_crescent = exp(-(top_crescent_d * top_crescent_d)) * (1.0 - smoothstep(-0.96, -0.48, pn.y));
 
         // 2. Warm rose-copper internal wall refraction strictly hugging the curved outer flanks (rr > 0.80!)
         let flank_band_d = (rr - 0.915) * 16.0;
         let flank_band = exp(-(flank_band_d * flank_band_d))
             * pow(clamp(abs(pn.x), 0.0, 1.0), 2.0)
-            * smoothstep(0.76, 0.10, abs(pn.y));
-        let flank_inner_glow = smoothstep(0.76, 0.95, rr) * smoothstep(1.01, 0.92, rr)
-            * pow(clamp(abs(pn.x), 0.0, 1.0), 2.4) * smoothstep(0.74, 0.08, abs(pn.y));
+            * (1.0 - smoothstep(0.10, 0.76, abs(pn.y)));
+        let flank_inner_glow = smoothstep(0.76, 0.95, rr) * (1.0 - smoothstep(0.92, 1.01, rr))
+            * pow(clamp(abs(pn.x), 0.0, 1.0), 2.4) * (1.0 - smoothstep(0.08, 0.74, abs(pn.y)));
 
         // 3. Double optical glass wall thickness rim (outer razor edge + subtle secondary inner wall)
         let outer_wall_d = (rr - 0.988) * 38.0;
@@ -288,7 +288,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let kr = length(kn);
             let kz = sqrt(max(1.0 - kr * kr, 0.02));
             // Classic brushed-steel horizon reflection: bright sky top -> dark charcoal horizon -> cool silver bottom
-            let sky_band = smoothstep(0.10, -0.78, kn.y);
+            let sky_band = 1.0 - smoothstep(-0.78, 0.10, kn.y);
             let dark_horizon_d = (kn.y + 0.02) * 5.2;
             let dark_horizon = exp(-(dark_horizon_d * dark_horizon_d));
             let bot_bounce = smoothstep(0.12, 0.85, kn.y) * 0.65;
@@ -310,7 +310,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let bw = max(in.params.y, 1.25);
         let inner = clamp(0.5 - (d + bw) / aa, 0.0, 1.0);
         let rim = shape_cov - inner;
-        let top_lit = smoothstep(0.64, 0.0, y_norm);
+        let top_lit = 1.0 - smoothstep(0.0, 0.64, y_norm);
         rgb_srgb += vec3<f32>(0.38, 0.44, 0.50) * top_lit * rim * 0.96;
         let bot_shade = smoothstep(0.54, 1.0, y_norm);
         rgb_srgb *= 1.0 - 0.20 * bot_shade * rim;
@@ -373,9 +373,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         out_lin += vec3<f32>(0.062, 0.084, 0.112) * sheen_top;
 
         // VisionOS double-rim slab depth: subtle dark inner crease shadow + bright inner bevel glow
-        let inner_dark_ring = smoothstep(-5.5, -2.2, d) * smoothstep(-0.6, -2.0, d);
+        let inner_dark_ring = smoothstep(-5.5, -2.2, d) * (1.0 - smoothstep(-2.0, -0.6, d));
         out_lin *= 1.0 - 0.14 * inner_dark_ring;
-        let inner_bevel = smoothstep(-10.0, -1.2, d) * smoothstep(0.0, -1.4, d);
+        let inner_bevel = smoothstep(-10.0, -1.2, d) * (1.0 - smoothstep(-1.4, 0.0, d));
         out_lin += vec3<f32>(0.052, 0.078, 0.104) * inner_bevel * (0.42 + 0.58 * (1.0 - y_norm));
 
         // Ultra-fine frosted glass micro-grain (eliminates any subtle banding!)
@@ -404,7 +404,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // The glass shells of a floating capsule are already about 88 % opaque behind this disc.
             density = select(frost_mix, 0.30, is_floating());
             let rn = length(p) / max(min(half_s.x, half_s.y), 1.0);
-            feather = smoothstep(0.95, 0.72, rn);
+            feather = 1.0 - smoothstep(0.72, 0.95, rn);
             if feather <= 0.002 {
                 discard;
             }
@@ -439,7 +439,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // light rests on the lower lip. Both are measured in hairlines, whatever the height.
     if inner_recess > 0.01 {
         let depth = max(-d, 0.0) / max(in.params.y, 1.0);
-        let under_lip = exp(-depth / 3.4) * smoothstep(0.80, 0.0, y_norm) * inner_recess;
+        let under_lip = exp(-depth / 3.4) * (1.0 - smoothstep(0.0, 0.80, y_norm)) * inner_recess;
         let low_lip = exp(-abs(depth - 1.6) / 0.9) * smoothstep(0.55, 1.0, y_norm) * inner_recess;
         rgb_srgb *= 1.0 - 0.62 * under_lip;
         rgb_srgb += vec3<f32>(0.10, 0.14, 0.19) * low_lip;
