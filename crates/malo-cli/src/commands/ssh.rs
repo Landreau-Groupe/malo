@@ -199,6 +199,15 @@ fn store_ssh_password_secret_with_rollback(
         };
         let mut vault = malo_os::vault_fs::load_vault_strict(&ctx.paths.vault_file)?;
         let prev_entry = vault.find(secret_name).cloned();
+        if let Some(existing) = prev_entry.as_ref()
+            && existing.description != desc
+        {
+            return Err(MaloError::Vault(format!(
+                "collision sur le nom de secret coffre '{}' (entrée existante '{}') ; utilisez un alias plus court ou `--password-secret <nom>`",
+                strip_unsafe_display_chars(secret_name),
+                strip_unsafe_display_chars(&existing.description)
+            )));
+        }
         let meta = vault.upsert_secret(
             &key,
             &nonce,
@@ -275,6 +284,41 @@ fn save_added_host_with_password(
     }
 }
 
+fn resolve_added_host_password_secret(
+    ctx: &AppContext,
+    alias: &str,
+    password_secret_arg: Option<&str>,
+    has_stdin_password: bool,
+) -> Result<Option<String>> {
+    if let Some(sec) = password_secret_arg {
+        malo_core::vault::validate_secret_name(sec)?;
+        let vault = malo_os::vault_fs::load_vault_strict(&ctx.paths.vault_file)?;
+        if vault.find(sec).is_none() {
+            return Err(MaloError::Vault(format!(
+                "secret mot de passe SSH introuvable dans le coffre : '{}'",
+                strip_unsafe_display_chars(sec)
+            )));
+        }
+        Ok(Some(sec.to_owned()))
+    } else if has_stdin_password {
+        let sec_name = default_ssh_password_secret_name(alias)?;
+        if let Some(other) =
+            ctx.config.ssh.hosts.iter().find(|h| {
+                h.alias != alias && h.password_secret.as_deref() == Some(sec_name.as_str())
+            })
+        {
+            return Err(MaloError::Vault(format!(
+                "collision sur le nom de secret coffre dérivé '{}' déjà utilisé par l'hôte '{}' ; utilisez un alias plus court ou `--password-secret <nom>`",
+                strip_unsafe_display_chars(&sec_name),
+                strip_unsafe_display_chars(&other.alias)
+            )));
+        }
+        Ok(Some(sec_name))
+    } else {
+        Ok(None)
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::print_stdout,
@@ -327,21 +371,12 @@ fn run_host_add(
     } else {
         None
     };
-    let password_secret = if let Some(sec) = password_secret_arg {
-        malo_core::vault::validate_secret_name(sec)?;
-        let vault = malo_os::vault_fs::load_vault_strict(&ctx.paths.vault_file)?;
-        if vault.find(sec).is_none() {
-            return Err(MaloError::Vault(format!(
-                "secret mot de passe SSH introuvable dans le coffre : '{}'",
-                strip_unsafe_display_chars(sec)
-            )));
-        }
-        Some(sec.to_owned())
-    } else if stdin_password.is_some() {
-        Some(default_ssh_password_secret_name(alias)?)
-    } else {
-        None
-    };
+    let password_secret = resolve_added_host_password_secret(
+        ctx,
+        alias,
+        password_secret_arg,
+        stdin_password.is_some(),
+    )?;
     let environment = ssh_extra::env_from_arg(env);
     let has_pwd = password_secret.is_some();
     ctx.config.ssh.hosts.push(SshHost {
