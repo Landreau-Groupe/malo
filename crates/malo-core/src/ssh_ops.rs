@@ -61,7 +61,10 @@ pub fn resolve_host_exact_or_prefix<'a>(config: &'a SshConfig, query: &str) -> R
             strip_unsafe_display_chars(q)
         ))),
         many => {
-            let names: Vec<&str> = many.iter().map(|h| h.alias.as_str()).collect();
+            let names: Vec<String> = many
+                .iter()
+                .map(|h| strip_unsafe_display_chars(&h.alias))
+                .collect();
             Err(MaloError::SshRejected(format!(
                 "préfixe SSH '{}' ambigu ({})",
                 strip_unsafe_display_chars(q),
