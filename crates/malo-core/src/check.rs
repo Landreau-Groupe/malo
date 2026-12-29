@@ -330,7 +330,14 @@ pub fn run_check(repo_root: &Path, staged_paths: Option<&[PathBuf]>) -> Result<C
 
     check_governance_targets(&real_root, &valid_sealed, &mut findings);
 
-    let gitignore_text = std::fs::read_to_string(real_root.join(".gitignore")).unwrap_or_default();
+    let gitignore_path = real_root.join(".gitignore");
+    let gitignore_text = if std::fs::symlink_metadata(&gitignore_path)
+        .is_ok_and(|meta| meta.file_type().is_file())
+    {
+        std::fs::read_to_string(&gitignore_path).unwrap_or_default()
+    } else {
+        String::new()
+    };
     let (files_to_scan, truncated) =
         gather_scan_targets(&real_root, staged_paths, flavor, &mut findings)?;
     let is_staged_mode = staged_paths.is_some();
