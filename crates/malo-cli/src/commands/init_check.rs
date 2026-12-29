@@ -201,6 +201,7 @@ fn read_index_governance_snapshot(
         "--",
         MANIFEST_REL_PATH,
         RULES_REL_PATH,
+        "malo.toml",
     ];
     for t in TargetKind::all() {
         args.push(t.rel_path());
