@@ -130,7 +130,15 @@ pub fn redact_secrets_inline(input: &str) -> String {
     let Some(m) = redact_matchers() else {
         return "[REDACTED]".to_owned();
     };
-    let s1 = m.kv.replace_all(input, |caps: &regex::Captures<'_>| {
+    // Redact `Bearer`/`Basic` schemes before `kv` so an unquoted `key=Bearer <cred>`
+    // does not consume the scheme word and leave the trailing credential exposed.
+    let s1 = m
+        .auth_header
+        .replace_all(input, |caps: &regex::Captures<'_>| {
+            let scheme = caps.get(1).map_or("Auth", |k| k.as_str());
+            format!("{scheme} [REDACTED]")
+        });
+    let s2 = m.kv.replace_all(&s1, |caps: &regex::Captures<'_>| {
         let key = caps.get(1).map_or("secret", |k| k.as_str());
         let val = caps
             .get(2)
@@ -139,12 +147,6 @@ pub fn redact_secrets_inline(input: &str) -> String {
             .map_or("", |v| v.as_str());
         format!("{key}=[REDACTED {}]", mask_secret_fingerprint(val))
     });
-    let s2 = m
-        .auth_header
-        .replace_all(&s1, |caps: &regex::Captures<'_>| {
-            let scheme = caps.get(1).map_or("Auth", |k| k.as_str());
-            format!("{scheme} [REDACTED]")
-        });
     let s3 = m.jwt.replace_all(&s2, "[REDACTED_JWT]");
     let s4 = m.token.replace_all(&s3, |caps: &regex::Captures<'_>| {
         let tok = caps.get(0).map_or("", |t| t.as_str());
