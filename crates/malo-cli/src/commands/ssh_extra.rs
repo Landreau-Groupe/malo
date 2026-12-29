@@ -501,7 +501,7 @@ fn scp_remote_dir_scope(argv: &[String], host_alias: &str, direction: &str) -> S
         && let Some(remote_path) = split_scp_remote_path(arg)
     {
         let parent = match remote_path.rsplit_once('/') {
-            Some((dir, _)) if dir.is_empty() => "/",
+            Some(("", _)) => "/",
             Some((dir, _)) => dir,
             None if remote_path == ".." => "..",
             None => ".",
