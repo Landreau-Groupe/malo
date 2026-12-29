@@ -551,17 +551,15 @@ fn check_staged_symlink(
     findings: &mut Vec<Finding>,
 ) {
     if let Some(raw_target) = raw_target_opt {
-        let target_str = String::from_utf8_lossy(raw_target);
-        let resolved = if Path::new(target_str.as_ref()).is_absolute() {
-            PathBuf::from(target_str.as_ref())
-        } else {
-            full_path
-                .parent()
-                .unwrap_or(real_root)
-                .join(target_str.as_ref())
-        };
-        let inside = canonicalize_best_effort(&resolved, flavor)
-            .is_ok_and(|c| is_subpath_components(&c, real_root, flavor));
+        let inside = std::str::from_utf8(raw_target).is_ok_and(|target_str| {
+            let resolved = if Path::new(target_str).is_absolute() {
+                PathBuf::from(target_str)
+            } else {
+                full_path.parent().unwrap_or(real_root).join(target_str)
+            };
+            canonicalize_best_effort(&resolved, flavor)
+                .is_ok_and(|c| is_subpath_components(&c, real_root, flavor))
+        });
         if !inside {
             findings.push(Finding {
                 rule_id: "MALO-SYM-001".to_owned(),
