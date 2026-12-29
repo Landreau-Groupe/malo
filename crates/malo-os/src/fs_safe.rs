@@ -128,13 +128,21 @@ pub fn validate_secure_regular_file(file: &Path) -> Result<()> {
 }
 
 /// Checks every existing ancestor component of `dir` for symlinks (allowing immutable root-owned
-/// macOS system symlinks `/var`, `/etc`, `/tmp` -> `/private/...`).
+/// macOS system symlinks `/var`, `/etc`, `/tmp` -> `/private/...`), rejecting `..` traversal
+/// components that could skip symlink checks past non-existent directories.
 ///
 /// # Errors
-/// Returns `MaloError::SymlinkRejected` if any existing ancestor is a symlink.
+/// Returns `MaloError::InvalidPath` if `dir` contains `..`, or `MaloError::SymlinkRejected` if
+/// any existing ancestor is a symlink.
 pub fn ensure_no_symlink_ancestors(dir: &Path) -> Result<()> {
     let mut cursor = std::path::PathBuf::new();
     for comp in dir.components() {
+        if comp == std::path::Component::ParentDir {
+            return Err(MaloError::InvalidPath {
+                path: disp(dir),
+                reason: "composant parent '..' interdit".to_owned(),
+            });
+        }
         cursor.push(comp.as_os_str());
         if let Ok(meta) = std::fs::symlink_metadata(&cursor)
             && meta.file_type().is_symlink()
