@@ -478,6 +478,19 @@ fn request_ssh_op_approval_mode(
     dispatch_approval_request(&req)
 }
 
+fn split_scp_remote_path(arg: &str) -> Option<&str> {
+    let host_and_path = match arg.split_once('@') {
+        Some((user, rest)) if !user.contains(':') && !user.contains('/') => rest,
+        _ => arg,
+    };
+    if let Some(after_open) = host_and_path.strip_prefix('[') {
+        let (_, remote_path) = after_open.split_once("]:")?;
+        return Some(remote_path);
+    }
+    let (_, remote_path) = host_and_path.split_once(':')?;
+    Some(remote_path)
+}
+
 fn scp_remote_dir_scope(argv: &[String], host_alias: &str, direction: &str) -> String {
     let remote_arg = match direction {
         "envoi (local -> distant)" => argv.last(),
@@ -485,7 +498,7 @@ fn scp_remote_dir_scope(argv: &[String], host_alias: &str, direction: &str) -> S
         _ => None,
     };
     if let Some(arg) = remote_arg
-        && let Some((_, remote_path)) = arg.split_once(':')
+        && let Some(remote_path) = split_scp_remote_path(arg)
     {
         let parent = remote_path
             .rsplit_once('/')
