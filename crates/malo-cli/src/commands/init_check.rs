@@ -134,9 +134,16 @@ fn resolve_git_toplevel(repo_dir: &Path) -> Result<PathBuf> {
     let canon = std::fs::canonicalize(repo_dir)
         .map_err(|err| MaloError::io("canonicalisation dépôt Git", err))?;
     let raw = run_git_bounded(&canon, &["rev-parse", "--show-toplevel"], 8_192)?;
-    let s = std::str::from_utf8(&raw)
-        .map_err(|_| MaloError::Config("chemin racine Git non UTF-8".to_owned()))?
-        .trim();
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| MaloError::Config("chemin racine Git non UTF-8".to_owned()))?;
+    // Strip only the single line terminator emitted by `git rev-parse --show-toplevel`
+    // so leading/trailing spaces or tabs in repository directory names are preserved.
+    let without_lf = text.strip_suffix('\n').unwrap_or(text);
+    let s = if cfg!(windows) {
+        without_lf.strip_suffix('\r').unwrap_or(without_lf)
+    } else {
+        without_lf
+    };
     if s.is_empty() {
         return Err(MaloError::Config("racine Git introuvable".to_owned()));
     }
