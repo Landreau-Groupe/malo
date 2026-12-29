@@ -133,7 +133,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         * smoothstep(0.30, 0.36, abs(centered.y));
 
     // Subtle precision degree tick scale along the right outer ring (horological instrument detail!)
-    let ang = atan2(centered.y, centered.x);
+    var ang = 0.0;
+    if r > 0.0 {
+        ang = atan2(centered.y, centered.x);
+    }
     let tick_zone = smoothstep(0.032, 0.0, abs(r - 0.435)) * smoothstep(0.68, 0.88, cos(ang));
     let fine_tick = smoothstep(0.16, 0.02, abs(fract(ang * 38.0 / 3.14159) - 0.5)) * tick_zone;
 
