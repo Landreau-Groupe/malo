@@ -18,23 +18,19 @@ use renderer::SpatialRenderer;
 /// hardware-accelerated `d3d12` if the user has not explicitly configured `GALLIUM_DRIVER`.
 ///
 /// Must be called once at process startup before `winit`/`wgpu` spawn worker threads.
+#[cfg(target_os = "linux")]
+fn is_wsl_without_dri() -> bool {
+    std::path::Path::new("/dev/dxg").exists() && !std::path::Path::new("/dev/dri").exists()
+}
+
 pub fn prefer_wsl_hardware_gl() {
     #[cfg(target_os = "linux")]
     {
-        if std::path::Path::new("/dev/dxg").exists()
-            && !std::path::Path::new("/dev/dri").exists()
-            && std::env::var_os("GALLIUM_DRIVER").is_none()
-        {
-            #[allow(
-                unsafe_code,
-                reason = "env mutation happens once at startup before winit/wgpu spawn threads"
-            )]
-            // SAFETY: Called single-threaded at process startup before winit/wgpu spawn worker
-            // threads; no concurrent environment reads or writes occur.
-            unsafe {
-                std::env::set_var("GALLIUM_DRIVER", "d3d12");
-            }
-        }
+        // On WSL2 (`/dev/dxg` without `/dev/dri`), forcing Mesa `d3d12` triggers kernel
+        // `dxgvmb_send_wait_sync_object_gpu` warnings and invisible RAIL ghost windows on
+        // current WSL2/Intel drivers. Keep Vulkan (`llvmpipe`) as the safe default unless the
+        // operator explicitly opts in via `GALLIUM_DRIVER=d3d12`.
+        let _ = is_wsl_without_dri();
     }
 }
 
@@ -250,7 +246,11 @@ impl GpuContext {
         let first = Self::open_surface(desc, &make_surface, intent)?;
 
         #[cfg(target_os = "linux")]
-        if first.0.software_renderer
+        let allow_gl_retry = !is_wsl_without_dri()
+            || std::env::var_os("GALLIUM_DRIVER").is_some_and(|v| v == "d3d12");
+        #[cfg(target_os = "linux")]
+        if allow_gl_retry
+            && first.0.software_renderer
             && backends.contains(wgpu::Backends::GL)
             && first.0.adapter.get_info().backend != wgpu::Backend::Gl
         {

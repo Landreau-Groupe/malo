@@ -83,6 +83,13 @@ fn can_dlopen_soname(soname: &std::ffi::CStr) -> bool {
     true
 }
 
+/// Returns `true` when `libxkbcommon-x11.so.0` (or `.so`) can be loaded by the dynamic linker,
+/// making `winit`'s X11 backend safe to initialize without an `xkbcommon-dl` panic.
+#[must_use]
+pub fn has_xkbcommon_x11() -> bool {
+    can_dlopen_soname(c"libxkbcommon-x11.so.0") || can_dlopen_soname(c"libxkbcommon-x11.so")
+}
+
 /// Selected GUI backend strategy on Linux/WSL2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinuxGuiBackend {

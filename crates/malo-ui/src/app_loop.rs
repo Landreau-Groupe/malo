@@ -1250,8 +1250,31 @@ impl MaloRunner {
     }
 }
 
+/// Builds the `winit` event loop, preferring X11/XWayland on WSL2 when `DISPLAY` and
+/// `libxkbcommon-x11.so.0` are present: WSLg `weston-rdprail-shell` rejects `wayland-csd-frame`
+/// subsurfaces (`does not have appId, or not top level window`), leaving decorated Wayland windows
+/// without any Windows `HWND` (taskbar icon only). Set `WINIT_UNIX_BACKEND=wayland` to override.
+fn create_event_loop() -> Result<EventLoop<()>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::x11::EventLoopBuilderExtX11 as _;
+
+        let force_wayland = std::env::var_os("WINIT_UNIX_BACKEND").is_some_and(|v| v == "wayland");
+        let has_x11_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        if !force_wayland
+            && has_x11_display
+            && malo_os::current_platform_info().is_wsl2
+            && malo_os::linux::has_xkbcommon_x11()
+            && let Ok(el) = EventLoop::builder().with_x11().build()
+        {
+            return Ok(el);
+        }
+    }
+    EventLoop::new().map_err(|e| format!("échec init event loop winit : {e}"))
+}
+
 fn run_loop(mut runner: MaloRunner) -> Result<(), String> {
-    let event_loop = EventLoop::new().map_err(|e| format!("échec init event loop winit : {e}"))?;
+    let event_loop = create_event_loop()?;
     event_loop
         .run_app(&mut runner)
         .map_err(|e| format!("erreur boucle graphique : {e}"))?;
@@ -1297,7 +1320,7 @@ pub fn run_approval_window(req: ApprovalRequest) -> Result<Option<ApprovalRespon
         true,
         ActiveApp::Approval(Box::new(ApprovalScene::new(req))),
     );
-    let event_loop = EventLoop::new().map_err(|e| format!("échec init event loop : {e}"))?;
+    let event_loop = create_event_loop()?;
     event_loop
         .run_app(&mut runner)
         .map_err(|e| format!("erreur boucle graphique : {e}"))?;
@@ -1319,7 +1342,7 @@ pub fn run_secret_window(req: SecretPromptRequest) -> Result<Option<SecretPrompt
         true,
         ActiveApp::Secret(Box::new(SecretPromptScene::new(req))),
     );
-    let event_loop = EventLoop::new().map_err(|e| format!("échec init event loop : {e}"))?;
+    let event_loop = create_event_loop()?;
     event_loop
         .run_app(&mut runner)
         .map_err(|e| format!("erreur boucle graphique : {e}"))?;
@@ -1343,7 +1366,7 @@ pub fn run_ssh_host_window(
         true,
         ActiveApp::SshHost(Box::new(SshHostPromptScene::new(req))),
     );
-    let event_loop = EventLoop::new().map_err(|e| format!("échec init event loop : {e}"))?;
+    let event_loop = create_event_loop()?;
     event_loop
         .run_app(&mut runner)
         .map_err(|e| format!("erreur boucle graphique : {e}"))?;
