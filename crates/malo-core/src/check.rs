@@ -1513,6 +1513,18 @@ fn verify_sealed_file(
         });
         return false;
     }
+    if !tmeta.file_type().is_file() {
+        findings.push(Finding {
+            rule_id: "MALO-TMP-004".to_owned(),
+            category: CheckCategory::Tampering,
+            severity: Severity::Critical,
+            path: rel_path.to_owned(),
+            line: 1,
+            message: "Fichier scellé remplacé par un fichier non régulier.".to_owned(),
+            fingerprint: mask_secret_fingerprint(rel_path),
+        });
+        return false;
+    }
     if tmeta.len() > MAX_SCAN_FILE_BYTES {
         findings.push(Finding {
             rule_id: "MALO-TMP-004".to_owned(),
