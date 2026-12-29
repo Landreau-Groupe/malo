@@ -478,14 +478,19 @@ fn request_ssh_op_approval_mode(
     dispatch_approval_request(&req)
 }
 
-fn scp_remote_dir_scope(argv: &[String], host_alias: &str) -> String {
-    for arg in argv.iter().rev().take(2) {
-        if let Some((_, remote_path)) = arg.split_once(':') {
-            let parent = remote_path
-                .rsplit_once('/')
-                .map_or("/", |(dir, _)| if dir.is_empty() { "/" } else { dir });
-            return format!("{host_alias}:{parent}");
-        }
+fn scp_remote_dir_scope(argv: &[String], host_alias: &str, direction: &str) -> String {
+    let remote_arg = match direction {
+        "envoi (local -> distant)" => argv.last(),
+        "téléchargement (distant -> local)" => argv.iter().rev().nth(1),
+        _ => None,
+    };
+    if let Some(arg) = remote_arg
+        && let Some((_, remote_path)) = arg.split_once(':')
+    {
+        let parent = remote_path
+            .rsplit_once('/')
+            .map_or("/", |(dir, _)| if dir.is_empty() { "/" } else { dir });
+        return format!("{host_alias}:{parent}");
     }
     host_alias.to_owned()
 }
@@ -1122,7 +1127,7 @@ pub fn run_cp(ctx: &AppContext, args: &SshCpArgs) -> Result<i32> {
             mock,
         ));
     }
-    let remote_dir = scp_remote_dir_scope(&op.argv, &op.host_alias);
+    let remote_dir = scp_remote_dir_scope(&op.argv, &op.host_alias, op.direction);
     let boot_id = malo_os::boot_grants::compute_id(
         "ssh_cp",
         &op.host_alias,
