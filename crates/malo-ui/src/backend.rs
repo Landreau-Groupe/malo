@@ -558,7 +558,8 @@ impl MaloBackend {
             return;
         }
         let mut rows = Vec::new();
-        self.grant_error = if ssh_grants::SUPPORTED {
+        let mut errors = Vec::new();
+        if ssh_grants::SUPPORTED {
             match ssh_grants::list(&self.paths) {
                 Ok(saved) => {
                     rows.extend(saved.into_iter().map(|g| GrantView {
@@ -568,27 +569,35 @@ impl MaloBackend {
                         label: g.label,
                         time: malo_core::time::format_epoch_rfc3339(g.last_used_ns / 1_000_000_000),
                     }));
-                    String::new()
                 }
-                Err(err) => format!("Lecture impossible : {}", safe_err(&err)),
+                Err(err) => errors.push(format!("Lecture impossible : {}", safe_err(&err))),
             }
         } else {
-            "Stockage privé non pris en charge sur cette plateforme.".to_owned()
-        };
+            errors.push("Stockage privé non pris en charge sur cette plateforme.".to_owned());
+        }
         self.dev_grants = rows;
-        self.boot_grants = boot_grants::list(&self.paths)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|g| BootGrantView {
-                short_id: g.id.get(..12).unwrap_or(&g.id).to_owned(),
-                id: g.id,
-                category: strip_unsafe_display_chars(&g.category),
-                scope: strip_unsafe_display_chars(&g.scope),
-                label: strip_unsafe_display_chars(&g.label),
-                uses: g.use_count,
-                time: malo_core::time::format_epoch_rfc3339(g.created_secs),
-            })
-            .collect();
+        self.boot_grants = match boot_grants::list(&self.paths) {
+            Ok(saved) => saved
+                .into_iter()
+                .map(|g| BootGrantView {
+                    short_id: g.id.get(..12).unwrap_or(&g.id).to_owned(),
+                    id: g.id,
+                    category: strip_unsafe_display_chars(&g.category),
+                    scope: strip_unsafe_display_chars(&g.scope),
+                    label: strip_unsafe_display_chars(&g.label),
+                    uses: g.use_count,
+                    time: malo_core::time::format_epoch_rfc3339(g.created_secs),
+                })
+                .collect(),
+            Err(err) => {
+                errors.push(format!(
+                    "Lecture accords session impossible : {}",
+                    safe_err(&err)
+                ));
+                Vec::new()
+            }
+        };
+        self.grant_error = errors.join(" · ");
     }
 
     #[must_use]
