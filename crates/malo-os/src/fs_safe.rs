@@ -681,20 +681,28 @@ struct FlockGuard<'a> {
 
 #[cfg(unix)]
 impl<'a> FlockGuard<'a> {
-    fn lock_exclusive(file: &'a std::fs::File) -> Result<Self> {
+    fn lock(file: &'a std::fs::File, operation: libc::c_int, label: &str) -> Result<Self> {
         use std::os::unix::io::AsRawFd;
         let fd = file.as_raw_fd();
         loop {
             // SAFETY: `file` is a valid open `File` borrowed for `'a`.
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            let rc = unsafe { libc::flock(fd, operation) };
             if rc == 0 {
                 return Ok(Self { file });
             }
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(MaloError::io("flock LOCK_EX audit", err));
+                return Err(MaloError::io(label, err));
             }
         }
+    }
+
+    fn lock_exclusive(file: &'a std::fs::File) -> Result<Self> {
+        Self::lock(file, libc::LOCK_EX, "flock LOCK_EX audit")
+    }
+
+    fn lock_shared(file: &'a std::fs::File) -> Result<Self> {
+        Self::lock(file, libc::LOCK_SH, "flock LOCK_SH audit")
     }
 }
 
@@ -1091,11 +1099,86 @@ fn rotate_audit_segment(
     Ok(reopened)
 }
 
+const MAX_AUDIT_LOCK_RETRIES: usize = 8;
+
+fn open_existing_audit_lock_for_verify(lock_path: &Path) -> Result<Option<std::fs::File>> {
+    let mut lopts = std::fs::OpenOptions::new();
+    lopts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lopts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        lopts.write(true);
+        crate::windows::apply_open_reparse_flag(&mut lopts);
+    }
+    let lf = match lopts.open(lock_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(MaloError::io(
+                format!("ouverture verrou {}", disp(lock_path)),
+                err,
+            ));
+        }
+    };
+    #[cfg(unix)]
+    check_audit_file_security(&lf, lock_path)?;
+    #[cfg(windows)]
+    crate::windows::verify_handle_regular_and_nlink1(&lf, lock_path)?;
+    Ok(Some(lf))
+}
+
 /// Verifies the active audit segment using `audit.state` (rotation-aware) and `audit.head`.
+///
+/// Acquires the sibling `.audit.lock` (shared lock on Unix, exclusive on Windows) when present
+/// and retries if a concurrent writer creates `.audit.lock` during an unlocked initial read,
+/// preventing torn snapshots across `audit.state`, `audit.jsonl`, and `audit.head`.
 ///
 /// # Errors
 /// Returns an error if files cannot be read safely.
 pub fn verify_audit_files(
+    audit_path: &Path,
+    state_path: &Path,
+    anchor_path: &Path,
+) -> Result<AuditVerifyReport> {
+    let lock_path = audit_path.parent().map(|parent| parent.join(".audit.lock"));
+    for _ in 0..MAX_AUDIT_LOCK_RETRIES {
+        let lock_file = match lock_path.as_deref() {
+            Some(path) => open_existing_audit_lock_for_verify(path)?,
+            None => None,
+        };
+        #[cfg(unix)]
+        let _lock = match lock_file.as_ref() {
+            Some(lf) => Some(FlockGuard::lock_shared(lf)?),
+            None => None,
+        };
+        #[cfg(windows)]
+        let _lock = match lock_file.as_ref() {
+            Some(lf) => Some(WinLockGuard::lock_exclusive(lf)?),
+            None => None,
+        };
+
+        let report = verify_audit_files_unlocked(audit_path, state_path, anchor_path)?;
+
+        // If `.audit.lock` did not exist before reading, a concurrent writer may have created it
+        // and modified the audit files mid-read. Retry so the next pass synchronizes on the lock.
+        if lock_file.is_none()
+            && let Some(path) = lock_path.as_deref()
+            && file_exists_strict(path)?
+        {
+            continue;
+        }
+        return Ok(report);
+    }
+    Err(MaloError::Audit(
+        "impossible d'obtenir un instantané cohérent du journal d'audit".to_owned(),
+    ))
+}
+
+fn verify_audit_files_unlocked(
     audit_path: &Path,
     state_path: &Path,
     anchor_path: &Path,
