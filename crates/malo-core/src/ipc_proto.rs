@@ -918,6 +918,20 @@ pub fn validate_ssh_host_prompt_request(req: &SshHostPromptRequest) -> Result<()
                 .to_owned(),
         ));
     }
+    for field in [
+        req.caller_cmd_untrusted.as_str(),
+        req.reason_unverified.as_str(),
+    ] {
+        if field
+            .chars()
+            .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
+        {
+            return Err(MaloError::Ipc(
+                "caractère de contrôle/ANSI/Unicode invisible interdit dans caller_cmd_untrusted/reason_unverified de SshHostPromptRequest"
+                    .to_owned(),
+            ));
+        }
+    }
     Ok(())
 }
 
