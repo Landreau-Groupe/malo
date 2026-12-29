@@ -274,13 +274,25 @@ impl Mat4 {
     pub fn perspective(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> Self {
         let f = 1.0 / (fov_y_rad * 0.5).tan().max(1.0e-4);
         let a = aspect.max(0.05);
-        let nf = 1.0 / (z_near - z_far);
+        let range = z_near - z_far;
+        let (m22, m32) = if range.is_finite() && range.abs() > 1.0e-6 {
+            let nf = 1.0 / range;
+            let c22 = z_far * nf;
+            let c32 = z_near * z_far * nf;
+            if c22.is_finite() && c32.is_finite() {
+                (c22, c32)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
         Self {
             cols: [
                 [f / a, 0.0, 0.0, 0.0],
                 [0.0, f, 0.0, 0.0],
-                [0.0, 0.0, z_far * nf, -1.0],
-                [0.0, 0.0, z_near * z_far * nf, 0.0],
+                [0.0, 0.0, m22, -1.0],
+                [0.0, 0.0, m32, 0.0],
             ],
         }
     }
