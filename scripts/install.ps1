@@ -106,10 +106,13 @@ if (-not $SkipShortcut) {
 }
 
 & $targetBin --version
+if ($LASTEXITCODE -ne 0) { throw "Échec exécution malo --version (code $LASTEXITCODE)" }
 if (-not [string]::IsNullOrWhiteSpace($InitRepo)) {
     & $targetBin init --install-hook '--' $InitRepo
+    if ($LASTEXITCODE -ne 0) { throw "Échec exécution malo init (code $LASTEXITCODE)" }
 }
 if (-not $SkipDoctor) {
     & $targetBin doctor
+    if ($LASTEXITCODE -ne 0) { throw "Échec exécution malo doctor (code $LASTEXITCODE)" }
 }
 Write-Host "[malo] Installation Windows terminée avec succès."
