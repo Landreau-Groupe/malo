@@ -390,8 +390,11 @@ impl ApprovalScene {
         if self.floating {
             draws.push(desktop_shadow(
                 Vec3::new(center.x, center.y, 0.0),
-                (geom.radius_px * 1.62).min(geom.cx - 6.0) * px_w,
-                (geom.radius_px * 1.62).min(geom.cy.min(height - geom.cy) - 6.0) * px_w,
+                (geom.radius_px * 1.62).min(geom.cx - 6.0).max(0.0) * px_w,
+                (geom.radius_px * 1.62)
+                    .min(geom.cy.min(height - geom.cy) - 6.0)
+                    .max(0.0)
+                    * px_w,
             ));
         } else {
             // Soft behind-capsule atmospheric energy pool
