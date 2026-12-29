@@ -508,6 +508,9 @@ impl MaloBackend {
     }
 
     pub fn reload_audit_cache(&mut self) {
+        if self.is_synthetic {
+            return;
+        }
         match verify_audit_files(
             &self.paths.audit_file,
             &self.paths.audit_state_file,
