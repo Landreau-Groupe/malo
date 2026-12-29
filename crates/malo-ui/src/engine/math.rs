@@ -298,12 +298,23 @@ impl Mat4 {
         let rl = (right - left).max(1.0e-4);
         let tb = (top - bottom).max(1.0e-4);
         let nf = z_near - z_far;
+        let (z_scale, z_bias) = if nf.is_finite() && nf.abs() > 1.0e-6 {
+            let s = 1.0 / nf;
+            let b = z_near / nf;
+            if s.is_finite() && b.is_finite() {
+                (s, b)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
         Self {
             cols: [
                 [2.0 / rl, 0.0, 0.0, 0.0],
                 [0.0, 2.0 / tb, 0.0, 0.0],
-                [0.0, 0.0, 1.0 / nf, 0.0],
-                [-(right + left) / rl, -(top + bottom) / tb, z_near / nf, 1.0],
+                [0.0, 0.0, z_scale, 0.0],
+                [-(right + left) / rl, -(top + bottom) / tb, z_bias, 1.0],
             ],
         }
     }
