@@ -199,6 +199,7 @@ fn expand_jump_recursive(
                     strip_unsafe_display_chars(&jump_host.alias)
                 )));
             }
+            validate_ssh_target(&jump_host.target)?;
             if !active.insert(jump_host.alias.clone()) {
                 return Err(MaloError::SshRejected(format!(
                     "boucle de rebonds SSH (-J) détectée sur '{}'",
