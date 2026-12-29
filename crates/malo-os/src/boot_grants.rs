@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use malo_core::error::{MaloError, Result};
-use malo_core::sanitize::strip_unsafe_display_chars;
+use malo_core::sanitize::{is_dangerous_unicode, strip_unsafe_display_chars};
 use malo_core::ssh_grants::checksum;
 
 use crate::{AppPaths, fs_safe};
@@ -218,6 +218,8 @@ fn decode(data: &str, current_boot: &str) -> Result<Vec<BootGrant>> {
             || !valid_category(category)
             || scope.is_empty()
             || label.is_empty()
+            || scope.chars().any(is_dangerous_unicode)
+            || label.chars().any(is_dangerous_unicode)
             || rows.iter().any(|g: &BootGrant| g.id == id)
         {
             return Err(invalid());
