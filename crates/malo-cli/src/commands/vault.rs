@@ -810,6 +810,20 @@ fn check_single_proc_sys_candidate(
     Ok(())
 }
 
+fn check_eq_value_proc_sys_candidate(
+    value: &str,
+    flavor: malo_core::paths::OsPathFlavor,
+) -> Result<()> {
+    check_single_proc_sys_candidate(value, flavor)?;
+    if let Some(prefixed) = value.strip_prefix('@').or_else(|| value.strip_prefix('<')) {
+        check_single_proc_sys_candidate(prefixed, flavor)?;
+        if let Some((before_semi, _)) = prefixed.split_once(';') {
+            check_single_proc_sys_candidate(before_semi, flavor)?;
+        }
+    }
+    Ok(())
+}
+
 fn check_symlink_proc_sys_args(
     args: &[String],
     flavor: malo_core::paths::OsPathFlavor,
@@ -839,9 +853,9 @@ fn check_symlink_proc_sys_args(
             check_single_proc_sys_candidate(after_at, flavor)?;
         }
         if let Some((_, after_eq)) = arg.split_once('=') {
-            check_single_proc_sys_candidate(after_eq, flavor)?;
-            if let Some(after_at) = after_eq.strip_prefix('@') {
-                check_single_proc_sys_candidate(after_at, flavor)?;
+            check_eq_value_proc_sys_candidate(after_eq, flavor)?;
+            if let Some((_, nested_eq)) = after_eq.split_once('=') {
+                check_eq_value_proc_sys_candidate(nested_eq, flavor)?;
             }
         }
     }
