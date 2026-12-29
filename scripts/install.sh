@@ -199,6 +199,8 @@ EOF
             MALO_VERSION="$("$TARGET_BIN" --version 2>/dev/null | awk '{print $NF}')"
         fi
         [ -n "$MALO_VERSION" ] || MALO_VERSION="0.0.0"
+        # Échappe les caractères spéciaux XML avant interpolation dans Info.plist.
+        MALO_VERSION_XML="$(printf '%s' "$MALO_VERSION" | LC_ALL=C sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g")"
         cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -219,9 +221,9 @@ EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>${MALO_VERSION}</string>
+  <string>${MALO_VERSION_XML}</string>
   <key>CFBundleVersion</key>
-  <string>${MALO_VERSION}</string>
+  <string>${MALO_VERSION_XML}</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
