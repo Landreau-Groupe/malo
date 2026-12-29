@@ -225,8 +225,11 @@ pub fn crystal_block(outline: &[(f32, f32)], half: f32, bevel: f32, dome: f32) -
         low = Vec2::new(low.x.min(x), low.y.min(y));
         high = Vec2::new(high.x.max(x), high.y.max(y));
     }
-    let curve = dome / (reach * reach);
-    let depth_at = |x: f32, y: f32| half + dome - (x * x + y * y) * curve;
+    let slope = 2.0 * (dome / reach);
+    let depth_at = |x: f32, y: f32| {
+        let (nx, ny) = (x / reach, y / reach);
+        half + dome - (nx * nx + ny * ny) * dome
+    };
 
     // The bevel rises from the wall to the lens, wherever its surface is
     let wall = half * 0.40;
@@ -273,7 +276,7 @@ pub fn crystal_block(outline: &[(f32, f32)], half: f32, bevel: f32, dome: f32) -
                 .map(|(p, _)| {
                     let (x, y) = (p.x * t, p.y * t);
                     let at = Vec3::new(x, y, side * depth_at(x, y));
-                    let n = Vec3::new(2.0 * curve * x, 2.0 * curve * y, side);
+                    let n = Vec3::new(slope * (x / reach), slope * (y / reach), side);
                     m.push_vert(at, n, map(x, y))
                 })
                 .collect();
