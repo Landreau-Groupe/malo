@@ -199,6 +199,9 @@ pub fn turned_part(profile: &[(f32, f32, f32)], segs: usize) -> MeshData {
 /// outer wall (1.0), the inner wall (0.8) and the polished lips (0.5) apart.
 #[must_use]
 pub fn glass_crown(radius: f32, height: f32, wall: f32, segs: usize) -> MeshData {
+    if !radius.is_finite() || !height.is_finite() || !wall.is_finite() {
+        return MeshData::default();
+    }
     let hh = height * 0.5;
     let b = (wall * 0.36).min(hh.max(0.0));
     let inner = radius - wall;
