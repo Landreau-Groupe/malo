@@ -582,9 +582,9 @@ impl MaloBackend {
             .map(|g| BootGrantView {
                 short_id: g.id.get(..12).unwrap_or(&g.id).to_owned(),
                 id: g.id,
-                category: g.category,
-                scope: g.scope,
-                label: g.label,
+                category: strip_unsafe_display_chars(&g.category),
+                scope: strip_unsafe_display_chars(&g.scope),
+                label: strip_unsafe_display_chars(&g.label),
                 uses: g.use_count,
                 time: malo_core::time::format_epoch_rfc3339(g.created_secs),
             })
