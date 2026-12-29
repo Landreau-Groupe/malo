@@ -202,7 +202,7 @@ pub fn verify_jsonl_from(
     start_prev_hash: &str,
 ) -> AuditVerifyReport {
     let mut expected_prev = start_prev_hash.to_owned();
-    let mut expected_seq = start_seq;
+    let mut expected_seq = Some(start_seq);
     let mut checked = 0_usize;
 
     if !is_valid_sha256_hex(start_prev_hash) {
@@ -233,14 +233,26 @@ pub fn verify_jsonl_from(
                 };
             }
         };
-        if entry.seq != expected_seq {
+        let Some(seq_expected) = expected_seq else {
             return AuditVerifyReport {
                 ok: false,
                 entries_checked: checked,
                 head_hash: expected_prev,
                 error_line: Some(line_no),
                 reason: Some(format!(
-                    "séquence invalide (reçu {}, attendu {expected_seq})",
+                    "dépassement de séquence (reçu {}, maximum u64 atteint)",
+                    entry.seq
+                )),
+            };
+        };
+        if entry.seq != seq_expected {
+            return AuditVerifyReport {
+                ok: false,
+                entries_checked: checked,
+                head_hash: expected_prev,
+                error_line: Some(line_no),
+                reason: Some(format!(
+                    "séquence invalide (reçu {}, attendu {seq_expected})",
                     entry.seq
                 )),
             };
@@ -276,7 +288,7 @@ pub fn verify_jsonl_from(
             };
         }
         expected_prev = entry.entry_hash;
-        expected_seq = expected_seq.saturating_add(1);
+        expected_seq = seq_expected.checked_add(1);
         checked = checked.saturating_add(1);
     }
 
