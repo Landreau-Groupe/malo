@@ -154,7 +154,21 @@ impl MeshData {
             return;
         };
         let d = points.get(3).copied().unwrap_or(a);
-        let n = (c - a).cross(d - b) * 1.0e3;
+        let max_abs = |v: Vec3| v.x.abs().max(v.y.abs()).max(v.z.abs());
+        let scale = |v: Vec3, s: f32| Vec3::new(v.x / s, v.y / s, v.z / s);
+        let (u, v) = (c - a, d - b);
+        let (su, sv) = (max_abs(u), max_abs(v));
+        let n = if su > 0.0 && sv > 0.0 && su.is_finite() && sv.is_finite() {
+            let raw = scale(u, su).cross(scale(v, sv));
+            let sr = max_abs(raw);
+            if sr > 0.0 && sr.is_finite() {
+                scale(raw, sr)
+            } else {
+                Vec3::UP
+            }
+        } else {
+            Vec3::UP
+        };
         let uv = Vec2::new(0.5, 0.5);
         let ids: Vec<u32> = points
             .iter()
