@@ -191,12 +191,18 @@ pub fn load_vault_strict(vault_path: &Path) -> Result<VaultFile> {
 /// Persists `vault.enc.json` atomically (`0600`, `O_NOFOLLOW`, `fsync` file + parent).
 ///
 /// # Errors
-/// Returns an error if serialization or atomic write fails.
+/// Returns an error if serialization, size validation (`MAX_VAULT_FILE_BYTES`), or atomic write fails.
 pub fn save_vault_atomic(vault_path: &Path, vault: &VaultFile) -> Result<()> {
+    let json = vault.to_json_string()?;
+    if u64::try_from(json.len()).unwrap_or(u64::MAX) > MAX_VAULT_FILE_BYTES {
+        return Err(MaloError::Vault(format!(
+            "fichier {} trop volumineux (> {MAX_VAULT_FILE_BYTES} octets)",
+            disp(vault_path)
+        )));
+    }
     if let Some(parent) = vault_path.parent() {
         ensure_private_dir(parent)?;
     }
-    let json = vault.to_json_string()?;
     write_atomic_nofollow(vault_path, &json, false)
 }
 
