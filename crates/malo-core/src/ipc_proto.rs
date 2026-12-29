@@ -564,6 +564,18 @@ fn validate_ipc_id(id: &str, ctx: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_safe_ipc_text(text: &str, ctx: &str) -> Result<()> {
+    if text
+        .chars()
+        .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
+    {
+        return Err(MaloError::Ipc(format!(
+            "caractère de contrôle/ANSI/Unicode invisible interdit dans {ctx}"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
     match msg {
         IpcMessage::StatusResponse { audit_head, .. }
@@ -573,6 +585,7 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
                 "audit_head invalide dans StatusResponse".to_owned(),
             ))
         }
+        IpcMessage::Ack { message, .. } => validate_safe_ipc_text(message, "message dans Ack"),
         IpcMessage::ApprovalRequest(req) => validate_approval_request(req),
         IpcMessage::ApprovalResponse(resp) => {
             validate_ipc_id(&resp.id, "ApprovalResponse")?;
@@ -581,6 +594,7 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
                     "nonce invalide dans ApprovalResponse".to_owned(),
                 ));
             }
+            validate_safe_ipc_text(&resp.human_reason, "human_reason dans ApprovalResponse")?;
             Ok(())
         }
         IpcMessage::SecretPromptRequest(req) => validate_secret_prompt_request(req),
@@ -591,6 +605,7 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
                     "nonce invalide dans SecretPromptResponse".to_owned(),
                 ));
             }
+            validate_safe_ipc_text(&resp.human_reason, "human_reason dans SecretPromptResponse")?;
             if resp.decision == SecretPromptDecision::Deny {
                 if !resp.secret_value.is_empty() {
                     return Err(MaloError::Ipc(
@@ -611,6 +626,10 @@ fn validate_message_bounds(msg: &IpcMessage) -> Result<()> {
                     "nonce invalide dans SshHostPromptResponse".to_owned(),
                 ));
             }
+            validate_safe_ipc_text(
+                &resp.human_reason,
+                "human_reason dans SshHostPromptResponse",
+            )?;
             if resp.decision == SshHostPromptDecision::Deny {
                 if !resp.target.is_empty()
                     || resp.identity_file.is_some()
@@ -732,29 +751,13 @@ pub fn validate_approval_request(req: &ApprovalRequest) -> Result<()> {
         ));
     }
     for field in [req.target.as_str(), req.action.as_str()] {
-        if field
-            .chars()
-            .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
-        {
-            return Err(MaloError::Ipc(
-                "caractère de contrôle/ANSI/Unicode invisible interdit dans target/action"
-                    .to_owned(),
-            ));
-        }
+        validate_safe_ipc_text(field, "target/action")?;
     }
     for field in [
         req.caller_cmd_untrusted.as_str(),
         req.reason_unverified.as_str(),
     ] {
-        if field
-            .chars()
-            .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
-        {
-            return Err(MaloError::Ipc(
-                "caractère de contrôle/ANSI/Unicode invisible interdit dans caller_cmd_untrusted/reason_unverified"
-                    .to_owned(),
-            ));
-        }
+        validate_safe_ipc_text(field, "caller_cmd_untrusted/reason_unverified")?;
     }
     validate_approval_commands(req)
 }
