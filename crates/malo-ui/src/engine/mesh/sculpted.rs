@@ -215,6 +215,9 @@ impl MeshData {
 pub fn crystal_block(outline: &[(f32, f32)], half: f32, bevel: f32, dome: f32) -> MeshData {
     const LIP: f32 = 0.009;
     const RINGS: u16 = 8;
+    if outline.is_empty() {
+        return MeshData::default();
+    }
     let mut reach = 0.1_f32;
     let (mut low, mut high) = (Vec2::new(f32::MAX, f32::MAX), Vec2::new(f32::MIN, f32::MIN));
     for &(x, y) in outline {
