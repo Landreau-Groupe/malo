@@ -200,7 +200,7 @@ pub fn turned_part(profile: &[(f32, f32, f32)], segs: usize) -> MeshData {
 #[must_use]
 pub fn glass_crown(radius: f32, height: f32, wall: f32, segs: usize) -> MeshData {
     let hh = height * 0.5;
-    let b = wall * 0.36;
+    let b = (wall * 0.36).min(hh.max(0.0));
     let inner = radius - wall;
     let band = |from: (f32, f32), to: (f32, f32), v: (f32, f32), ao: f32| Band {
         from,
