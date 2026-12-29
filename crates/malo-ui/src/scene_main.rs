@@ -1935,10 +1935,18 @@ impl MainScene {
                 self.backend.remove_guard_rule(kind, index)
             }
             ConfirmAction::RemoveHost { index } => {
+                let prev_len = self.backend.config.ssh.hosts.len();
                 if self.editing_host_idx == Some(index) {
                     self.cancel_edit_host();
                 }
-                self.backend.remove_ssh_host(index)
+                let msg = self.backend.remove_ssh_host(index);
+                if self.backend.config.ssh.hosts.len() < prev_len
+                    && let Some(editing) = self.editing_host_idx
+                    && editing > index
+                {
+                    self.editing_host_idx = editing.checked_sub(1);
+                }
+                msg
             }
             ConfirmAction::RemoveSecret { name } => self.backend.remove_secret(&name),
             ConfirmAction::RevokeGrant { id } => self.backend.revoke_grant(&id),
