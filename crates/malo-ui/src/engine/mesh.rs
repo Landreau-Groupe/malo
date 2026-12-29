@@ -477,23 +477,19 @@ pub fn curved_folder_plate(
         (z, dz_dx)
     };
 
-    // 4-ring beveled perimeter edge
-    let edge_prof: [(f32, f32); 4] = [
-        (0.018, -ht),
-        (0.0, -ht * 0.55),
-        (0.0, ht * 0.55),
-        (0.018, ht),
-    ];
+    // 4-ring beveled perimeter edge: (xy_inset, bevel_z_ratio)
+    let edge_prof: [(f32, f32); 4] = [(0.018, -1.0), (0.0, -0.55), (0.0, 0.55), (0.018, 1.0)];
     let mut side_rings = Vec::with_capacity(4);
-    for (r_idx, &(ins, dz)) in edge_prof.iter().enumerate() {
+    for (r_idx, &(ins, dz_ratio)) in edge_prof.iter().enumerate() {
         let mut ring = Vec::with_capacity(n);
         let v_c = r_idx as f32 / 3.0;
+        let dz = dz_ratio * ht;
         for (i, &(ox, oy)) in outline.iter().enumerate() {
             let n2 = norms2d.get(i).copied().unwrap_or(Vec2::new(1.0, 0.0));
             let px = ox - n2.x * ins;
             let py = oy - n2.y * ins;
             let (bz, dz_dx) = bend_z(px);
-            let nn = Vec3::new(n2.x - dz_dx * (dz / ht) * 0.3, n2.y, dz / ht * 0.7).normalize();
+            let nn = Vec3::new(n2.x - dz_dx * dz_ratio * 0.3, n2.y, dz_ratio * 0.7).normalize();
             // The whole edge falls in the sand-blasted band of the glass shader
             let uv = Vec2::new((px / safe_w + 0.5).clamp(0.0, 1.0), 0.945 + 0.055 * v_c);
             ring.push(m.push_vert(Vec3::new(px, py, bz + dz), nn, uv));
