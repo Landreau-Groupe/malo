@@ -452,15 +452,24 @@ pub fn render_pre_commit_hook(existing: &str) -> Result<String> {
 /// Computes the deterministic SHA-256 manifest (`<sha256>  <rel_path>` sorted by path, LF normalized).
 ///
 /// # Errors
-/// Returns an error if any path is duplicated or contains `\r`, `\n`, or `"  "`.
+/// Returns an error if any path is duplicated, empty, absolute, contains `..` traversal,
+/// leading/trailing whitespace, control characters, `\`, `:`, or `"  "`.
 pub fn build_manifest_content(entries: &[(String, String)]) -> Result<String> {
     let mut seen = BTreeSet::new();
     let mut rows: Vec<(String, String)> = Vec::with_capacity(entries.len());
     for (rel, content) in entries {
-        if rel.contains('\r') || rel.contains('\n') || rel.contains("  ") || rel.contains('\\') {
+        if rel.is_empty()
+            || rel.trim() != rel
+            || rel.starts_with('/')
+            || rel.contains('\\')
+            || rel.contains(':')
+            || rel.contains("  ")
+            || rel.bytes().any(|b| b.is_ascii_control())
+            || rel.split('/').any(|seg| seg == "..")
+        {
             return Err(MaloError::InvalidPath {
                 path: rel.clone(),
-                reason: "caractère interdit dans le manifeste SHA-256".to_owned(),
+                reason: "caractère ou chemin interdit dans le manifeste SHA-256".to_owned(),
             });
         }
         if !seen.insert(rel.clone()) {
