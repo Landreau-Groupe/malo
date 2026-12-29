@@ -602,7 +602,7 @@ fn handle_level2_reload(
                     ok: false,
                     message: format!(
                         "rechargement refusé (politique invalide) : {}",
-                        safe_err(&err)
+                        truncate_utf8(&safe_err(&err), MAX_IPC_ACK_ERROR_BYTES)
                     ),
                 },
             }
@@ -1093,6 +1093,84 @@ fn level2_reload_oversized_config_load_error_returns_bounded_ack_frame()
     assert!(frame.len() <= 4_usize.saturating_add(MAX_IPC_FRAME_BYTES));
     let decoded = malo_ipc::read_frame(&mut frame.as_slice())?;
     assert_eq!(decoded, reply);
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn level2_reload_oversized_policy_compile_error_returns_bounded_ack_frame()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use malo_core::ipc_proto::{IPC_PROTOCOL_VERSION as V, IpcMessage, MAX_IPC_FRAME_BYTES};
+    use malo_os::fs_safe::write_atomic_nofollow;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let cfg_path = base.join("local/malo.toml");
+    let mut cfg = malo_core::MaloConfig {
+        security_level: SecurityLevel::Hardened,
+        ..Default::default()
+    };
+    cfg.guard.protected_files.clear();
+    write_atomic_nofollow(&cfg_path, &cfg.to_toml_string()?, false)?;
+
+    let mut ctx = AppContext::load(false, Some(&cfg_path))?;
+    let addr = ctx.paths.socket_file.clone();
+    let worker = std::thread::spawn(move || run_level2_ipc_daemon(&mut ctx, Some(3)));
+    for _ in 0..200 {
+        if addr.exists() || worker.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let send = |msg| malo_ipc::send_control_request(&addr, &msg);
+    assert!(matches!(
+        send(IpcMessage::StatusRequest { version: V })?,
+        IpcMessage::StatusResponse { rules_count: 0, .. }
+    ));
+
+    let prot_dir = base.join("prot_dir");
+    std::fs::create_dir_all(&prot_dir)?;
+    let prot_str = prot_dir
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("chemin prot_dir non UTF-8"))?
+        .to_owned();
+    cfg.guard.protected_dirs = vec![DirRule {
+        path: prot_str.clone(),
+        actions: vec![AccessKind::Read, AccessKind::Write],
+        strict: true,
+        label: "\"".repeat(70_000),
+    }];
+    cfg.guard.exclusions = vec![prot_str];
+    write_atomic_nofollow(&cfg_path, &cfg.to_toml_string()?, false)?;
+
+    let reply = send(IpcMessage::ReloadConfig { version: V })?;
+    match &reply {
+        IpcMessage::Ack {
+            version: V,
+            ok: false,
+            message,
+        } => {
+            assert!(message.starts_with("rechargement refusé (politique invalide) : "));
+            let frame = malo_core::ipc_proto::encode_frame(&reply)?;
+            assert!(frame.len() <= MAX_IPC_FRAME_BYTES);
+        }
+        other => {
+            return Err(format!("réponse inattendue : {other:?}").into());
+        }
+    }
+
+    assert!(matches!(
+        send(IpcMessage::StatusRequest { version: V })?,
+        IpcMessage::StatusResponse { rules_count: 0, .. }
+    ));
+    assert_eq!(
+        worker
+            .join()
+            .map_err(|_| std::io::Error::other("démon N2 interrompu"))??,
+        EXIT_OK
+    );
     Ok(())
 }
 
