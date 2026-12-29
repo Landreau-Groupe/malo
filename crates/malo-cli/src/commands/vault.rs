@@ -1559,27 +1559,46 @@ fn wait_blind_child_with_pipes(child: &mut std::process::Child) -> Result<RawChi
     // Wait briefly for pipes to reach EOF; if a detached grandchild keeps stdout/stderr open,
     // terminate the entire process group so `join()` can never hang indefinitely.
     let pipe_grace = Duration::from_millis(500);
-    let raw_stdout = if let Ok(res) = out_rx.recv_timeout(pipe_grace) {
-        res?
-    } else {
-        malo_os::kill_process_group_id(child_pgid);
-        let _ = out_reader.join();
-        let _ = err_reader.join();
-        return Err(MaloError::Vault(
-            "un processus descendant a maintenu stdout ouvert après fin de commande : groupe terminé (fail-closed)"
-                .to_owned(),
-        ));
+    let raw_stdout = match out_rx.recv_timeout(pipe_grace) {
+        Ok(Ok(buf)) => buf,
+        Ok(Err(err)) => {
+            malo_os::kill_process_group_id(child_pgid);
+            let _ = out_reader.join();
+            if !matches!(
+                err_rx.recv_timeout(pipe_grace),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let _ = err_reader.join();
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            malo_os::kill_process_group_id(child_pgid);
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(MaloError::Vault(
+                "un processus descendant a maintenu stdout ouvert après fin de commande : groupe terminé (fail-closed)"
+                    .to_owned(),
+            ));
+        }
     };
-    let raw_stderr = if let Ok(res) = err_rx.recv_timeout(pipe_grace) {
-        res?
-    } else {
-        malo_os::kill_process_group_id(child_pgid);
-        let _ = out_reader.join();
-        let _ = err_reader.join();
-        return Err(MaloError::Vault(
-            "un processus descendant a maintenu stderr ouvert après fin de commande : groupe terminé (fail-closed)"
-                .to_owned(),
-        ));
+    let raw_stderr = match err_rx.recv_timeout(pipe_grace) {
+        Ok(Ok(buf)) => buf,
+        Ok(Err(err)) => {
+            malo_os::kill_process_group_id(child_pgid);
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(err);
+        }
+        Err(_) => {
+            malo_os::kill_process_group_id(child_pgid);
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(MaloError::Vault(
+                "un processus descendant a maintenu stderr ouvert après fin de commande : groupe terminé (fail-closed)"
+                    .to_owned(),
+            ));
+        }
     };
     let _ = out_reader.join();
     let _ = err_reader.join();
