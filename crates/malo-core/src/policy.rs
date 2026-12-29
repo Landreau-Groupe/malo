@@ -169,7 +169,8 @@ fn compile_runtime_exclusions(
         let rt_norm = normalize_for_glob(&s, flavor)?;
         if is_overly_broad_normalized_prefix(&rt_norm, flavor) {
             return Err(MaloError::Config(format!(
-                "exclusion runtime trop large refusée : '{rt_norm}'"
+                "exclusion runtime trop large refusée : '{}'",
+                strip_unsafe_display_chars(&rt_norm)
             )));
         }
         for dir_rule in dir_rules {
