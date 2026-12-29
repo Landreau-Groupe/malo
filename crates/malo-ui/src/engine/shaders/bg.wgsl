@@ -114,22 +114,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let contour = abs(fract(topo_field) - 0.5);
     let contour_aa = max(fwidth(topo_field), 0.022);
     let quad_mask = smoothstep(-0.08, 0.60, centered.x * centered.y * -2.2 + 0.22);
-    let contour_line = smoothstep(contour_aa * 1.15, 0.0, contour)
-        * smoothstep(0.98, 0.36, r) * smoothstep(0.28, 0.46, r) * (0.20 + 0.80 * quad_mask);
+    let contour_line = (1.0 - smoothstep(0.0, contour_aa * 1.15, contour))
+        * (1.0 - smoothstep(0.36, 0.98, r)) * smoothstep(0.28, 0.46, r) * (0.20 + 0.80 * quad_mask);
     col += vec3<f32>(0.18, 0.30, 0.42) * contour_line * 0.085;
 
     // Crisp razor-sharp concentric orbital reticle rings + crosshairs + waypoint nodes
     let px_w = 1.05 / max(u.resolution_time.y, 1.0);
-    let ring1 = smoothstep(px_w * 1.45, 0.0, abs(r - 0.375));
-    let ring2 = smoothstep(px_w * 1.25, 0.0, abs(r - 0.505));
-    let ring3 = smoothstep(px_w * 1.15, 0.0, abs(r - 0.680));
+    let ring1 = 1.0 - smoothstep(0.0, px_w * 1.45, abs(r - 0.375));
+    let ring2 = 1.0 - smoothstep(0.0, px_w * 1.25, abs(r - 0.505));
+    let ring3 = 1.0 - smoothstep(0.0, px_w * 1.15, abs(r - 0.680));
 
     // Delicate fine horizontal & vertical reticle axes
-    let cross_h = smoothstep(px_w * 1.1, 0.0, abs(centered.y))
-        * smoothstep(0.96, 0.30, abs(centered.x))
+    let cross_h = (1.0 - smoothstep(0.0, px_w * 1.1, abs(centered.y)))
+        * (1.0 - smoothstep(0.30, 0.96, abs(centered.x)))
         * smoothstep(0.29, 0.35, abs(centered.x));
-    let cross_v = smoothstep(px_w * 1.1, 0.0, abs(centered.x))
-        * smoothstep(0.68, 0.32, abs(centered.y))
+    let cross_v = (1.0 - smoothstep(0.0, px_w * 1.1, abs(centered.x)))
+        * (1.0 - smoothstep(0.32, 0.68, abs(centered.y)))
         * smoothstep(0.30, 0.36, abs(centered.y));
 
     // Subtle precision degree tick scale along the right outer ring (horological instrument detail!)
@@ -137,8 +137,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if r > 0.0 {
         ang = atan2(centered.y, centered.x);
     }
-    let tick_zone = smoothstep(0.032, 0.0, abs(r - 0.435)) * smoothstep(0.68, 0.88, cos(ang));
-    let fine_tick = smoothstep(0.16, 0.02, abs(fract(ang * 38.0 / 3.14159) - 0.5)) * tick_zone;
+    let tick_zone = (1.0 - smoothstep(0.0, 0.032, abs(r - 0.435))) * smoothstep(0.68, 0.88, cos(ang));
+    let fine_tick = (1.0 - smoothstep(0.02, 0.16, abs(fract(ang * 38.0 / 3.14159) - 0.5))) * tick_zone;
 
     // 4 crisp luminous telemetry waypoint nodes resting cleanly along the outer orbital arcs
     let node_pts = array<vec2<f32>, 4>(
@@ -150,17 +150,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var nodes = 0.0;
     for (var i = 0; i < 4; i = i + 1) {
         let dn = length(centered - node_pts[i]);
-        let core_dot = smoothstep(0.0052, 0.0014, dn) * 0.58;
+        let core_dot = (1.0 - smoothstep(0.0014, 0.0052, dn)) * 0.58;
         let halo_dot = exp(-dn * dn * 1200.0) * 0.24;
-        let outer_ring = smoothstep(px_w * 1.5, 0.0, abs(dn - 0.0155)) * 0.22;
+        let outer_ring = (1.0 - smoothstep(0.0, px_w * 1.5, abs(dn - 0.0155))) * 0.22;
         nodes += core_dot + halo_dot + outer_ring;
     }
 
     // Subtle diagonal hairline spokes connecting the waypoints inward toward the capsule
     let diag_a = abs(centered.x * 0.55 - centered.y);
     let diag_b = abs(centered.x * 0.55 + centered.y);
-    let spokes = (smoothstep(px_w * 1.3, 0.0, diag_a) + smoothstep(px_w * 1.3, 0.0, diag_b))
-        * smoothstep(0.56, 0.35, r) * smoothstep(0.32, 0.37, r) * 0.42;
+    let spokes = ((1.0 - smoothstep(0.0, px_w * 1.3, diag_a)) + (1.0 - smoothstep(0.0, px_w * 1.3, diag_b)))
+        * (1.0 - smoothstep(0.35, 0.56, r)) * smoothstep(0.32, 0.37, r) * 0.42;
 
     let reticle = ring1 * 0.095 + ring2 * 0.072 + ring3 * 0.034
         + (cross_h + cross_v) * 0.044 + spokes * 0.046 + fine_tick * 0.068 + nodes * 0.65;
@@ -179,12 +179,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if rnd > 0.962 {
         let off = vec2<f32>(fract(rnd * 13.7) - 0.5, fract(rnd * 29.3) - 0.5) * 0.50;
         let d = length(frac_p - off);
-        let sparkle = smoothstep(0.068, 0.0, d) * (0.45 + 0.55 * sin(t * 1.2 + rnd * 40.0));
+        let sparkle = (1.0 - smoothstep(0.0, 0.068, d)) * (0.45 + 0.55 * sin(t * 1.2 + rnd * 40.0));
         col += vec3<f32>(0.40, 0.62, 0.85) * sparkle * 0.20;
     }
 
     // Smooth gallery vignette
-    let vig = smoothstep(1.32, 0.24, r);
+    let vig = 1.0 - smoothstep(0.24, 1.32, r);
     col *= mix(0.42, 1.0, vig);
 
     return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
