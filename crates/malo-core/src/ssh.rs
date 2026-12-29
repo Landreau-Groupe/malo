@@ -438,7 +438,7 @@ pub fn validate_raw_approved_command(raw: &str) -> Result<()> {
                 .to_owned(),
         ));
     }
-    let lower = raw.to_ascii_lowercase();
+    let lower = normalize_raw_for_check(raw);
     let b64_dec = [
         ("base", "64 -d"),
         ("base", "64 --decode"),
@@ -466,6 +466,25 @@ pub fn validate_raw_approved_command(raw: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Lowercases and collapses consecutive ASCII spaces so repeated-space
+/// obfuscation cannot bypass raw-command pattern checks.
+fn normalize_raw_for_check(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        }
+    }
+    out
 }
 
 /// Detects dynamic evaluation at command start or after shell separators/subshells.
