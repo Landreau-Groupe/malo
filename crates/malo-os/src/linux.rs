@@ -250,14 +250,15 @@ pub fn ipc_peer_creds(stream: &UnixStream) -> Result<PeerCreds> {
 /// (`argv[0]`/`PR_SET_NAME` spoofable by caller).
 #[must_use]
 pub fn read_process_info(pid: u32) -> ProcessInfo {
-    let status = std::fs::File::open(format!("/proc/{pid}/status"))
+    let raw_status = std::fs::File::open(format!("/proc/{pid}/status"))
         .ok()
         .and_then(|f| {
-            let mut s = String::new();
-            f.take(8_192).read_to_string(&mut s).ok()?;
-            Some(s)
+            let mut buf = Vec::new();
+            f.take(8_192).read_to_end(&mut buf).ok()?;
+            Some(buf)
         })
         .unwrap_or_default();
+    let status = String::from_utf8_lossy(&raw_status);
     let mut parent_pid = 0_u32;
     let mut uid = None;
     let mut gid = None;
