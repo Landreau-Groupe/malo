@@ -843,6 +843,11 @@ fn normalize_binary_basename(raw: &str) -> Result<String> {
         .strip_suffix(".exe")
         .or_else(|| lower.strip_suffix(".com"))
         .unwrap_or(&lower);
+    if stripped.trim().is_empty() {
+        return Err(MaloError::Vault(
+            "exécutable invalide (nom normalisé vide)".to_owned(),
+        ));
+    }
     Ok(stripped.to_owned())
 }
 
