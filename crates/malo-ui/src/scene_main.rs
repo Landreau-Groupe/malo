@@ -1513,6 +1513,13 @@ impl MainScene {
         vp: Mat4,
         show_wsl_bar: bool,
     ) -> (Vec<HudBatch>, bool) {
+        fn compute_toast_rect(ui: &mut UiFrame<'_>, msg: &str, width: f32) -> Rect {
+            let tw = (ui.text_width(msg, FontStyle::Bold, 12.2) + 68.0)
+                .clamp(220.0, 560.0)
+                .min(width - 260.0);
+            Rect::new((width - tw) * 0.5, 18.0, tw, 34.0)
+        }
+
         let modal_open_at_start = self.confirm.is_some();
         let neutralized_input = UiInput {
             mouse_x: -10_000.0,
@@ -1526,8 +1533,28 @@ impl MainScene {
             select_all: false,
             time_secs: input.time_secs,
         };
+        let pointer_over_toast = !modal_open_at_start
+            && self.toast.as_ref().is_some_and(|(msg, _, _)| {
+                let mut measure_ui = UiFrame::new(text, input);
+                compute_toast_rect(&mut measure_ui, msg, width)
+                    .contains(input.mouse_x, input.mouse_y)
+            });
+        let pointer_neutralized_input = UiInput {
+            mouse_x: -10_000.0,
+            mouse_y: -10_000.0,
+            mouse_down: false,
+            mouse_clicked: false,
+            scroll_y: 0.0,
+            scale: input.scale,
+            focused_id: input.focused_id,
+            cursor_char: input.cursor_char,
+            select_all: input.select_all,
+            time_secs: input.time_secs,
+        };
         let bg_input = if modal_open_at_start {
             &neutralized_input
+        } else if pointer_over_toast {
+            &pointer_neutralized_input
         } else {
             input
         };
@@ -1824,10 +1851,7 @@ impl MainScene {
                     ToastKind::Error => (palette::CORAL_BG, palette::CORAL, 0xFFD6D2),
                     ToastKind::Info => (0x14283D, palette::CYAN, palette::TEXT_PRIMARY),
                 };
-                let tw = (fg_ui.text_width(msg, FontStyle::Bold, 12.2) + 68.0)
-                    .clamp(220.0, 560.0)
-                    .min(width - 260.0);
-                let tr = Rect::new((width - tw) * 0.5, 18.0, tw, 34.0);
+                let tr = compute_toast_rect(&mut fg_ui, msg, width);
                 toast_rect = Some(tr);
                 fg_ui.shadow(tr, 17.0, 16.0, rgba_hex(rim, 0.25));
                 fg_ui.frosted_panel(
