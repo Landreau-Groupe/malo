@@ -112,12 +112,13 @@ fn fs_kawase_up(in: VsOut) -> @location(0) vec4<f32> {
 }
 
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    let safe_x = clamp(select(vec3<f32>(0.0), x, x == x), vec3<f32>(0.0), vec3<f32>(65504.0));
     let a = 2.51;
     let b = 0.03;
     let c = 2.43;
     let d = 0.59;
     let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp((safe_x * (a * safe_x + b)) / (safe_x * (c * safe_x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
