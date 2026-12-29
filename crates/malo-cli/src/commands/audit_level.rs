@@ -190,6 +190,27 @@ fn reject_protected_state_overwrite(ctx: &AppContext, target: &Path) -> Result<(
             )));
         }
     }
+    if !ctx.paths.state_dir.as_os_str().is_empty() {
+        let is_reserved_archive = match (
+            norm_target.parent(),
+            target_cmp.rsplit_once('/').map(|(_, name)| name),
+        ) {
+            (Some(parent), Some(file_name)) if is_audit_archive_name(file_name).is_some() => {
+                let norm_state_dir = canonicalize_best_effort(&ctx.paths.state_dir, flavor)?;
+                let state_dir_cmp =
+                    normalize_for_glob(&path_to_strict_utf8(&norm_state_dir, flavor)?, flavor)?;
+                let parent_cmp = normalize_for_glob(&path_to_strict_utf8(parent, flavor)?, flavor)?;
+                parent_cmp == state_dir_cmp
+            }
+            _ => false,
+        };
+        if is_reserved_archive {
+            return Err(MaloError::Policy(format!(
+                "refus d'écraser le fichier d'état malo : {}",
+                safe_disp(target)
+            )));
+        }
+    }
     Ok(())
 }
 
