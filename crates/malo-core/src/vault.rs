@@ -829,7 +829,8 @@ fn normalize_binary_basename(raw: &str) -> Result<String> {
             "exécutable invalide (vide ou préfixé par '-')".to_owned(),
         ));
     }
-    let after_slash = trimmed.rsplit(['/', '\\', ':']).next().unwrap_or(trimmed);
+    let cleaned = strip_unsafe_display_chars(trimmed);
+    let after_slash = cleaned.rsplit(['/', '\\', ':']).next().unwrap_or(&cleaned);
     let lower = after_slash.trim_end_matches('.').to_ascii_lowercase();
     if BLOCKED_SCRIPT_EXTENSIONS
         .iter()
