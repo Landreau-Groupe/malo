@@ -41,21 +41,43 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+OS_NAME="$(uname -s)"
+CONFIG_BASE=""
+STATE_BASE=""
+if [ "$PURGE_STATE" -eq 1 ] && [ "$OS_NAME" != "Darwin" ]; then
+    CONFIG_BASE="${XDG_CONFIG_HOME:-${HOME}/.config}"
+    STATE_BASE="${XDG_STATE_HOME:-${HOME}/.local/state}"
+    case "$CONFIG_BASE" in
+        /*) ;;
+        *)
+            echo "Erreur : XDG_CONFIG_HOME doit être un chemin absolu." >&2
+            exit 2
+            ;;
+    esac
+    case "$STATE_BASE" in
+        /*) ;;
+        *)
+            echo "Erreur : XDG_STATE_HOME doit être un chemin absolu." >&2
+            exit 2
+            ;;
+    esac
+fi
+
 rm -f "${PREFIX}/bin/malo"
 rm -f "${HOME}/.local/share/applications/malo.desktop"
 rm -f "${HOME}/.local/share/icons/hicolor/128x128/apps/malo.png"
-if [ "$(uname -s)" = "Darwin" ]; then
+if [ "$OS_NAME" = "Darwin" ]; then
     rm -rf "${HOME}/Applications/Malo.app"
 fi
 
 echo "[malo] Binaire et lanceurs bureau supprimés."
 
 if [ "$PURGE_STATE" -eq 1 ]; then
-    if [ "$(uname -s)" = "Darwin" ]; then
+    if [ "$OS_NAME" = "Darwin" ]; then
         rm -rf "${HOME}/Library/Application Support/Malo"
     else
-        rm -rf "${XDG_CONFIG_HOME:-${HOME}/.config}/malo"
-        rm -rf "${XDG_STATE_HOME:-${HOME}/.local/state}/malo"
+        rm -rf -- "${CONFIG_BASE}/malo"
+        rm -rf -- "${STATE_BASE}/malo"
     fi
     echo "[malo] Configuration, coffre et journaux utilisateur purgés."
 else
