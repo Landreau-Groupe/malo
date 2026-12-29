@@ -876,7 +876,7 @@ fn check_symlink_proc_sys_args(
                 }
             }
         }
-        if let Some(after_at) = arg.strip_prefix('@') {
+        if let Some((_, after_at)) = arg.split_once('@') {
             check_single_proc_sys_candidate(after_at, flavor)?;
         }
         if let Some((_, after_eq)) = arg.split_once('=') {
