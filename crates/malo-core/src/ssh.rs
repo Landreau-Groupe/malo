@@ -458,11 +458,7 @@ pub fn validate_raw_approved_command(raw: &str) -> Result<()> {
     let enc_cmd = ["-encoded", "command"].concat();
     if lower.contains(&enc_cmd)
         || lower.contains(" -enc ")
-        || lower.starts_with("eval ")
-        || lower.contains(";eval ")
-        || lower.contains("&&eval ")
-        || lower.contains("|eval ")
-        || lower.contains("| eval ")
+        || contains_command_position_eval(&lower)
     {
         return Err(MaloError::SshRejected(
             "évaluation dynamique ou commande encodée interdite même sur fenêtre critique"
@@ -470,6 +466,19 @@ pub fn validate_raw_approved_command(raw: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Detects dynamic evaluation at command start or after shell separators/subshells.
+fn contains_command_position_eval(lower: &str) -> bool {
+    lower.match_indices("eval ").any(|(pos, _)| {
+        let Some(before) = lower.get(..pos).map(|s| s.trim_end_matches(' ')) else {
+            return false;
+        };
+        matches!(
+            before.as_bytes().last(),
+            None | Some(b';' | b'&' | b'|' | b'(' | b'`' | b'{')
+        )
+    })
 }
 
 /// Strict fail-closed POSIX lexical validator.
