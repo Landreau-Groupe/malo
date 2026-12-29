@@ -631,9 +631,11 @@ fn fs_glass(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) ve
             + skin * (0.17 + 0.83 * fresnel)
             + glow
             + vec3<f32>(0.90, 0.98, 1.0) * glint) * depth;
-        let brightness = max(max(col.r, col.g), col.b);
+        let safe_col = safe_hdr(col);
+        let brightness = max(max(safe_col.r, safe_col.g), safe_col.b);
         let alpha = select(0.55, clamp(base_alpha + 0.30 * brightness + fresnel * 0.40, 0.45, 0.98), is_front);
-        return vec4<f32>(safe_hdr(col), alpha);
+        let safe_alpha = select(0.55, alpha, alpha == alpha);
+        return vec4<f32>(safe_col, safe_alpha);
     }
 
     // Kind 1: thick optical glass. `metallic` tells the shapes apart:
@@ -723,7 +725,8 @@ fn fs_glass(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) ve
     // Reflections sit on the surface: the transparency of the glass must not dim them
     let glare = env * (fresnel + 0.035) * ao
         + vec3<f32>(0.90, 0.96, 1.0) * (glint + engraved * 0.50 + frost);
-    let glare_peak = max(glare.r, max(glare.g, glare.b));
+    let safe_glare = safe_hdr(glare);
+    let glare_peak = max(safe_glare.r, max(safe_glare.g, safe_glare.b));
     let rim_glow = select(0.06 + edge * 0.62 + hover * 0.35, edge * 0.30 + hover * 0.24, is_bubble);
     let fill = clamp(base_alpha * select(0.65, 0.28, is_bubble), 0.04, 0.55);
     let body = mix(transmitted, base_col * select(0.32, 0.12, is_bubble), fill)
@@ -734,7 +737,9 @@ fn fs_glass(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) ve
         clamp(0.04 + edge * 0.46 + glare_peak * 0.40, 0.03, 0.78),
         is_bubble,
     );
-    let col = apply_chamber_fog(body + glare / max(cover, 0.22), in.world_pos, alert_mix);
+    let safe_cover = select(select(0.06, 0.03, is_bubble), cover, cover == cover);
+    let col = apply_chamber_fog(body + glare / max(safe_cover, 0.22), in.world_pos, alert_mix);
     let ends = select(1.0, band(in.uv.x, 0.0, 1.0, 0.28), is_ribbon);
-    return vec4<f32>(safe_hdr(col), cover * ends);
+    let safe_ends = select(0.0, clamp(ends, 0.0, 1.0), ends == ends);
+    return vec4<f32>(safe_hdr(col), safe_cover * safe_ends);
 }
