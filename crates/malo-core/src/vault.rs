@@ -1026,15 +1026,92 @@ fn validate_interpreter_args(base: &str, rest: &[String]) -> Result<()> {
     Ok(())
 }
 
+const JS_VALUE_TAKING_FLAGS: &[&str] = &[
+    "-C",
+    "--conditions",
+    "--input-type",
+    "--title",
+    "--disable-warning",
+    "--redirect-warnings",
+    "--diagnostic-dir",
+    "--dns-result-order",
+    "--disable-proto",
+    "--icu-data-dir",
+    "--localstorage-file",
+    "--max-http-header-size",
+    "--max-old-space-size-percentage",
+    "--network-family-autoselection-attempt-timeout",
+    "--openssl-config",
+    "--report-dir",
+    "--report-directory",
+    "--report-filename",
+    "--report-signal",
+    "--cpu-prof-dir",
+    "--cpu-prof-interval",
+    "--cpu-prof-name",
+    "--heap-prof-dir",
+    "--heap-prof-interval",
+    "--heap-prof-name",
+    "--heapsnapshot-near-heap-limit",
+    "--heapsnapshot-signal",
+    "--secure-heap",
+    "--secure-heap-min",
+    "--snapshot-blob",
+    "--tls-cipher-list",
+    "--tls-keylog",
+    "--trace-event-categories",
+    "--trace-event-file-pattern",
+    "--trace-require-module",
+    "--unhandled-rejections",
+    "--use-largepages",
+    "--v8-pool-size",
+    "--watch-path",
+    "--watch-kill-signal",
+    "--run",
+    "--build-snapshot-config",
+    "--allow-fs-read",
+    "--allow-fs-write",
+    "--env-file-if-exists",
+    "--experimental-config-file",
+    "--experimental-default-type",
+    "--experimental-sea-config",
+    "--experimental-test-isolation",
+    "--inspect-publish-uid",
+    "--debug-port",
+    "--test-concurrency",
+    "--test-coverage-branches",
+    "--test-coverage-exclude",
+    "--test-coverage-functions",
+    "--test-coverage-include",
+    "--test-coverage-lines",
+    "--test-name-pattern",
+    "--test-reporter",
+    "--test-reporter-destination",
+    "--test-shard",
+    "--test-skip-pattern",
+    "--test-timeout",
+];
+
 fn validate_js_runtime_args(base: &str, rest: &[String]) -> Result<()> {
     if rest.is_empty() {
         return Err(MaloError::Vault(format!(
             "interpréteur interactif '{base}' sans script explicite interdit"
         )));
     }
+    let mut skip_next = false;
     for arg in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
         if arg == "--" {
             break;
+        }
+        // Consume the separate argument of value-taking Node.js options so it is not
+        // mistaken for the positional script path (which would stop flag scanning early).
+        if JS_VALUE_TAKING_FLAGS.contains(&arg.as_str()) {
+            skip_next = true;
+            continue;
         }
         let blocked_sub = matches!(arg.as_str(), "-" | "eval" | "repl");
         if !arg.starts_with('-') && !blocked_sub {
