@@ -800,7 +800,7 @@ fn validate_approval_commands(req: &ApprovalRequest) -> Result<()> {
     }
     for cmd in &req.commands {
         if cmd.is_empty()
-            || cmd.len() > 1_000
+            || cmd.len() > max_total_bytes
             || cmd
                 .chars()
                 .any(|c| c == '\u{001B}' || crate::sanitize::is_dangerous_unicode(c))
