@@ -242,14 +242,16 @@ fn list_staged_blobs(
     malo_core::check::StagedIndexGovernance,
 )> {
     let git_root = resolve_git_toplevel(repo_dir)?;
-    // Single `git diff --cached --raw -z` scales strictly with staged changes (never repo size!)
-    // and provides exact `(new_mode, new_oid, status, path)` including type changes (`T`), deletions (`D`) & symlinks (`120000`).
+    // Single `git diff --cached --raw --no-renames -z` scales strictly with staged changes
+    // (never repo size!), emits deletions as `D` even when `diff.renames=true`, and provides
+    // exact `(new_mode, new_oid, status, path)` including type changes (`T`) & symlinks (`120000`).
     let raw_diff = run_git_bounded(
         &git_root,
         &[
             "diff",
             "--cached",
             "--raw",
+            "--no-renames",
             "--diff-filter=ACMRTD",
             "--no-ext-diff",
             "--no-textconv",
@@ -277,8 +279,18 @@ fn list_staged_blobs(
             break;
         };
         // For renames/copies (`R...`/`C...`), `-z` emits old path then new path.
-        let effective_path_bytes = if status.starts_with(['R', 'C']) {
-            parts.next().unwrap_or(path_bytes)
+        // Even with `--no-renames`, record `old_path` as deleted on `R` and fail closed if truncated.
+        let effective_path_bytes = if status.starts_with('R') {
+            let old_rel = std::str::from_utf8(path_bytes)
+                .map_err(|_| MaloError::Config("chemin stagé Git non UTF-8 refusé".to_owned()))?;
+            deleted.insert(old_rel.to_owned());
+            parts
+                .next()
+                .ok_or_else(|| MaloError::Config("en-tête rename Git stagé incomplet".to_owned()))?
+        } else if status.starts_with('C') {
+            parts
+                .next()
+                .ok_or_else(|| MaloError::Config("en-tête copy Git stagé incomplet".to_owned()))?
         } else {
             path_bytes
         };
