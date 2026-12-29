@@ -174,7 +174,9 @@ EOF
         mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
         install -m 0755 "$TARGET_BIN" "${APP_BUNDLE}/Contents/MacOS/malo"
         if [ -f "$ICON_PNG" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
-            TMP_ICONSET="$(mktemp -d)/Malo.iconset"
+            TMP_ICONSET_DIR="$(mktemp -d)"
+            trap 'rm -rf -- "$TMP_ICONSET_DIR"' EXIT
+            TMP_ICONSET="${TMP_ICONSET_DIR}/Malo.iconset"
             mkdir -p "$TMP_ICONSET"
             for sz in 16 32 128 256 512; do
                 sips -z "$sz" "$sz" "$ICON_PNG" --out "${TMP_ICONSET}/icon_${sz}x${sz}.png" >/dev/null
@@ -184,7 +186,8 @@ EOF
                 fi
             done
             iconutil -c icns "$TMP_ICONSET" -o "${APP_BUNDLE}/Contents/Resources/Malo.icns"
-            rm -rf "$(dirname "$TMP_ICONSET")"
+            rm -rf -- "$TMP_ICONSET_DIR"
+            trap - EXIT
         fi
         # Version lue dynamiquement depuis le manifeste workspace (jamais codée en dur) ;
         # en mode archive GitHub Release (sans Cargo.toml), repli sur `malo --version`.
