@@ -861,7 +861,10 @@ fn rsync_has_network_or_exec(args: &[String]) -> bool {
 }
 
 fn cpio_has_remote_or_rsh(args: &[String]) -> bool {
-    let has_force_local = args.iter().any(|a| a == "--force-local");
+    let has_force_local = args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--force-local");
     args.iter()
         .any(|a| a.starts_with("--rs") || (!has_force_local && a.contains(':')))
 }
