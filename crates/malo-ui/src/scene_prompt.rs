@@ -659,8 +659,8 @@ impl ApprovalScene {
         let target_lines = ui.text.wrap(
             &self.req.target,
             FontStyle::Bold,
-            target_sz * input.scale,
-            (content_w - 8.0) * input.scale,
+            target_sz * ui.scale,
+            (content_w - 8.0) * ui.scale,
         );
         let est_body_h = if self.req.commands.is_empty() {
             128.0
@@ -753,8 +753,8 @@ impl ApprovalScene {
             let wrapped = ui.text.wrap(
                 &cmd_joined,
                 FontStyle::Mono,
-                cmd_sz * input.scale,
-                cmd_inner_w * input.scale,
+                cmd_sz * ui.scale,
+                cmd_inner_w * ui.scale,
             );
             let lh = ui.whole(cmd_sz * 1.42);
             let min_box_h = if geom.compact { 42.0 } else { 50.0 };
@@ -815,8 +815,8 @@ impl ApprovalScene {
         let r_lines = ui.text.wrap(
             &reason_full,
             FontStyle::Regular,
-            r_sz * input.scale,
-            (scroll_r.w - 36.0) * input.scale,
+            r_sz * ui.scale,
+            (scroll_r.w - 36.0) * ui.scale,
         );
         let r_lh = ui.whole(r_sz * 1.38);
         let rh = (r_lines.len() as f32 * r_lh + 14.0).max(32.0);
