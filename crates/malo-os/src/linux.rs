@@ -324,13 +324,18 @@ pub fn extract_safe_display_env(pid: u32, caller_uid: u32) -> Vec<(String, Strin
     if file.take(262_144).read_to_end(&mut raw).is_err() {
         return Vec::new();
     }
+    // Only parse complete NUL-terminated entries so truncation at the 256 KiB cap
+    // (or a partial read) cannot turn e.g. `DISPLAY=:10\0` into `DISPLAY=:1`.
+    let Some(complete) = raw.iter().rposition(|&b| b == 0).and_then(|i| raw.get(..i)) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     let is_wsl2 = detect_wsl2();
     let mut seen_display = false;
     let mut seen_wayland = false;
     let mut seen_runtime = false;
     let mut seen_xauth = false;
-    for entry in raw.split(|&b| b == 0) {
+    for entry in complete.split(|&b| b == 0) {
         let Ok(kv) = std::str::from_utf8(entry) else {
             continue;
         };
